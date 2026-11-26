@@ -22,9 +22,12 @@ pub(crate) const FORWARDED: &str = "maclator_guest_";
 /// The two names, in the kernel's order.
 const NAMES: [&str; 2] = ["executable_cdhash", "executable_boothash"];
 
-/// Most entries read from one list (the kernel bounds the exec area by bytes, not entries; the runtime refuses more
-/// than 510 arguments).
+/// Most argv or apple[] entries read (the kernel bounds argv by bytes, not entries; the runtime refuses more than 510).
 const MAX_ENTRIES: usize = 4096;
+
+/// Most environment entries walked past. The kernel bounds the whole exec area by bytes (ARG_MAX), not by entries, and an
+/// entry takes at least two bytes, so no real list comes near this; it only bounds a walk over memory that is not a list.
+const MAX_ENV: usize = 1 << 20;
 
 /// This process's own apple[] strings: the list after the environment's terminating NULL, on the stack the kernel (or
 /// the kernel's translator runtime) built. Empty if it cannot be read. Read it before anything changes the environment
@@ -49,7 +52,7 @@ pub(crate) fn own() -> Vec<String> {
         let mut n = 0;
         while !(*p).is_null() {
             n += 1;
-            if n > MAX_ENTRIES {
+            if n > MAX_ENV {
                 return Vec::new();
             }
             p = p.add(1);
