@@ -413,7 +413,7 @@ fn main() {
     if syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);
     }
-    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp) {
+    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, &[]) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("maclator: {e}");

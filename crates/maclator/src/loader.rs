@@ -202,7 +202,11 @@ fn file_ids(path: &str) -> (u64, u64) {
     (st.st_dev as u64, st.st_ino)
 }
 
-pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String]) -> std::io::Result<(Loaded, Box<Cpu>)> {
+/// Map `exe` and `dyld_path` and build the guest's first stack: argv, envp and the apple[] strings. `code_signing` is
+/// the kernel's executable_cdhash= and executable_boothash= for the program when the translator has them, or nothing;
+/// they go where the kernel puts them, after dyld_file=. The translator never makes a boot hash of its
+/// own: without the kernel's values the guest gets neither string.
+pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_signing: &[String]) -> std::io::Result<(Loaded, Box<Cpu>)> {
     let main_m = MachO::open_arm64(exe, false)?;
     if main_m.filetype != crate::macho::MH_EXECUTE {
         return Err(std::io::Error::other(format!("{exe}: not an executable")));
@@ -243,17 +247,20 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String]) -> std
         unsafe { libc::arc4random_buf(b.as_mut_ptr() as *mut _, 8) };
         *r = u64::from_le_bytes(b);
     }
-    let apple: Vec<String> = vec![
+    let mut apple: Vec<String> = vec![
         format!("executable_path={exe}"),
         format!("ptr_munge=0x{:x}", rnd[0]),
         format!("main_stack=0x{:x},0x{:x},0x{:x},0x{:x}", stack_hi, STACK_SIZE, stack_lo - 0x10000, 0x10000),
         format!("executable_file=0x{:x},0x{:x}", edev, eino),
         format!("dyld_file=0x{:x},0x{:x}", ddev, dino),
+    ];
+    apple.extend(code_signing.iter().cloned());
+    apple.extend([
         format!("stack_guard=0x{:x}", rnd[1] & !0xff),
         format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], rnd[3]),
         "arm64e_abi=os".to_string(),
         format!("th_port=0x{:x}", unsafe { libc::mach_thread_self() }),
-    ];
+    ]);
 
     // Build the string area at the top of the stack.
     let mut sp = stack_hi;
@@ -428,5 +435,124 @@ mod slide_retry_tests {
             }
             Err(e) => assert!(e.to_string().contains("shared-cache window"), "refused, but not for the window: {e}"),
         }
+    }
+}
+
+/// The guest's apple list carrying the kernel's code-signing strings, run end to end in a child of the test binary.
+#[cfg(test)]
+mod code_signing_tests {
+    const CD: &str = "b16d6ca3e1f2a4b5c6d7e8f90a1b2c3d4e5f6071";
+    const BH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    const RUN: &str = "loader::code_signing_tests::a_guest_named_as_security_critical_starts_with_supplied_signing_strings";
+
+    /// In a child of the test binary (MCL_APPLE_GUEST set): load the guest program as main does, with the two
+    /// strings (MCL_APPLE_CASE "with") or none ("without"), print the guest's apple[] names from the stack it starts
+    /// on, then run it to its end. The guest's exit ends this process.
+    fn run_guest_in_child(guest: &str, case: &str) -> ! {
+        crate::memlimit::init();
+        crate::aot::set_enabled(false);
+        let strings = if case == "with" { v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]) } else { Vec::new() };
+        let _cp = crate::commpage::CommPage::install();
+        let argv = v(&[guest]);
+        let envp: Vec<String> = Vec::new();
+        let (loaded, mut cpu) = crate::loader::load(guest, "/usr/lib/dyld", &argv, &envp, &strings).expect("load the guest");
+        // The stack: mach header, argc, argv..., 0, envp..., 0, apple..., 0.
+        let names: Vec<String> = unsafe {
+            let mut p = loaded.sp as *const u64;
+            let argc = *p.add(1) as usize;
+            p = p.add(2 + argc + 1);
+            while *p != 0 {
+                p = p.add(1);
+            }
+            p = p.add(1);
+            let mut out = Vec::new();
+            while *p != 0 {
+                let s = std::ffi::CStr::from_ptr(*p as *const libc::c_char).to_string_lossy().into_owned();
+                out.push(s);
+                p = p.add(1);
+            }
+            out
+        };
+        println!("MCL-APPLE {}", names.iter().map(|s| s.split('=').next().unwrap_or("")).collect::<Vec<_>>().join(" "));
+        let full: Vec<&String> = names.iter().filter(|s| s.starts_with("executable_cdhash=") || s.starts_with("executable_boothash=")).collect();
+        println!("MCL-APPLE-VALUES {}", full.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        crate::workq::prepare();
+        crate::memlimit::guest_starts();
+        crate::appsandbox::guest_starts();
+        crate::engine::run_thread(&mut cpu);
+        std::process::exit(3);
+    }
+
+    /// End to end, as far as a host without a foreign-architecture exec allows: the program the guest runs is a copy of
+    /// /usr/bin/true under a name libmalloc counts as security critical (wifip2pd), and the translator is given the
+    /// strings the kernel's runtime would hand on. With them the guest's libmalloc starts and true exits 0; the same
+    /// copy under another name starts without them (the guest harness works, and the name is what decides). The
+    /// must-fail control (the critical name without the strings: libmalloc's trap, the process ending by SIGTRAP)
+    /// runs only with MCL_APPLE_FAILING_CONTROL=1, since each run leaves a crash report on the host.
+    #[test]
+    fn a_guest_named_as_security_critical_starts_with_supplied_signing_strings() {
+        if let (Ok(guest), Ok(case)) = (std::env::var("MCL_APPLE_GUEST"), std::env::var("MCL_APPLE_CASE")) {
+            run_guest_in_child(&guest, &case);
+        }
+        let d = std::env::temp_dir().join(format!("mcl-apple-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cache")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("cache"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["wifip2pd", "true-copy"] {
+            std::fs::copy("/usr/bin/true", d.join(name)).expect("copy /usr/bin/true");
+        }
+        let run = |name: &str, case: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", RUN, "--test-threads=1", "--nocapture"])
+                .env("MCL_APPLE_GUEST", d.join(name))
+                .env("MCL_APPLE_CASE", case)
+                .env("MACLATOR_CACHE", d.join("cache"))
+                .output()
+                .unwrap()
+        };
+        // The harness prints "test <name> ... " before the child's own lines, on the same line.
+        let line = |o: &std::process::Output, tag: &str| {
+            String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.find(tag).map(|i| l[i + tag.len()..].to_string())).unwrap_or_default()
+        };
+        use std::os::unix::process::ExitStatusExt;
+        let say = |o: &std::process::Output| format!("status {:?} signal {:?}; stderr {}", o.status.code(), o.status.signal(), String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("maclator") || l.contains("LIBMALLOC")).take(6).collect::<Vec<_>>().join(" | "));
+
+        // the harness control: a name libmalloc does not single out starts without the strings
+        let plain = run("true-copy", "without");
+        assert_eq!(plain.status.code(), Some(0), "CONTROL: the guest harness did not run true to its end: {}", say(&plain));
+        let plain_names = line(&plain, "MCL-APPLE ");
+        assert!(plain_names.starts_with("executable_path "), "CONTROL: the child's apple[] line was not read: {plain_names:?}");
+        assert!(!plain_names.contains("executable_boothash") && !plain_names.contains("executable_cdhash"), "a guest given nothing got a code-signing string: {plain_names}");
+
+        let with = run("wifip2pd", "with");
+        let names = line(&with, "MCL-APPLE ");
+        assert_eq!(with.status.code(), Some(0), "wifip2pd with the kernel's strings did not start and exit 0: {}", say(&with));
+        let at = |n: &str| names.split(' ').position(|x| x == n);
+        assert!(at("dyld_file").is_some() && at("executable_cdhash") == at("dyld_file").map(|i| i + 1) && at("executable_boothash") == at("dyld_file").map(|i| i + 2),
+                "the strings are not where the kernel puts them (after dyld_file=): {names}");
+        assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={CD} executable_boothash={BH}"), "the values changed on the way");
+
+        if std::env::var("MCL_APPLE_FAILING_CONTROL").as_deref() == Ok("1") {
+            let without = run("wifip2pd", "without");
+            // the trap's message: in the report on stderr, or in the report file kept in the store
+            let mut err = String::from_utf8_lossy(&without.stderr).into_owned();
+            if let Ok(rd) = std::fs::read_dir(d.join("cache").join("crash")) {
+                for e in rd.flatten() {
+                    err.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+                }
+            }
+            assert_eq!(without.status.signal(), Some(libc::SIGTRAP), "MUST-FAIL CONTROL: wifip2pd without the strings did not end by SIGTRAP: {}", say(&without));
+            assert!(err.contains("couldn't find executable_boothash"), "MUST-FAIL CONTROL: not libmalloc's boothash trap: {}", say(&without));
+            println!("MCL-APPLE-CONTROL wifip2pd without the strings: signal {:?}, libmalloc's message present", without.status.signal());
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
