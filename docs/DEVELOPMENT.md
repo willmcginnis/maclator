@@ -46,7 +46,8 @@ Open problems, the bug list (so you recognise symptoms), and a short history.
 - AdvSIMD load/store were never routed to the SIMD translator (dispatched via `ldst`).
 - LD4/ST4 element size is bits 11:10 (not 23:22).
 - Two labels at the same address need a `nop` between (iced).
-- Exec-mmap of AOT files triggers Gatekeeper dialogs → copy into the code cache.
+- Exec-mmap of AOT files triggers Gatekeeper dialogs → copy into the code cache. Mapping is now an option
+  (`--aot-map`), which still copies a file carrying a quarantine or provenance attribute.
 - Chromium hang: profiler `thread_suspend` (msg id 3605) → no-op shim.
 
 

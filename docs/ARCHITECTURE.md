@@ -41,9 +41,13 @@ or memory) or building (its builder died: built again, twice a boot at most), an
 the image waits or builds (`aot-builder.lock`, `aot-queue-<n>.lock`); a later run's new blocks only go into the
 profile. A translation found missing or unloadable, a deferred build and another engine's failure are tried again
 after an hour or in a later boot, so to force a rebuild remove the image's `.build` record with its `.aot`. Loaded by
-**copying into the JIT code
-cache** — do NOT mmap the files PROT_EXEC (macOS Gatekeeper pops "Apple could not verify…"
-dialogs for every file). Bump `TRANSLATOR_VERSION` (currently **26**) whenever codegen changes. Every
+**copying into the JIT code cache** by default. With `--aot-map` (or `MACLATOR_AOT_MAP=1`) the code is instead
+mapped from the file, read and execute, private and never written, so its pages are the file's: they are not the
+process's own memory, cost its footprint far less than a copy does, and are shared by every process mapping the file, as Rosetta 2 maps its translations. A
+file carrying a quarantine or provenance attribute is still copied (mapping such a file PROT_EXEC can make
+Gatekeeper pop "Apple could not verify…" dialogs), and so is every file in a process whose code signing is enforced
+(an unsigned page it runs is a violation), whose sandbox does not allow `file-map-executable`, or whose mapping was
+refused. Bump `TRANSLATOR_VERSION` (currently **26**) whenever codegen changes. Every
 version bump invalidates the *whole* cache (files are shared between binaries: two builds with different versions on
 the same machine build each image once each, and the last one's file stays, so A/B-test translators with `--no-aot`).
 Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g. DevTools

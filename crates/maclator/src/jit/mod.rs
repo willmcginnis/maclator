@@ -1029,3 +1029,11 @@ mod jit_refusal_tests {
         assert!(!is_refusal(libc::EBADF));
     }
 }
+
+/// For the AOT tests: enter the translated code at `host` once for `cpu`, as the dispatcher enters a block.
+#[cfg(test)]
+pub(crate) fn enter_for_tests(cpu: &mut Cpu, host: u64) {
+    setup_cpu(cpu);
+    cpu.budget = JIT_BUDGET;
+    unsafe { maclator_jit_enter(cpu, host) };
+}

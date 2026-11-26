@@ -15,6 +15,7 @@ maclator [options] ./arm64-binary [args...]
   --dry-run          print the resolved launch plan on stderr and exit
   --interp           interpreter only (no JIT/AOT): slow, useful to rule out JIT bugs
   --no-aot           do not load or save the translation cache
+  --aot-map          map saved translations from their files instead of copying them into memory
   --trace            log syscalls / Mach messages / path redirections
   --dump-on-fault    on a crash write registers + disassembly to /tmp/maclator-fault-<pid>.log
 ```

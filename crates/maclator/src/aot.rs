@@ -15,12 +15,15 @@
 //! next launch starts with warm translations: once per image and translation format, by one builder at a time (see
 //! "One build per image" below). Blocks a later run sees beyond the translation go into the profile, which the next
 //! engine's build of the image uses.
+//!
+//! A loaded translation is copied into the JIT code cache, or, with `--aot-map` (or MACLATOR_AOT_MAP=1), mapped from its
+//! file (see "Mapped translations" below), so that its pages are the file's and not the process's own memory.
 
 use crate::jit::emit::{self, StubKind, Unit};
 use iced_x86::BlockEncoderOptions;
 use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::forksync::FMutex;
 
 const MAGIC: &[u8; 8] = b"MCLAOT04";
@@ -53,6 +56,28 @@ pub fn set_enabled(on: bool) {
 /// Whether the AOT cache is in use. It is turned off when the JIT code cache is refused.
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
+}
+
+/// Whether loaded translations are mapped from their files: 0 not decided yet, 1 yes, 2 no.
+static MAP_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// `--aot-map` (true) or `--no-aot-map` (false): over MACLATOR_AOT_MAP.
+pub fn set_map(on: bool) {
+    MAP_MODE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+}
+
+/// Whether loaded translations are mapped from their files rather than copied: as the option set it, else
+/// MACLATOR_AOT_MAP=1, else not (the default; see "Mapped translations").
+pub fn map_wanted() -> bool {
+    match MAP_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("MACLATOR_AOT_MAP").is_some_and(|v| v == "1");
+            MAP_MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 pub(crate) fn cache_dir() -> std::path::PathBuf {
@@ -396,11 +421,11 @@ pub fn ensure_loaded() {
         img.loaded = true;
         let begun = std::time::Instant::now();
         match load_file(&file_for(img, "aot"), img.start, img.end) {
-            Ok(n) if n > 0 => {
+            Ok((n, how)) if n > 0 => {
                 img.cached = true;
                 if std::env::var_os("MACLATOR_TRACE").is_some() || std::env::var_os("MACLATOR_STATS").is_some() {
-                    // The file's name too, so a test can match a load to the file it read.
-                    eprintln!("[maclator] aot: loaded {n} blocks for {} (file {}.aot) in {:.1} ms", img.name, img.key, begun.elapsed().as_secs_f64() * 1000.0);
+                    // The file's name too, so a test can match a load to the file it read; and whether it was mapped.
+                    eprintln!("[maclator] aot: loaded {n} blocks for {} (file {}.aot) in {:.1} ms, {how}", img.name, img.key, begun.elapsed().as_secs_f64() * 1000.0);
                 }
             }
             _ => {}
@@ -469,26 +494,200 @@ fn validated(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<Op
     Ok(Some((f, idx, n, code_len, code_off)))
 }
 
-fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<usize> {
+/// The number of blocks loaded from the translation at `path` for an image in [start, end) (0: none, the file is not one
+/// this engine would load), and how its code was loaded.
+fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(usize, Loaded)> {
     // A sandboxed process reads the store only where its sandbox lets it, asked first so a refusal is never logged.
     if !crate::sandboxcheck::may_read(path) {
         crate::sandboxcheck::note_left_alone("not reading saved translations its sandbox does not let it read");
-        return Ok(0);
+        return Ok((0, Loaded::Copied(NotMapped::Off)));
     }
-    let Some((mut f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok(0) };
+    // Every check below is made on the file as opened here, and the code is mapped from this same descriptor, so what is
+    // mapped is the file that was checked.
+    let Some((mut f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
     let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    // Copy the code into the JIT code cache. (Mapping the file itself PROT_EXEC makes macOS
-    // run a Gatekeeper assessment on every cache file and pop up "could not verify" dialogs.)
-    let cc = crate::jit::code_cache();
-    let base = cc.alloc(code_len as u64);
-    {
-        use std::io::Seek;
-        f.seek(std::io::SeekFrom::Start(code_off as u64))?;
-        let dst = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, code_len) };
-        f.read_exact(dst)?;
-    }
+    let (base, how) = match why_not_map(&f, path).map_or_else(|| map_code(&f, code_off, code_len), Err) {
+        Ok(base) => (base, Loaded::Mapped),
+        Err(why) => {
+            // Copy the code into the JIT code cache (with mapping off, and whenever it is not allowed or refused).
+            let cc = crate::jit::code_cache();
+            let base = cc.alloc(code_len as u64);
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(code_off as u64))?;
+            let dst = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, code_len) };
+            f.read_exact(dst)?;
+            (base, Loaded::Copied(why))
+        }
+    };
     crate::jit::register_blocks(idx.chunks_exact(16).map(|entry| (rd64(entry, 0), base + rd64(entry, 8))));
-    Ok(n)
+    Ok((n, how))
+}
+
+// ---- Mapped translations ----
+//
+// A translation copied into the JIT code cache is the process's own memory (anonymous pages it wrote), so it counts
+// against the process's memory limit (phys_footprint, which jetsam reads) in every process that loads it: a daemon
+// restarted every few seconds pays for its whole shared-cache translation each time. Mapped
+// from its file, read and execute, private and never written, its pages are the file's: clean, not the process's own
+// memory, shared by every process that maps the same file, and read only as they run. Rosetta 2 does the same with its
+// own translations (its ahead-of-time files are mapped from disk; a translated process's translated code is clean).
+//
+// The code needs nothing done to it in place: a translation is built position-independent (`StubKind::Plain`: its exits
+// go through `[r15 + JIT_EXIT]` and its helpers through r15, its own branches are relative, it reads and writes nothing
+// of its own pages), and nothing chains into it or patches it (`chain_slot` patches only the slots of JIT units). Its
+// guest addresses are those of the base the translation is keyed by, as for a copy.
+//
+// Mapping is off by default and turned on by `--aot-map` or MACLATOR_AOT_MAP=1. The code is copied as before when mapping
+// is off or not allowed, and whenever the kernel refuses the mapping:
+//  * this process's code-signing flags enforce code signing or library validation (CS_ENFORCEMENT, CS_REQUIRE_LV,
+//    CS_FORCED_LV), or cannot be read: a translation is not signed, and an unsigned page run under enforcement is a
+//    code-signing violation the process may be killed for, at the first page it runs, after the mapping has succeeded;
+//  * the file carries a quarantine or provenance attribute, which can make macOS assess the file when it is mapped
+//    executable (Gatekeeper's "could not verify" dialog);
+//  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are);
+//  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process.
+// Every check of a copy is made first (validated: ownership, this format, sizes, the index), on the same descriptor the
+// code is mapped from. A file replaced in the store after it was mapped (a new build is published by rename, an old one
+// retired by unlink) leaves the mapping on the file as it was mapped; nothing writes into a published file.
+
+/// How a translation's code was loaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Loaded {
+    Mapped,
+    Copied(NotMapped),
+}
+
+/// Why a translation's code was copied rather than mapped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NotMapped {
+    /// Mapping is off (the default).
+    Off,
+    /// The process's code-signing flags (None: they could not be read).
+    Signing(Option<u32>),
+    /// A quarantine or provenance attribute on the file.
+    Quarantined,
+    /// The process's sandbox does not allow mapping the file executable.
+    Sandbox,
+    /// mmap failed with this errno.
+    Refused(i32),
+    /// An earlier mapping in this process was refused by policy.
+    RefusedEarlier,
+}
+
+impl std::fmt::Display for Loaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Loaded::Mapped => write!(f, "mapped from the file"),
+            Loaded::Copied(NotMapped::Off) => write!(f, "copied"),
+            Loaded::Copied(NotMapped::Signing(Some(fl))) => write!(f, "copied: code signing is enforced here (flags {fl:#x})"),
+            Loaded::Copied(NotMapped::Signing(None)) => write!(f, "copied: the code-signing flags could not be read"),
+            Loaded::Copied(NotMapped::Quarantined) => write!(f, "copied: the file carries a quarantine or provenance attribute"),
+            Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),
+            Loaded::Copied(NotMapped::Refused(e)) => write!(f, "copied: the mapping was refused (errno {e})"),
+            Loaded::Copied(NotMapped::RefusedEarlier) => write!(f, "copied: an earlier mapping was refused"),
+        }
+    }
+}
+
+/// Set once the kernel refuses a mapping by policy: this process copies from then on, asking nothing more.
+static MAP_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// CS_ENFORCEMENT, CS_REQUIRE_LV, CS_FORCED_LV (osfmk/kern/cs_blobs.h).
+const CS_ENFORCEMENT: u32 = 0x1000;
+const CS_REQUIRE_LV: u32 = 0x2000;
+const CS_FORCED_LV: u32 = 0x10;
+
+extern "C" {
+    fn csops(pid: libc::pid_t, ops: u32, useraddr: *mut libc::c_void, usersize: usize) -> libc::c_int;
+}
+
+/// Whether code-signing flags `flags` (None: not read) forbid running a translation from an unsigned file mapping: code
+/// signing or library validation enforced, or no reading.
+fn signing_forbids(flags: Option<u32>) -> bool {
+    flags.is_none_or(|fl| fl & (CS_ENFORCEMENT | CS_REQUIRE_LV | CS_FORCED_LV) != 0)
+}
+
+/// This process's code-signing flags (CS_OPS_STATUS), None when they cannot be read.
+fn own_signing_flags() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(fl) = std::env::var("MCL_TEST_CS_FLAGS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        return Some(fl);
+    }
+    let mut fl = 0u32;
+    (unsafe { csops(libc::getpid(), 0, &mut fl as *mut u32 as *mut libc::c_void, 4) } == 0).then_some(fl)
+}
+
+/// Whether the open file `f` carries an attribute that can make macOS assess it when it is mapped executable.
+fn quarantined(f: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    [c"com.apple.quarantine", c"com.apple.provenance"]
+        .iter()
+        .any(|name| unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0)
+}
+
+/// None: a translation may be mapped, given whether mapping is wanted, whether one was refused by policy before, this
+/// process's code-signing flags, whether the file is quarantined, and (asked last, only when everything else allows it)
+/// whether the sandbox allows it; else why it is copied instead.
+fn decide(wanted: bool, refused_before: bool, flags: Option<u32>, quarantined: bool, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
+    if !wanted {
+        return Some(NotMapped::Off);
+    }
+    if refused_before {
+        return Some(NotMapped::RefusedEarlier);
+    }
+    if signing_forbids(flags) {
+        return Some(NotMapped::Signing(flags));
+    }
+    if quarantined {
+        return Some(NotMapped::Quarantined);
+    }
+    if !sandbox_allows() {
+        return Some(NotMapped::Sandbox);
+    }
+    None
+}
+
+/// The path of the open file `f` as the kernel names it (F_GETPATH): what its checks of a mapping see, where the store's
+/// own path may go through a symbolic link (/tmp is /private/tmp).
+fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut b = [0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, b.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let c = std::ffi::CStr::from_bytes_until_nul(&b).ok()?;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes())))
+}
+
+/// None: the translation in `f` (opened at `path`) may be mapped; else why it is copied instead.
+fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
+    if !map_wanted() {
+        return Some(NotMapped::Off);
+    }
+    #[cfg(test)]
+    let ask = std::env::var_os("MCL_TEST_NO_MAP_PRECHECK").is_none();
+    #[cfg(not(test))]
+    let ask = true;
+    decide(true, MAP_REFUSED.load(Ordering::Relaxed), own_signing_flags(), quarantined(f), || {
+        !ask || crate::sandboxcheck::may_map_executable(&opened_path(f).unwrap_or_else(|| path.to_path_buf()))
+    })
+}
+
+/// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.
+fn map_code(f: &std::fs::File, off: usize, len: usize) -> Result<u64, NotMapped> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(test)]
+    map_tests::note_map_attempt();
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, f.as_raw_fd(), off as libc::off_t) };
+    if p == libc::MAP_FAILED {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if e == libc::EPERM || e == libc::EACCES {
+            MAP_REFUSED.store(true, Ordering::Relaxed);
+        }
+        return Err(NotMapped::Refused(e));
+    }
+    Ok(p as u64)
 }
 
 fn read_profile(path: &std::path::Path) -> BTreeSet<u64> {
@@ -1593,7 +1792,7 @@ mod tests {
         bytes.extend_from_slice(&16u64.to_le_bytes()); // exactly past the code
         bytes.resize(code_offset(1) + 16, 0);
         std::fs::write(&p, bytes).unwrap();
-        assert_eq!(load_file(&p, 0x1000, 0x2000).unwrap(), 0);
+        assert_eq!(load_file(&p, 0x1000, 0x2000).unwrap().0, 0);
         std::fs::remove_file(p).unwrap();
     }
 }
@@ -1645,7 +1844,7 @@ mod owner_tests {
             assert!(build(&img, &BTreeSet::from([start])).unwrap(), "build published a file");
             let p = file_for(&img, "aot");
             assert_eq!(mode(&p), 0o600, "the published file is ours alone");
-            assert!(load_file(&p, start, end).unwrap() >= 1, "and it is loaded");
+            assert!(load_file(&p, start, end).unwrap().0 >= 1, "and it is loaded");
             // A temporary file left by an earlier process with the same pid.
             let tmp = d.join("t.aot.1.tmp");
             std::fs::write(&tmp, b"old").unwrap();
@@ -1728,19 +1927,19 @@ mod owner_tests {
         let _gone = Gone(d.clone());
         chmod(&d, 0o755);
         let p = aot_file(&d, 0x7d00_0000_0000);
-        assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap(), 1, "control: ours");
+        assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap().0, 1, "control: ours");
         for (what, file, dir) in [("group-writable file", 0o664, 0o755), ("other-writable file", 0o646, 0o755), ("group-writable directory", 0o644, 0o775), ("other-writable directory", 0o644, 0o757)] {
             chmod(&p, file);
             chmod(&d, dir);
-            assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap(), 0, "{what}");
+            assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap().0, 0, "{what}");
         }
         chmod(&p, 0o644);
         chmod(&d, 0o755);
-        assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap(), 1, "control: ours again");
+        assert_eq!(load_file(&p, 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap().0, 1, "control: ours again");
         let link = d.join("l");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&d, &link).unwrap();
-        assert_eq!(load_file(&link.join("t.aot"), 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap(), 0, "a directory reached through a symlink");
+        assert_eq!(load_file(&link.join("t.aot"), 0x7d00_0000_0000, 0x7d00_0000_1000).unwrap().0, 0, "a directory reached through a symlink");
     }
 }
 
@@ -2056,6 +2255,97 @@ mod retire_tests {
 #[cfg(test)]
 #[path = "aot_once_tests.rs"]
 mod once_tests;
+
+#[cfg(test)]
+#[path = "aot_map_tests.rs"]
+mod map_tests;
+
+#[cfg(test)]
+mod map_unit_tests {
+    use super::*;
+
+    /// fstyp's code-signing flags as read for it running translated (VALID, RESTRICT, ENTITLEMENTS_VALIDATED, RUNTIME,
+    /// NO_UNTRUSTED_HELPERS, PLATFORM_BINARY, SIGNED): no enforcement and no library validation.
+    const FSTYP: u32 = 0x2601_4801;
+
+    #[test]
+    fn code_signing_enforcement_or_library_validation_forbids_mapping() {
+        assert!(!signing_forbids(Some(FSTYP)), "a translated daemon's measured flags allow it");
+        assert!(!signing_forbids(Some(0)), "an unsigned process's allow it");
+        assert!(signing_forbids(Some(FSTYP | CS_ENFORCEMENT)), "code signing enforced");
+        assert!(signing_forbids(Some(FSTYP | CS_REQUIRE_LV)), "library validation required");
+        assert!(signing_forbids(Some(FSTYP | CS_FORCED_LV)), "library validation forced");
+        assert!(signing_forbids(None), "flags that cannot be read");
+    }
+
+    #[test]
+    fn each_reason_not_to_map_is_given_in_order_and_the_sandbox_is_asked_last() {
+        let asked = std::cell::Cell::new(0);
+        let yes = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(decide(true, false, Some(FSTYP), false, yes), None, "everything allows it");
+        assert_eq!(asked.get(), 1, "the sandbox is asked when everything else allows it");
+        let no = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert_eq!(decide(true, false, Some(FSTYP), false, no), Some(NotMapped::Sandbox));
+        asked.set(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(decide(false, false, Some(FSTYP), false, count), Some(NotMapped::Off));
+        assert_eq!(decide(true, true, Some(FSTYP), false, count), Some(NotMapped::RefusedEarlier));
+        assert_eq!(decide(true, false, Some(FSTYP | CS_ENFORCEMENT), false, count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
+        assert_eq!(decide(true, false, None, false, count), Some(NotMapped::Signing(None)));
+        assert_eq!(decide(true, false, Some(FSTYP), true, count), Some(NotMapped::Quarantined));
+        assert_eq!(asked.get(), 0, "the sandbox is not asked when something else already refuses");
+    }
+
+    /// Without mapping it: a file with a quarantine or a provenance attribute is found to carry it; the control, the same
+    /// file without, is not.
+    #[test]
+    fn a_quarantine_or_provenance_attribute_is_found() {
+        let d = std::env::temp_dir().join(format!("mcl-map-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("t.aot");
+        std::fs::write(&p, b"not a translation").unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert!(!quarantined(&f), "control: no attribute");
+        for name in [c"com.apple.quarantine", c"com.apple.provenance"] {
+            let v = b"0081;00000000;mcl-test;";
+            assert_eq!(unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0, 0) }, 0, "set {name:?}");
+            assert!(quarantined(&f), "{name:?} is found");
+            assert_eq!(unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), 0) }, 0, "remove {name:?}");
+            assert!(!quarantined(&f), "control: {name:?} removed");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_open_file_is_named_by_its_real_path() {
+        let d = std::env::temp_dir().join(format!("mcl-map-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("t.aot");
+        std::fs::write(&p, b"x").unwrap();
+        let got = opened_path(&std::fs::File::open(&p).unwrap()).expect("F_GETPATH");
+        assert_eq!(got, std::fs::canonicalize(&p).unwrap(), "the kernel's name for the open file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_stats_line_says_how_a_translation_was_loaded() {
+        assert_eq!(Loaded::Mapped.to_string(), "mapped from the file");
+        assert_eq!(Loaded::Copied(NotMapped::Off).to_string(), "copied");
+        assert!(Loaded::Copied(NotMapped::Refused(libc::EPERM)).to_string().contains("errno 1"));
+    }
+}
 
 #[cfg(test)]
 mod build_record_tests {

@@ -61,6 +61,8 @@ fn usage() -> ! {
     eprintln!("options:");
     eprintln!("  --interp        interpreter only (no JIT/AOT)");
     eprintln!("  --no-aot        JIT only: don't load or build AOT translations");
+    eprintln!("  --aot-map       map saved translations from their files instead of copying them (also MACLATOR_AOT_MAP=1)");
+    eprintln!("  --no-aot-map    copy saved translations into the code cache (the default)");
     eprintln!("  --dyld PATH     arm64 dyld to use (default /usr/lib/dyld)");
     eprintln!("  --sysroot DIR   directory with the arm64 dyld shared cache files");
     eprintln!("  --no-sysroot    use the host's own cache; ignore $MACLATOR_SYSROOT, ~/.maclator, ~/maclator-sysroot");
@@ -169,6 +171,14 @@ fn main() {
             "--no-aot" => {
                 aot::set_enabled(false);
                 no_aot = true;
+                args.remove(0);
+            }
+            "--aot-map" => {
+                aot::set_map(true);
+                args.remove(0);
+            }
+            "--no-aot-map" => {
+                aot::set_map(false);
                 args.remove(0);
             }
             "--sysroot" => {
@@ -352,6 +362,11 @@ fn main() {
         }
         if no_aot {
             fwd.push("--no-aot".into());
+        }
+        // MACLATOR_AOT_MAP does not reach a re-launched child (the guest's environment keeps no MACLATOR_ setting), so
+        // the setting goes as the option.
+        if aot::map_wanted() {
+            fwd.push("--aot-map".into());
         }
         match gpu_enabled {
             Some(true) => {

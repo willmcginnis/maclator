@@ -1,0 +1,567 @@
+//! Mapped translations, seen from outside. A "build" is this test binary run again for one test, which maps an image of
+//! real arm64 code at a fixed address, registers it and saves its profile with MACLATOR_AOT_SYNC, so the image is built in
+//! that process. A "load" is the binary run again, which maps the same image, loads what the store has (ensure_loaded),
+//! runs the image's first block through the JIT's own entry, and writes what it found to MCL_MAP_REPORT: how many of the
+//! file's blocks were registered, the block's host address and the memory region it is in (the file backing the region,
+//! its share mode, its resident pages, its object), the process's footprint before and after the load and after every
+//! page of the code was read, the block's result, and how many mappings were tried.
+//!
+//! These use the engine's own entry points (register_main, ensure_loaded, save_profile, jit::lookup, the
+//! environment) and test hooks that observe or force single operations (`crate::jit::enter_for_tests`, the count of
+//! mappings tried, and any others below).
+
+use super::*;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// mmap calls made by `map_code` in this process (a load counts its own and reports them).
+static MAP_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Called by `map_code` before each mmap.
+pub(super) fn note_map_attempt() {
+    MAP_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Where the images are mapped: each at one address every time, so a build and a later load register one key.
+const SMALL_AT: u64 = 0x7e10_0000_0000;
+const SMALL_AT_2: u64 = 0x7e10_0001_0000;
+const BIG_AT: u64 = 0x7e10_0010_0000;
+/// The big image: BLOCK, then this many blocks of `movz x0, #k` / `ret`.
+const BIG_BLOCKS: usize = 40_000;
+/// The block every load runs: `movz x0, #5` / `movz x1, #37` / `add x0, x0, x1` (encodings from clang, as
+/// jit_refusal_tests' BLOCK) and `ret`, so x0 ends at 42 and the block leaves to x30.
+const BLOCK: [u32; 4] = [0xd280_00a0, 0xd280_04a1, 0x8b01_0000, 0xd65f_03c0];
+const RET_TO: u64 = 0x5555_0000;
+
+fn path_of(tag: u8) -> String {
+    format!("/x/mcl-map-{tag}")
+}
+
+/// Map an image's code at `at` (a hint, checked): BLOCK, then, when `big`, BIG_BLOCKS blocks more. Its range and its
+/// entry points (every block's first instruction).
+fn map_image(at: u64, big: bool) -> (u64, u64, Vec<u64>) {
+    let words = BLOCK.len() + if big { 2 * BIG_BLOCKS } else { 0 };
+    let len = (words * 4 + 0x3fff) & !0x3fff;
+    let p = unsafe { libc::mmap(at as *mut _, len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_eq!(p as u64, at, "the image could not be mapped at its address");
+    let w = unsafe { std::slice::from_raw_parts_mut(p as *mut u32, words) };
+    w[..BLOCK.len()].copy_from_slice(&BLOCK);
+    let mut entries = vec![at];
+    if big {
+        for k in 0..BIG_BLOCKS {
+            let i = BLOCK.len() + 2 * k;
+            w[i] = 0xd280_0000 | (((k & 0xffff) as u32) << 5);
+            w[i + 1] = 0xd65f_03c0;
+            entries.push(at + 4 * i as u64);
+        }
+    }
+    (at, at + 4 * words as u64, entries)
+}
+
+fn key_of(tag: u8, at: u64) -> String {
+    image_key("main", &[tag; 16], &path_of(tag), at)
+}
+
+fn footprint() -> u64 {
+    let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t) };
+    assert_eq!(r, 0, "proc_pid_rusage");
+    ri.ri_phys_footprint
+}
+
+extern "C" {
+    fn proc_pidinfo(pid: libc::c_int, flavor: libc::c_int, arg: u64, buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+}
+
+/// The memory region containing `addr` (PROC_PIDREGIONPATHINFO, read by the offsets of the SDK's sys/proc_info.h):
+/// (path of the file backing it or "-", share mode, ref count, object id, resident, private resident, shared
+/// resident pages). None: no region contains `addr` (the call answers with the next region after a hole).
+fn region(addr: u64) -> Option<(String, u32, u32, u32, u32, u32, u32)> {
+    let mut b = [0u8; 1272];
+    let r = unsafe { proc_pidinfo(libc::getpid(), 8, addr, b.as_mut_ptr() as *mut libc::c_void, b.len() as libc::c_int) };
+    if r != b.len() as libc::c_int {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let (start, size) = (u64_at(80), u64_at(88));
+    if addr < start || addr >= start + size {
+        return None;
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&b[248..]).ok().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    Some((if path.is_empty() { "-".into() } else { path }, u32_at(60), u32_at(52), u32_at(72), u32_at(36), u32_at(64), u32_at(68)))
+}
+
+/// A translation file's block count, code length and code offset, and its (pc, offset) entries, read as the format is
+/// written, without its checks (what a damaged file says), and without reading its code: a whole-file read would leave
+/// megabytes in the heap of a process whose footprint is being measured.
+fn file_layout(path: &std::path::Path) -> (usize, usize, usize, Vec<(u64, u64)>) {
+    let Ok(mut f) = std::fs::File::open(path) else { return (0, 0, 0, vec![]) };
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut h = [0u8; 32];
+    if f.read_exact(&mut h).is_err() {
+        return (0, 0, 0, vec![]);
+    }
+    let rd = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let n = (rd(&h, 16) as usize).min(len.saturating_sub(32) / 16);
+    let mut idx = vec![0u8; 16 * n];
+    let n = if f.read_exact(&mut idx).is_ok() { n } else { 0 };
+    let entries = (0..n).map(|i| (rd(&idx, 16 * i), rd(&idx, 16 * i + 8))).collect();
+    (n, rd(&h, 24) as usize, code_offset(n), entries)
+}
+
+/// `k` bytes of `path` at `off`.
+fn file_bytes(path: &std::path::Path, off: usize, k: usize) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let mut b = vec![0u8; k];
+    match std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut b, off as u64)) {
+        Ok(()) => b,
+        Err(_) => vec![],
+    }
+}
+
+/// The real path of `p` (as a region names its file: the store may be reached through a symbolic link, /var).
+fn real(p: &std::path::Path) -> String {
+    std::fs::canonicalize(p).unwrap_or_else(|e| panic!("{p:?}: {e}")).to_string_lossy().into_owned()
+}
+
+fn build_in_child() {
+    let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
+    let at = u64::from_str_radix(&std::env::var("MCL_MAP_AT").unwrap(), 16).unwrap();
+    let (start, end, entries) = map_image(at, std::env::var_os("MCL_MAP_BIG").is_some());
+    register_main(&path_of(tag), [tag; 16], start, end, entries);
+    save_profile();
+}
+
+/// One block run at `host` for a cpu at `pc`: (x0, the pc it left at).
+fn run_block(pc: u64, host: u64) -> (u64, u64) {
+    let mut cpu = maclator_core::cpu::Cpu::new();
+    cpu.pc = pc;
+    cpu.x[30] = RET_TO;
+    crate::jit::enter_for_tests(&mut *cpu, host);
+    (cpu.x[0], cpu.pc)
+}
+
+fn write_report(path: &std::path::Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn load_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
+    let at = u64::from_str_radix(&std::env::var("MCL_MAP_AT").unwrap(), 16).unwrap();
+    let (start, end, entries) = map_image(at, std::env::var_os("MCL_MAP_BIG").is_some());
+    let second = std::env::var("MCL_MAP_TAG2").ok().map(|t| {
+        let t: u8 = t.parse().unwrap();
+        let (s, e, en) = map_image(SMALL_AT_2, false);
+        (t, s, e, en)
+    });
+    if let Ok(profile) = std::env::var("MCL_MAP_SANDBOX") {
+        assert!(crate::sandboxcheck::tests::apply(&profile), "the sandbox profile could not be applied");
+    }
+    register_main(&path_of(tag), [tag; 16], start, end, entries);
+    if let Some((t, s, e, en)) = &second {
+        register_main(&path_of(*t), [*t; 16], *s, *e, en.clone());
+    }
+    let file = cache_dir().join(format!("{}.aot", key_of(tag, at)));
+    let (n, code_len, code_off, index) = file_layout(&file);
+    let fp0 = footprint();
+    ensure_loaded();
+    let fp1 = footprint();
+    let registered = index.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count();
+    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\n");
+    let host = crate::jit::lookup(start);
+    if let Some(h) = host {
+        let (path, share, refs, obj, res, private, shared) = region(h).unwrap_or(("none".into(), 0, 0, 0, 0, 0, 0));
+        r += &format!("host={h:#x}\nregion_file={path}\nshare_mode={share}\nref_count={refs}\nobj_id={obj:#x}\nresident={res}\nprivate_resident={private}\nshared_resident={shared}\n");
+        // The block's code as the process sees it, against the file's bytes for it.
+        if let Some(&(_, off)) = index.iter().find(|(pc, _)| *pc == start) {
+            let k = 32.min(code_len.saturating_sub(off as usize));
+            let want = file_bytes(&file, code_off + off as usize, k);
+            let got = unsafe { std::slice::from_raw_parts(h as *const u8, k) };
+            r += &format!("bytes_equal={}\n", (k > 0 && got == &want[..]) as u8);
+            // Read every page of the code, as a run that touches it all would.
+            let base = h - off;
+            let mut sum = 0u64;
+            for o in (0..code_len).step_by(4096) {
+                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile((base + o as u64) as *const u8) } as u64);
+            }
+            std::hint::black_box(sum);
+        }
+        r += &format!("fp2={}\n", footprint());
+        let (x0, pc) = run_block(start, h);
+        r += &format!("x0={x0}\npc={pc:#x}\n");
+    } else {
+        r += "host=none\n";
+    }
+    if let Some((t, s, _, _)) = &second {
+        let k2 = key_of(*t, *s);
+        r += &format!("registered2={}\n", file_layout(&cache_dir().join(format!("{k2}.aot"))).3.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count());
+        if let Some(h2) = crate::jit::lookup(*s) {
+            r += &format!("region_file2={}\n", region(h2).map(|x| x.0).unwrap_or_else(|| "none".into()));
+            let (x0, _) = run_block(*s, h2);
+            r += &format!("x0_2={x0}\n");
+        }
+    }
+    r += &format!("attempts={}\n", MAP_ATTEMPTS.load(Ordering::SeqCst));
+    write_report(&report, &r);
+    // MCL_MAP_HOLD: stay mapped until the parent makes that file (at most 60 s), then (MCL_MAP_RERUN) run the block again.
+    if let Some(hold) = std::env::var_os("MCL_MAP_HOLD") {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !std::path::Path::new(&hold).exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if std::env::var_os("MCL_MAP_RERUN").is_some() {
+            if let Some(h) = host {
+                let (x0, pc) = run_block(start, h);
+                write_report(&report.with_extension("after"), &format!("x0_after={x0}\npc_after={pc:#x}\n"));
+            }
+        }
+    }
+}
+
+type Report = HashMap<String, String>;
+
+fn parse(text: &str) -> Report {
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn get<'a>(r: &'a Report, k: &str) -> &'a str {
+    r.get(k).map(String::as_str).unwrap_or("absent")
+}
+
+fn num(r: &Report, k: &str) -> u64 {
+    get(r, k).parse().unwrap_or_else(|_| panic!("{k} is {:?} in {r:?}", get(r, k)))
+}
+
+/// A test's own store; removed when the test ends.
+struct MapRun {
+    dir: std::path::PathBuf,
+    test: &'static str,
+    loads: std::cell::Cell<u32>,
+}
+
+impl MapRun {
+    fn new(test: &'static str, tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mcl-map-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+        MapRun { dir, test, loads: std::cell::Cell::new(0) }
+    }
+
+    fn store(&self) -> std::path::PathBuf {
+        self.dir.join("cache")
+    }
+
+    fn aot(&self, tag: u8, at: u64) -> std::path::PathBuf {
+        self.store().join(format!("{}.aot", key_of(tag, at)))
+    }
+
+    fn cmd(&self, role: &str, tag: u8, at: u64, big: bool, env: &[(&str, &str)]) -> std::process::Command {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", self.test, "--test-threads=1", "--nocapture"])
+            .env("MCL_MAP_ROLE", role)
+            .env("MCL_MAP_TAG", tag.to_string())
+            .env("MCL_MAP_AT", format!("{at:x}"))
+            .env("MACLATOR_CACHE", self.store())
+            .env("MACLATOR_STATS", "1");
+        for k in [
+            "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD", "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MACLATOR_AOT_MAP",
+            "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
+            "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_NO_MAP_PRECHECK", "MCL_ONCE_ROLE",
+        ] {
+            c.env_remove(k);
+        }
+        if big {
+            c.env("MCL_MAP_BIG", "1");
+        }
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        c
+    }
+
+    /// Build image `tag` at `at` (in the child, synchronously); its translation must then exist.
+    fn build(&self, tag: u8, at: u64, big: bool) {
+        let out = self.cmd("build", tag, at, big, &[("MACLATOR_AOT_SYNC", "1")]).output().unwrap();
+        assert!(out.status.success(), "a build failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert!(self.aot(tag, at).is_file(), "the build left no translation: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn report_path(&self) -> std::path::PathBuf {
+        self.loads.set(self.loads.get() + 1);
+        self.dir.join(format!("report-{}.txt", self.loads.get()))
+    }
+
+    /// One load, to its end; it must succeed. Its report (and its stderr, as `stderr`).
+    fn load(&self, tag: u8, at: u64, big: bool, env: &[(&str, &str)]) -> Report {
+        let rp = self.report_path();
+        let out = self.cmd("load", tag, at, big, env).env("MCL_MAP_REPORT", &rp).env("MACLATOR_NO_AOT_BUILD", "1").output().unwrap();
+        assert!(out.status.success(), "a load failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        let mut r = parse(&std::fs::read_to_string(&rp).unwrap_or_else(|e| panic!("no report ({e}): {}", String::from_utf8_lossy(&out.stderr))));
+        r.insert("stderr".into(), String::from_utf8_lossy(&out.stderr).replace('\n', " | "));
+        r
+    }
+
+    /// A load that stays mapped until `release` is called: the child, its report (once written) and the hold file.
+    fn load_held(&self, tag: u8, at: u64, big: bool, env: &[(&str, &str)], rerun: bool) -> (std::process::Child, Report, std::path::PathBuf, std::path::PathBuf) {
+        let rp = self.report_path();
+        let hold = rp.with_extension("hold");
+        let mut c = self.cmd("load", tag, at, big, env);
+        c.env("MCL_MAP_REPORT", &rp).env("MACLATOR_NO_AOT_BUILD", "1").env("MCL_MAP_HOLD", &hold);
+        if rerun {
+            c.env("MCL_MAP_RERUN", "1");
+        }
+        let child = c.spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while !rp.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = parse(&std::fs::read_to_string(&rp).unwrap_or_else(|e| panic!("a held load wrote no report in 60 s: {e}")));
+        (child, r, hold, rp)
+    }
+}
+
+/// Let a held load go on, and wait for its end: it must succeed.
+fn release(child: std::process::Child, hold: &std::path::Path) {
+    std::fs::write(hold, b"").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "a held load failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+impl Drop for MapRun {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+macro_rules! child_or {
+    () => {
+        match std::env::var("MCL_MAP_ROLE").as_deref() {
+            Ok("build") => {
+                build_in_child();
+                return;
+            }
+            Ok("load") => {
+                load_in_child();
+                return;
+            }
+            _ => {}
+        }
+    };
+}
+
+const MAP_ON: (&str, &str) = ("MACLATOR_AOT_MAP", "1");
+
+/// With mapping on, the translation's code is the file's: the block is in a region backed by the translation file, private
+/// and with no page of its own, holds the file's bytes, and runs (x0 = 42, left to x30). The control: with mapping off (the
+/// default) the same load copies, and the block runs from the code cache.
+#[test]
+fn a_translation_is_mapped_from_its_file_and_runs() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_is_mapped_from_its_file_and_runs", "runs");
+    run.build(1, SMALL_AT, false);
+    let aot = real(&run.aot(1, SMALL_AT));
+    let copy = run.load(1, SMALL_AT, false, &[]);
+    assert!(num(&copy, "registered") >= 1, "control: the translation loads: {copy:?}");
+    assert_eq!((num(&copy, "x0"), get(&copy, "pc")), (42, "0x55550000"), "control: the copied block runs: {copy:?}");
+    assert_ne!(get(&copy, "region_file"), aot, "control: a copy is not in the file's region: {copy:?}");
+    assert_eq!(num(&copy, "attempts"), 0, "control: with mapping off nothing is mapped: {copy:?}");
+    let map = run.load(1, SMALL_AT, false, &[MAP_ON]);
+    assert!(num(&map, "registered") >= 1, "the translation loads: {map:?}");
+    assert_eq!(num(&map, "registered"), num(&map, "blocks"), "every block of the file is registered: {map:?}");
+    assert_eq!(get(&map, "region_file"), aot, "the block is in a region backed by the translation file: {map:?}");
+    assert_eq!(num(&map, "private_resident"), 0, "a mapped translation has no page of the process's own: {map:?}");
+    assert_eq!(num(&map, "bytes_equal"), 1, "the block's code is the file's: {map:?}");
+    assert_eq!((num(&map, "x0"), get(&map, "pc")), (42, "0x55550000"), "the mapped block runs: {map:?}");
+    assert_eq!(num(&map, "attempts"), 1, "one mapping, for the one image: {map:?}");
+}
+
+/// The point of mapping: a large translation copied is the process's own memory, its whole length; mapped, it costs almost
+/// none of it, though every page of its code is read.
+#[test]
+fn mapping_reduces_translation_footprint() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::mapping_reduces_translation_footprint", "footprint");
+    let t0 = Instant::now();
+    run.build(2, BIG_AT, true);
+    let built = t0.elapsed();
+    let copy = run.load(2, BIG_AT, true, &[]);
+    let map = run.load(2, BIG_AT, true, &[MAP_ON]);
+    let code_len = num(&map, "code_len");
+    // Loading registers every block in the dispatcher's table, in either mode (the heap); the code is what differs.
+    let cost = |r: &Report| num(r, "fp2").saturating_sub(num(r, "fp0"));
+    let load = |r: &Report| num(r, "fp1").saturating_sub(num(r, "fp0"));
+    let read = |r: &Report| num(r, "fp2").saturating_sub(num(r, "fp1"));
+    println!(
+        "map-footprint| blocks {} code_len {code_len} B (built in {:.1} s); copied: load {} B, then reading every page and running a block {} B, total {} B; mapped: load {} B, then {} B, total {} B; copied - mapped {} B",
+        num(&map, "blocks"),
+        built.as_secs_f64(),
+        load(&copy),
+        read(&copy),
+        cost(&copy),
+        load(&map),
+        read(&map),
+        cost(&map),
+        cost(&copy) as i64 - cost(&map) as i64
+    );
+    assert!(code_len >= 2 << 20, "control: the translation is large ({code_len} B)");
+    assert!(cost(&copy) >= code_len * 3 / 4, "control: a copied translation is charged ({} B for {code_len} B): {copy:?}", cost(&copy));
+    assert_eq!(get(&map, "region_file"), real(&run.aot(2, BIG_AT)), "mapped: {map:?}");
+    assert!(cost(&copy).saturating_sub(cost(&map)) >= code_len * 3 / 4, "mapping saved only {} B of footprint for {code_len} B of code: {copy:?} {map:?}", cost(&copy).saturating_sub(cost(&map)));
+    assert!(read(&map) < code_len / 8, "reading every page of the mapped code cost {} B of footprint for {code_len} B: {map:?}", read(&map));
+    assert_eq!((num(&map, "x0"), num(&copy, "x0")), (42, 42), "both run");
+}
+
+/// Two processes that map one translation map one object: the second sees the first's mapping in the object's reference
+/// count, and has no page of its own. The control: two copies, alive together, are two objects.
+#[test]
+fn two_processes_share_a_mapped_translation() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::two_processes_share_a_mapped_translation", "share");
+    run.build(3, BIG_AT, true);
+    let (ca, a, hold_a, _) = run.load_held(3, BIG_AT, true, &[], false);
+    let (cb, b, hold_b, _) = run.load_held(3, BIG_AT, true, &[], false);
+    release(ca, &hold_a);
+    release(cb, &hold_b);
+    assert_ne!(get(&a, "obj_id"), get(&b, "obj_id"), "control: two copies alive together are two objects: {a:?} {b:?}");
+    let (cm, m, hold_m, _) = run.load_held(3, BIG_AT, true, &[MAP_ON], false);
+    let n = run.load(3, BIG_AT, true, &[MAP_ON]);
+    release(cm, &hold_m);
+    let aot = real(&run.aot(3, BIG_AT));
+    assert_eq!((get(&m, "region_file"), get(&n, "region_file")), (aot.as_str(), aot.as_str()), "both mapped: {m:?} {n:?}");
+    assert_eq!(get(&m, "obj_id"), get(&n, "obj_id"), "two processes mapping one translation map one object: {m:?} {n:?}");
+    assert!(num(&n, "ref_count") > num(&m, "ref_count"), "the second mapping is counted on the first's object: {m:?} {n:?}");
+    assert_eq!(num(&n, "private_resident"), 0, "the second has no page of its own: {n:?}");
+    assert!(num(&n, "shared_resident") >= 1, "its pages are shared: {n:?}");
+}
+
+/// A mapping the kernel refuses (here its sandbox, asked by no check first) leaves the translation copied, and running; a
+/// refusal by policy is not tried again: a second image in the same process is copied without a mapping. The control:
+/// with mapping off nothing is tried.
+#[test]
+fn a_refused_mapping_falls_back_to_a_copy() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_refused_mapping_falls_back_to_a_copy", "refused");
+    run.build(4, SMALL_AT, false);
+    run.build(5, SMALL_AT_2, false);
+    let store = std::fs::canonicalize(run.store()).unwrap();
+    let deny = format!("(version 1)(allow default)(deny file-map-executable (subpath \"{}\"))", store.display());
+    let aot = real(&run.aot(4, SMALL_AT));
+    let off = run.load(4, SMALL_AT, false, &[("MCL_MAP_SANDBOX", &deny), ("MCL_MAP_TAG2", "5")]);
+    assert_eq!((num(&off, "attempts"), num(&off, "x0"), num(&off, "x0_2")), (0, 42, 42), "control: mapping off: {off:?}");
+    let r = run.load(4, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny), ("MCL_TEST_NO_MAP_PRECHECK", "1"), ("MCL_MAP_TAG2", "5")]);
+    assert_eq!(num(&r, "attempts"), 1, "the first image's mapping was tried and refused; the second's was not tried: {r:?}");
+    assert!(num(&r, "registered") >= 1 && num(&r, "registered2") >= 1, "both translations are loaded: {r:?}");
+    assert_ne!(get(&r, "region_file"), aot, "the refused translation is copied: {r:?}");
+    assert_eq!((num(&r, "x0"), num(&r, "x0_2")), (42, 42), "both copied blocks run: {r:?}");
+}
+
+/// A sandbox that does not allow mapping the file executable is asked first, so nothing is mapped (and the sandbox logs no
+/// refusal). The control: a sandbox that allows it maps.
+#[test]
+fn a_sandbox_that_forbids_mapping_is_asked_before_mapping() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_sandbox_that_forbids_mapping_is_asked_before_mapping", "precheck");
+    run.build(6, SMALL_AT, false);
+    let store = std::fs::canonicalize(run.store()).unwrap();
+    let aot = real(&run.aot(6, SMALL_AT));
+    let allow = run.load(6, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", "(version 1)(allow default)")]);
+    assert_eq!(get(&allow, "region_file"), aot, "control: sandboxed, with mapping allowed, it maps: {allow:?}");
+    let deny = format!("(version 1)(allow default)(deny file-map-executable (subpath \"{}\"))", store.display());
+    let r = run.load(6, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny)]);
+    assert_eq!(num(&r, "attempts"), 0, "a mapping the sandbox forbids is not tried: {r:?}");
+    assert!(num(&r, "registered") >= 1, "the translation is copied instead: {r:?}");
+    assert_eq!(num(&r, "x0"), 42, "and runs: {r:?}");
+}
+
+/// A translation that fails a check the store makes of every translation (a cut file, another format, an index entry
+/// outside the image, a file others may write) is neither mapped nor loaded. The control: the sound file maps.
+#[test]
+fn a_translation_that_fails_its_checks_is_not_mapped() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_that_fails_its_checks_is_not_mapped", "checks");
+    run.build(7, SMALL_AT, false);
+    let p = run.aot(7, SMALL_AT);
+    let sound = std::fs::read(&p).unwrap();
+    let ok = run.load(7, SMALL_AT, false, &[MAP_ON]);
+    assert_eq!(get(&ok, "region_file"), real(&p), "control: the sound file maps: {ok:?}");
+    let put = |b: &[u8], mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&p, b).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mut version = sound.clone();
+    version[8] ^= 1;
+    let mut outside = sound.clone();
+    outside[32..40].copy_from_slice(&(SMALL_AT + 0x10_0000).to_le_bytes());
+    for (what, bytes, mode) in [
+        ("a file cut short", sound[..sound.len() - 1].to_vec(), 0o600),
+        ("another format", version, 0o600),
+        ("an index entry outside the image", outside, 0o600),
+        ("a group-writable file", sound.clone(), 0o620),
+    ] {
+        put(&bytes, mode);
+        let r = run.load(7, SMALL_AT, false, &[MAP_ON]);
+        assert_eq!((get(&r, "host"), num(&r, "attempts"), num(&r, "registered")), ("none", 0, 0), "{what}: {r:?}");
+    }
+    put(&sound, 0o600);
+    let again = run.load(7, SMALL_AT, false, &[MAP_ON]);
+    assert_eq!(get(&again, "region_file"), real(&p), "control: sound again, it maps: {again:?}");
+}
+
+/// A translation published again (by rename, as a build publishes) or retired (unlinked) while a process has it mapped
+/// leaves that process on the file as it mapped it: its block runs on. The new file's code here is all int3, so a process
+/// that ran it would trap.
+#[test]
+fn a_mapped_translation_runs_on_after_its_file_is_replaced() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_mapped_translation_runs_on_after_its_file_is_replaced", "replaced");
+    run.build(8, SMALL_AT, false);
+    let p = run.aot(8, SMALL_AT);
+    let (child, r, hold, rp) = run.load_held(8, SMALL_AT, false, &[MAP_ON], true);
+    assert_eq!(get(&r, "region_file"), real(&p), "mapped: {r:?}");
+    let (n, _, code_off, _) = file_layout(&p);
+    assert!(n >= 1, "control: the file has blocks");
+    let mut traps = std::fs::read(&p).unwrap();
+    traps[code_off..].fill(0xcc);
+    let tmp = p.with_extension("aot.replace.tmp");
+    std::fs::write(&tmp, &traps).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
+    release(child, &hold);
+    let after = parse(&std::fs::read_to_string(rp.with_extension("after")).unwrap());
+    assert_eq!((num(&after, "x0_after"), get(&after, "pc_after")), (42, "0x55550000"), "the block runs on from the file as mapped: {after:?}");
+    // Retired: another image's translation, unlinked (as the store retires one) under a process that has it mapped.
+    run.build(10, SMALL_AT_2, false);
+    let q = run.aot(10, SMALL_AT_2);
+    let (child, r, hold, rp) = run.load_held(10, SMALL_AT_2, false, &[MAP_ON], true);
+    assert_eq!(get(&r, "region_file"), real(&q), "mapped: {r:?}");
+    std::fs::remove_file(&q).unwrap();
+    release(child, &hold);
+    let after = parse(&std::fs::read_to_string(rp.with_extension("after")).unwrap());
+    assert_eq!(num(&after, "x0_after"), 42, "the block runs on from the unlinked file: {after:?}");
+}
+
+/// A process whose code-signing flags enforce code signing copies (a translation is unsigned, and an unsigned page run
+/// under enforcement is a violation it may be killed for). The control: the flags read for a translated platform program
+/// (fstyp, 0x26014801: no enforcement) map.
+#[test]
+fn a_process_under_code_signing_enforcement_copies() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_process_under_code_signing_enforcement_copies", "signing");
+    run.build(9, SMALL_AT, false);
+    let aot = real(&run.aot(9, SMALL_AT));
+    let ok = run.load(9, SMALL_AT, false, &[MAP_ON, ("MCL_TEST_CS_FLAGS", "26014801")]);
+    assert_eq!(get(&ok, "region_file"), aot, "control: no enforcement, it maps: {ok:?}");
+    for flags in ["26015801", "26016801"] {
+        let r = run.load(9, SMALL_AT, false, &[MAP_ON, ("MCL_TEST_CS_FLAGS", flags)]);
+        assert_eq!((num(&r, "attempts"), num(&r, "x0")), (0, 42), "flags {flags}: copied, not mapped, and runs: {r:?}");
+        assert_ne!(get(&r, "region_file"), aot, "flags {flags}: {r:?}");
+    }
+}
