@@ -417,18 +417,23 @@ fn main() {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);
     }
     // The kernel's executable_cdhash= and executable_boothash= for the program, when the kernel started this process
-    // as the program the guest runs and its runtime handed them on (apple_strings.rs); otherwise none.
-    let code_signing = apple_strings::for_guest(&own_apple, kernel_route && spawn::is_main_image(&exe));
-    if syscalls::TRACE.load(Ordering::Relaxed) {
-        eprintln!("[maclator] the kernel's code-signing strings for the guest: {}", if code_signing.is_empty() { "none" } else { "handed on" });
-    }
-    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, &code_signing) {
+    // as the file the guest runs and its runtime handed them on (apple_strings.rs); the loader gives them only to the
+    // slice whose signature has that CDHash. Otherwise none.
+    let code_signing = apple_strings::for_guest(&own_apple, spawn::kernel_started(kernel_route, &exe));
+    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, code_signing.as_deref().unwrap_or(&[])) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("maclator: {e}");
             std::process::exit(1);
         }
     };
+    if syscalls::TRACE.load(Ordering::Relaxed) {
+        let given = match (&code_signing, &loaded.code_signing) {
+            (Err(why), _) | (Ok(_), Err(why)) => format!("none ({why})"),
+            (Ok(_), Ok(())) => "handed on".to_string(),
+        };
+        eprintln!("[maclator] the kernel's code-signing strings for the guest: {given}");
+    }
     let (lo, hi) = loaded.main.macho.vm_range();
     symbols::add_image(lo.wrapping_add(loaded.main.slide), hi.wrapping_add(loaded.main.slide), exe.rsplit('/').next().unwrap_or(&exe));
     let (lo, hi) = loaded.dyld.macho.vm_range();

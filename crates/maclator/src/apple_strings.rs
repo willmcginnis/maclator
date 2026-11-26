@@ -27,7 +27,8 @@ const NAMES: [&str; 2] = ["executable_cdhash", "executable_boothash"];
 const MAX_ENTRIES: usize = 4096;
 
 /// This process's own apple[] strings: the list after the environment's terminating NULL, on the stack the kernel (or
-/// the kernel's translator runtime) built. Empty if it cannot be read.
+/// the kernel's translator runtime) built. Empty if it cannot be read. Read it before anything changes the environment
+/// (main does so first): an unsetenv works on the very array the walk crosses.
 pub(crate) fn own() -> Vec<String> {
     extern "C" {
         fn _NSGetArgc() -> *mut libc::c_int;
@@ -66,18 +67,22 @@ pub(crate) fn own() -> Vec<String> {
     }
 }
 
+/// Why the guest gets neither string, for the trace.
+pub(crate) type Why = &'static str;
+
 /// The value the kernel writes for both: 20 bytes as 40 lowercase hex digits ("%02x" each).
 fn kernel_form(v: &str) -> bool {
     v.len() == 40 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The guest's two strings from this process's apple[] list `own`: both, in the kernel's order and with the kernel's
-/// values, when `kernel_started_it` (the kernel started this process as the program the guest runs) and the runtime
-/// handed on both in the kernel's form; otherwise none. The translator's own `executable_cdhash=` and
-/// `executable_boothash=` describe the translator's file, never the program, and are never taken.
-pub(crate) fn for_guest(own: &[String], kernel_started_it: bool) -> Vec<String> {
+/// values, when `kernel_started_it` (the kernel started this process as the file the guest runs) and the runtime handed
+/// on each exactly once in the kernel's form; otherwise none, and why. The translator's own `executable_cdhash=` and
+/// `executable_boothash=` describe the translator's file, never the program, and are never taken. The loader then gives
+/// them only to a slice whose code signature has that CDHash (`for_this_image`).
+pub(crate) fn for_guest(own: &[String], kernel_started_it: bool) -> Result<Vec<String>, Why> {
     if !kernel_started_it {
-        return Vec::new();
+        return Err("the kernel did not start this process as the file the guest runs");
     }
     let mut out = Vec::with_capacity(NAMES.len());
     for name in NAMES {
@@ -85,10 +90,115 @@ pub(crate) fn for_guest(own: &[String], kernel_started_it: bool) -> Vec<String> 
         let mut found = own.iter().filter_map(|s| s.strip_prefix(key.as_str()));
         match (found.next(), found.next()) {
             (Some(v), None) if kernel_form(v) => out.push(format!("{name}={v}")),
-            _ => return Vec::new(),
+            (None, _) => return Err("the kernel's runtime handed on not both (an older runtime, or an unsigned program)"),
+            (Some(_), Some(_)) => return Err("a string handed on twice"),
+            (Some(_), None) => return Err("a value not in the kernel's form"),
         }
     }
-    out
+    Ok(out)
+}
+
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x1000;
+const CSSLOT_ALTERNATE_CODEDIRECTORY_LIMIT: u32 = 0x1005;
+
+/// The CDHash the kernel records for the code signature `sig` (the bytes a slice's LC_CODE_SIGNATURE names), as 40
+/// lowercase hex digits; None where the kernel would refuse the signature or it cannot be read. As xnu's
+/// cs_validate_csblob and ubc_cs_blob_add (bsd/kern/ubc_subr.c): of the CodeDirectories in the primary slot and the
+/// alternate slots, the first of the best hash type (SHA-384, then SHA-256, then SHA-256 truncated, then SHA-1:
+/// hashPriorities), two of one rank refused; that CodeDirectory, its own length, hashed with its own hash type; the
+/// first 20 bytes.
+pub(crate) fn kernel_cdhash(sig: &[u8]) -> Option<String> {
+    extern "C" {
+        fn CC_SHA1(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
+        fn CC_SHA256(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
+        fn CC_SHA384(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let be = |o: usize| sig.get(o..o.checked_add(4)?).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    if be(0)? != CSMAGIC_EMBEDDED_SIGNATURE {
+        return None;
+    }
+    let length = be(4)? as usize;
+    let count = be(8)? as usize;
+    if length > sig.len() || length < 12 || (length - 12) / 8 < count {
+        return None;
+    }
+    // (rank, offset, length, hash type) of the best CodeDirectory so far
+    let mut best: Option<(u32, usize, usize, u8)> = None;
+    for n in 0..count {
+        let (typ, off) = (be(12 + 8 * n)?, be(16 + 8 * n)? as usize);
+        if typ != CSSLOT_CODEDIRECTORY && !(CSSLOT_ALTERNATE_CODEDIRECTORIES..CSSLOT_ALTERNATE_CODEDIRECTORY_LIMIT).contains(&typ) {
+            continue;
+        }
+        let cdlen = be(off.checked_add(4)?)? as usize;
+        if be(off)? != CSMAGIC_CODEDIRECTORY || cdlen < 44 || off.checked_add(cdlen)? > length {
+            return None;
+        }
+        let hash_type = *sig.get(off + 37)?;
+        let rank = match hash_type {
+            1 => 1, // SHA-1
+            3 => 2, // SHA-256 truncated
+            2 => 3, // SHA-256
+            4 => 4, // SHA-384
+            _ => 0, // not supported
+        };
+        match best {
+            None => best = Some((rank, off, cdlen, hash_type)),
+            Some((r, ..)) if rank > r => best = Some((rank, off, cdlen, hash_type)),
+            Some((r, ..)) if rank == r => return None, // two CodeDirectories of one hash type: the kernel refuses it
+            _ => {}
+        }
+    }
+    let (_, off, cdlen, hash_type) = best?;
+    let cd = &sig[off..off + cdlen];
+    let mut md = [0u8; 48];
+    let len = u32::try_from(cd.len()).ok()?;
+    unsafe {
+        match hash_type {
+            1 => CC_SHA1(cd.as_ptr() as *const libc::c_void, len, md.as_mut_ptr()),
+            2 | 3 => CC_SHA256(cd.as_ptr() as *const libc::c_void, len, md.as_mut_ptr()),
+            4 => CC_SHA384(cd.as_ptr() as *const libc::c_void, len, md.as_mut_ptr()),
+            _ => return None,
+        };
+    }
+    Some(md[..20].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// LC_CODE_SIGNATURE's (dataoff, datasize), from the slice's start, in a 64-bit Mach-O's header and load commands
+/// `h`; None if there is none, or the commands cannot be walked. At most 64 MiB, a bound of Maclator's own.
+pub(crate) fn code_signature_range(h: &[u8]) -> Option<(u64, u64)> {
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+    let rd = |o: usize| h.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let ncmds = rd(16)?;
+    let mut p = 32usize;
+    for _ in 0..ncmds {
+        let (cmd, size) = (rd(p)?, rd(p + 4)? as usize);
+        if size < 8 {
+            return None;
+        }
+        if cmd == LC_CODE_SIGNATURE {
+            let (off, len) = (rd(p + 8)? as u64, rd(p + 12)? as u64);
+            return (len > 0 && len <= 64 << 20).then_some((off, len));
+        }
+        p = p.checked_add(size)?;
+    }
+    None
+}
+
+/// Whether the two strings `strings` (for_guest's) belong to the image whose code signature, as mapped, is `sig`: its
+/// CDHash must be the kernel's executable_cdhash. So they reach only an image whose selected CodeDirectory is the one
+/// the kernel hashed (not another slice of the same file, nor a file put in its place after the exec, unless it
+/// carries that same CodeDirectory); the code pages themselves are not hashed here.
+pub(crate) fn for_this_image(strings: &[String], sig: Option<&[u8]>) -> Result<(), Why> {
+    let want = strings.iter().find_map(|s| s.strip_prefix("executable_cdhash=")).ok_or("no executable_cdhash= to check")?;
+    let Some(sig) = sig else { return Err("the image the guest runs has no code signature") };
+    match kernel_cdhash(sig) {
+        Some(have) if have == want => Ok(()),
+        Some(_) => Err("the image the guest runs is not the one the kernel hashed (another slice or another file)"),
+        None => Err("the code signature of the image the guest runs cannot be read as the kernel reads it"),
+    }
 }
 
 #[cfg(test)]
@@ -112,14 +222,18 @@ mod tests {
         ])
     }
 
+    fn both() -> Vec<String> {
+        v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")])
+    }
+
     #[test]
     fn a_program_the_kernel_started_gets_both_strings_back_unchanged() {
-        assert_eq!(for_guest(&handed_on(), true), v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]));
+        assert_eq!(for_guest(&handed_on(), true), Ok(both()));
     }
 
     #[test]
     fn a_program_the_kernel_did_not_start_gets_neither() {
-        assert!(for_guest(&handed_on(), false).is_empty());
+        assert_eq!(for_guest(&handed_on(), false), Err("the kernel did not start this process as the file the guest runs"));
     }
 
     /// Started directly or re-launched, the translator's list holds the kernel's strings for the translator's own file:
@@ -127,11 +241,11 @@ mod tests {
     #[test]
     fn the_translators_own_strings_never_reach_the_guest() {
         let own = v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}"), "stack_guard=0x1"]);
-        assert!(for_guest(&own, true).is_empty());
-        assert!(for_guest(&own, false).is_empty());
-        let mut both = own.clone();
-        both.extend(handed_on());
-        assert_eq!(for_guest(&both, true), v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]));
+        assert!(for_guest(&own, true).is_err());
+        assert!(for_guest(&own, false).is_err());
+        let mut mixed = own.clone();
+        mixed.extend(handed_on());
+        assert_eq!(for_guest(&mixed, true), Ok(both()));
     }
 
     /// The kernel gives both or neither, so the guest does too.
@@ -139,7 +253,7 @@ mod tests {
     fn one_string_alone_gives_neither() {
         for gone in ["maclator_guest_executable_cdhash=", "maclator_guest_executable_boothash="] {
             let own: Vec<String> = handed_on().into_iter().filter(|s| !s.starts_with(gone)).collect();
-            assert!(for_guest(&own, true).is_empty(), "without {gone}");
+            assert!(for_guest(&own, true).is_err(), "without {gone}");
         }
     }
 
@@ -156,7 +270,7 @@ mod tests {
                 .into_iter()
                 .map(|s| if s.starts_with("maclator_guest_executable_boothash=") { format!("maclator_guest_executable_boothash={bad}") } else { s })
                 .collect();
-            assert!(for_guest(&own, true).is_empty(), "value {bad:?}");
+            assert_eq!(for_guest(&own, true), Err("a value not in the kernel's form"), "value {bad:?}");
         }
     }
 
@@ -164,7 +278,124 @@ mod tests {
     fn a_name_handed_on_twice_gives_neither() {
         let mut own = handed_on();
         own.push(format!("maclator_guest_executable_boothash={}", BH.replace('0', "1")));
-        assert!(for_guest(&own, true).is_empty());
+        assert_eq!(for_guest(&own, true), Err("a string handed on twice"));
+    }
+
+    /// A thin or fat file's first slice of `cpu`: its offset in the file and its bytes.
+    fn slice_of(path: &str, cpu: u32) -> Option<(u64, Vec<u8>)> {
+        let mut f = std::fs::File::open(path).ok()?;
+        let slices = crate::slices::read_slices(&mut f).ok()?;
+        let s = slices.iter().find(|s| s.cpu == cpu)?;
+        let all = std::fs::read(path).ok()?;
+        Some((s.offset, all.get(s.offset as usize..(s.offset + s.size) as usize)?.to_vec()))
+    }
+
+    /// The signature bytes of a slice (its LC_CODE_SIGNATURE range, read from the file).
+    fn signature_of(slice: &[u8]) -> Option<Vec<u8>> {
+        let (off, len) = code_signature_range(slice)?;
+        Some(slice.get(off as usize..(off + len) as usize)?.to_vec())
+    }
+
+    /// Every slice of a file, as (offset, bytes).
+    fn all_slices(path: &str) -> Vec<(u64, Vec<u8>)> {
+        let mut f = std::fs::File::open(path).unwrap();
+        let all = std::fs::read(path).unwrap();
+        crate::slices::read_slices(&mut f)
+            .unwrap()
+            .iter()
+            .map(|s| (s.offset, all[s.offset as usize..(s.offset + s.size) as usize].to_vec()))
+            .collect()
+    }
+
+    /// The kernel's own CDHash of a live process, csops(CS_OPS_CDHASH): the instrument the parse is checked against.
+    fn csops_cdhash(pid: libc::pid_t) -> Option<String> {
+        extern "C" {
+            fn csops(pid: libc::pid_t, ops: u32, useraddr: *mut libc::c_void, usersize: libc::size_t) -> libc::c_int;
+        }
+        let mut h = [0u8; 20];
+        let r = unsafe { csops(pid, 5, h.as_mut_ptr() as *mut libc::c_void, h.len()) };
+        (r == 0).then(|| h.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// codesign's output lines for one architecture of a file.
+    fn codesign_lines(arch: &str, path: &str) -> Vec<String> {
+        let out = std::process::Command::new("/usr/bin/codesign").args(["-dvvv", "-a", arch, path]).output().expect("run codesign");
+        (String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout)).lines().map(str::to_string).collect()
+    }
+
+    /// The parse gives the kernel's CDHash, checked against two instruments independent of it: the kernel's own answer
+    /// for a live process (csops on /bin/sleep, started from this process: it must be the parse of one of the file's
+    /// slices, the one the kernel chose; from a parent under Rosetta 2 that is the x86_64 slice), and codesign's CDHash=
+    /// for /usr/bin/true's arm64e slice.
+    #[test]
+    fn the_cdhash_parse_gives_the_kernels() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("20").spawn().expect("start /bin/sleep");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let kernel = csops_cdhash(child.id() as libc::pid_t);
+        let _ = child.kill();
+        let _ = child.wait();
+        let kernel = kernel.expect("csops CS_OPS_CDHASH on a native /bin/sleep");
+        let parsed: Vec<Option<String>> = all_slices("/bin/sleep").iter().map(|(_, b)| signature_of(b).and_then(|s| kernel_cdhash(&s))).collect();
+        assert!(!parsed.is_empty() && parsed.iter().all(Option::is_some), "CONTROL: every slice of /bin/sleep parses: {parsed:?}");
+        assert!(parsed.iter().any(|p| p.as_deref() == Some(kernel.as_str())), "the kernel's CDHash {kernel} is none of the parsed slices' {parsed:?}");
+
+        let (_, slice) = slice_of("/usr/bin/true", crate::slices::CPU_TYPE_ARM64).expect("/usr/bin/true's arm64e slice");
+        let ours = kernel_cdhash(&signature_of(&slice).expect("signed")).expect("parse /usr/bin/true's signature");
+        let theirs = codesign_lines("arm64e", "/usr/bin/true").iter().find_map(|l| l.strip_prefix("CDHash=").map(str::to_string)).expect("codesign printed CDHash=");
+        assert_eq!(ours, theirs.trim(), "the parse is not codesign's CDHash of /usr/bin/true (arm64e)");
+    }
+
+    /// A signature with two CodeDirectories (SHA-1 in the primary slot, SHA-256 in an alternate: codesign's
+    /// --digest-algorithm=sha1,sha256 on a copy, which is never run): the kernel uses the SHA-256 one, as codesign's
+    /// CDHash= says, not the SHA-1 candidate. And the signatures the kernel refuses give no CDHash.
+    #[test]
+    fn the_best_codedirectory_is_chosen_and_a_refused_signature_gives_none() {
+        let d = std::env::temp_dir().join(format!("mcl-cdrank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let copy = d.join("two-digests");
+        std::fs::copy("/usr/bin/true", &copy).unwrap();
+        let c = copy.to_str().unwrap();
+        let st = std::process::Command::new("/usr/bin/codesign").args(["-f", "-s", "-", "--digest-algorithm=sha1,sha256", c]).output().expect("run codesign");
+        assert!(st.status.success(), "codesign failed: {}", String::from_utf8_lossy(&st.stderr));
+        let lines = codesign_lines("arm64e", c);
+        let best = lines.iter().find_map(|l| l.strip_prefix("CDHash=").map(|v| v.trim().to_string())).expect("CDHash=");
+        let sha1 = lines.iter().find_map(|l| l.strip_prefix("CandidateCDHash sha1=").map(|v| v.trim().to_string())).expect("CandidateCDHash sha1=");
+        assert_ne!(best, sha1, "CONTROL: the two candidates differ");
+        let (_, slice) = slice_of(c, crate::slices::CPU_TYPE_ARM64).expect("the copy's arm64e slice");
+        let good = signature_of(&slice).expect("signed");
+        assert_eq!(kernel_cdhash(&good).as_deref(), Some(best.as_str()), "not the SHA-256 CodeDirectory's CDHash");
+
+        let mut bad = good.clone();
+        bad[0] ^= 1; // not a SuperBlob
+        assert!(kernel_cdhash(&bad).is_none(), "bad magic");
+        assert!(kernel_cdhash(&good[..good.len().min(40)]).is_none(), "truncated");
+        // both CodeDirectories given one hash type: two of one rank, which the kernel refuses
+        let be = |b: &[u8], o: usize| u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
+        let count = be(&good, 8) as usize;
+        let cds: Vec<usize> = (0..count)
+            .filter(|&n| {
+                let t = be(&good, 12 + 8 * n);
+                t == 0 || (0x1000..0x1005).contains(&t)
+            })
+            .map(|n| be(&good, 16 + 8 * n) as usize)
+            .collect();
+        assert_eq!(cds.len(), 2, "CONTROL: the copy carries two CodeDirectories");
+        let mut dup = good.clone();
+        dup[cds[1] + 37] = dup[cds[0] + 37];
+        assert!(kernel_cdhash(&dup).is_none(), "two CodeDirectories of one hash type");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_strings_reach_only_the_image_the_kernel_hashed() {
+        let (_, slice) = slice_of("/usr/bin/true", crate::slices::CPU_TYPE_ARM64).expect("/usr/bin/true's arm64e slice");
+        let sig = signature_of(&slice).expect("signed");
+        let cd = kernel_cdhash(&sig).unwrap();
+        let strings = v(&[&format!("executable_cdhash={cd}"), &format!("executable_boothash={BH}")]);
+        assert_eq!(for_this_image(&strings, Some(&sig)), Ok(()));
+        assert!(for_this_image(&both(), Some(&sig)).is_err(), "another file's CDHash was accepted");
+        assert!(for_this_image(&strings, None).is_err(), "an unsigned image was accepted");
     }
 
     /// The list this process really started with (here the test binary's, as the kernel or Rosetta 2 built it): it

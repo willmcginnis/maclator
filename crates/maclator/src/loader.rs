@@ -26,6 +26,8 @@ pub struct Loaded {
     pub sp: u64,
     pub stack_lo: u64,
     pub stack_hi: u64,
+    /// Whether the guest got the kernel's code-signing strings, and if not why (none asked for, or the check refused).
+    pub code_signing: Result<(), crate::apple_strings::Why>,
 }
 
 fn map_image(path: &str, macho: &MachO, want_base: u64) -> std::io::Result<Image> {
@@ -204,8 +206,10 @@ fn file_ids(path: &str) -> (u64, u64) {
 
 /// Map `exe` and `dyld_path` and build the guest's first stack: argv, envp and the apple[] strings. `code_signing` is
 /// the kernel's executable_cdhash= and executable_boothash= for the program when the translator has them, or nothing;
-/// they go where the kernel puts them, after dyld_file=. The translator never makes a boot hash of its
-/// own: without the kernel's values the guest gets neither string.
+/// they go where the kernel puts them, after dyld_file=, and only if the code signature of the main image as mapped has
+/// that CDHash (apple_strings::for_this_image), so another slice of the file, or another file, gets neither
+/// unless it carries that same CodeDirectory. The translator never makes a boot hash of its own: without the kernel's
+/// values the guest gets neither string.
 pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_signing: &[String]) -> std::io::Result<(Loaded, Box<Cpu>)> {
     let main_m = MachO::open_arm64(exe, false)?;
     if main_m.filetype != crate::macho::MH_EXECUTE {
@@ -228,6 +232,12 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
         unmap_image(&main);
         return Err(std::io::Error::other("dyld has no LC_UNIXTHREAD"));
     };
+    let checked = if code_signing.is_empty() {
+        Err("none asked for")
+    } else {
+        crate::apple_strings::for_this_image(code_signing, mapped_code_signature(&main))
+    };
+    let code_signing: &[String] = if checked.is_ok() { code_signing } else { &[] };
 
     // Stack
     let stack_lo = unsafe {
@@ -306,7 +316,19 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
     let mut cpu = Cpu::new();
     cpu.pc = entry;
     cpu.x[31] = sp;
-    Ok((Loaded { main, dyld, entry, sp, stack_lo, stack_hi }, cpu))
+    Ok((Loaded { main, dyld, entry, sp, stack_lo, stack_hi, code_signing: checked }, cpu))
+}
+
+/// The code signature of a mapped image, as mapped: the bytes its LC_CODE_SIGNATURE names, read where its segment put
+/// them (the file's own bytes at the time of the mapping, not the path's later contents). None if it has none, or it lies
+/// outside every segment's file range.
+fn mapped_code_signature(img: &Image) -> Option<&[u8]> {
+    let (off, len) = crate::apple_strings::code_signature_range(&img.macho.header_bytes)?;
+    let end = off.checked_add(len)?;
+    // every mapped segment is readable (map_image maps a segment with no protection read-only)
+    let seg = img.macho.segments.iter().find(|s| s.name != "__PAGEZERO" && s.fileoff <= off && end <= s.fileoff + s.filesize)?;
+    let addr = seg.vmaddr.wrapping_add(img.slide).wrapping_add(off - seg.fileoff);
+    Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) })
 }
 
 #[cfg(test)]
@@ -450,13 +472,27 @@ mod code_signing_tests {
 
     const RUN: &str = "loader::code_signing_tests::a_guest_named_as_security_critical_starts_with_supplied_signing_strings";
 
-    /// In a child of the test binary (MCL_APPLE_GUEST set): load the guest program as main does, with the two
-    /// strings (MCL_APPLE_CASE "with") or none ("without"), print the guest's apple[] names from the stack it starts
-    /// on, then run it to its end. The guest's exit ends this process.
+    /// The CDHash the kernel would record for the slice the loader runs of `path` (its arm64 slice as open_arm64 picks it).
+    fn loaded_slice_cdhash(path: &str) -> String {
+        let m = crate::macho::MachO::open_arm64(path, false).expect("parse the guest");
+        let (off, len) = crate::apple_strings::code_signature_range(&m.header_bytes).expect("the guest is signed");
+        let all = std::fs::read(path).unwrap();
+        let start = (m.slice_offset + off) as usize;
+        crate::apple_strings::kernel_cdhash(&all[start..start + len as usize]).expect("the guest's signature parses")
+    }
+
+    /// In a child of the test binary (MCL_APPLE_GUEST set): load the guest program as main does, with the two strings
+    /// for its own slice (MCL_APPLE_CASE "with"), none ("without"), or a CDHash that is not its slice's ("wrongcd"),
+    /// print the guest's apple[] names from the stack it starts on and what the loader decided, then run it to its end
+    /// (the guest's exit ends this process); "wrongcd" exits 0 before running it.
     fn run_guest_in_child(guest: &str, case: &str) -> ! {
         crate::memlimit::init();
         crate::aot::set_enabled(false);
-        let strings = if case == "with" { v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]) } else { Vec::new() };
+        let strings = match case {
+            "with" => v(&[&format!("executable_cdhash={}", loaded_slice_cdhash(guest)), &format!("executable_boothash={BH}")]),
+            "wrongcd" => v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]),
+            _ => Vec::new(),
+        };
         let _cp = crate::commpage::CommPage::install();
         let argv = v(&[guest]);
         let envp: Vec<String> = Vec::new();
@@ -481,8 +517,12 @@ mod code_signing_tests {
         println!("MCL-APPLE {}", names.iter().map(|s| s.split('=').next().unwrap_or("")).collect::<Vec<_>>().join(" "));
         let full: Vec<&String> = names.iter().filter(|s| s.starts_with("executable_cdhash=") || s.starts_with("executable_boothash=")).collect();
         println!("MCL-APPLE-VALUES {}", full.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+        println!("MCL-APPLE-LOADER {:?}", loaded.code_signing);
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
+        if case == "wrongcd" {
+            std::process::exit(0);
+        }
         crate::workq::prepare();
         crate::memlimit::guest_starts();
         crate::appsandbox::guest_starts();
@@ -492,10 +532,12 @@ mod code_signing_tests {
 
     /// End to end, as far as a host without a foreign-architecture exec allows: the program the guest runs is a copy of
     /// /usr/bin/true under a name libmalloc counts as security critical (wifip2pd), and the translator is given the
-    /// strings the kernel's runtime would hand on. With them the guest's libmalloc starts and true exits 0; the same
-    /// copy under another name starts without them (the guest harness works, and the name is what decides). The
-    /// must-fail control (the critical name without the strings: libmalloc's trap, the process ending by SIGTRAP)
-    /// runs only with MCL_APPLE_FAILING_CONTROL=1, since each run leaves a crash report on the host.
+    /// strings the kernel's runtime would hand on, with the CDHash of the slice it runs. With them the guest's libmalloc
+    /// starts and true exits 0; with a CDHash that is not its slice's the loader gives it neither; a copy under another
+    /// name starts without them (the guest harness works). That the strings are NEEDED (the critical name without them:
+    /// libmalloc's trap, the process ending by SIGTRAP) is shown by the must-fail control, which runs only
+    /// with MCL_APPLE_FAILING_CONTROL=1 since each run may leave a crash report on the host: this
+    /// default run alone does not show it.
     #[test]
     fn a_guest_named_as_security_critical_starts_with_supplied_signing_strings() {
         if let (Ok(guest), Ok(case)) = (std::env::var("MCL_APPLE_GUEST"), std::env::var("MCL_APPLE_CASE")) {
@@ -538,7 +580,15 @@ mod code_signing_tests {
         let at = |n: &str| names.split(' ').position(|x| x == n);
         assert!(at("dyld_file").is_some() && at("executable_cdhash") == at("dyld_file").map(|i| i + 1) && at("executable_boothash") == at("dyld_file").map(|i| i + 2),
                 "the strings are not where the kernel puts them (after dyld_file=): {names}");
-        assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={CD} executable_boothash={BH}"), "the values changed on the way");
+        assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={} executable_boothash={BH}", loaded_slice_cdhash(d.join("wifip2pd").to_str().unwrap())), "the values changed on the way");
+        assert_eq!(line(&with, "MCL-APPLE-LOADER "), "Ok(())", "the loader's decision");
+
+        let wrong = run("wifip2pd", "wrongcd");
+        assert_eq!(wrong.status.code(), Some(0), "wifip2pd with another CDHash: {}", say(&wrong));
+        let wrong_names = line(&wrong, "MCL-APPLE ");
+        assert!(wrong_names.starts_with("executable_path ") && !wrong_names.contains("executable_cdhash") && !wrong_names.contains("executable_boothash"),
+                "strings for another image reached the guest: {wrong_names:?}");
+        assert!(line(&wrong, "MCL-APPLE-LOADER ").contains("not the one the kernel hashed"), "the loader's reason: {}", line(&wrong, "MCL-APPLE-LOADER "));
 
         if std::env::var("MCL_APPLE_FAILING_CONTROL").as_deref() == Ok("1") {
             let without = run("wifip2pd", "without");

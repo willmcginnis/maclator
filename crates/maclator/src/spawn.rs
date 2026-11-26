@@ -83,11 +83,17 @@ fn file_id(p: &str) -> Option<(u64, u64)> {
 
 /// Whether `p` names the file the kernel holds as this process's main image (compared by device and inode): under the
 /// kernel route, whether `p` is the program the kernel started.
-pub(crate) fn is_main_image(p: &str) -> bool {
+fn is_main_image(p: &str) -> bool {
     match (main_image().as_deref().and_then(file_id), file_id(p)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether the kernel started this process as the file `exe` (what the guest runs): the kernel route (`detect_route`'s
+/// answer, `kernel_route`) and `exe` is the kernel's main image.
+pub(crate) fn kernel_started(kernel_route: bool, exe: &str) -> bool {
+    kernel_route && is_main_image(exe)
 }
 
 /// Whether the file `p` holds an arm64 slice.
@@ -709,6 +715,32 @@ int main(int argc, char **argv) {
         assert!(!route_from(Some(c), None));
         assert!(!route_from(Some(&missing), Some(&me)));
         assert!(!route_from(Some(c), Some(&missing)));
+    }
+
+    /// The test binary is its own main image: it, and a hard link to it, are; another file, a byte copy of it, and a
+    /// missing path are not. kernel_started needs the route too.
+    #[test]
+    fn the_main_image_is_this_file_by_device_and_inode() {
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let d = std::env::temp_dir().join(format!("mcl-mainimage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (link, copy) = (d.join("link"), d.join("copy"));
+        let linked = std::fs::hard_link(&me, &link).is_ok();
+        std::fs::copy(&me, &copy).unwrap();
+        assert!(is_main_image(&me), "CONTROL: this test binary is not its own main image");
+        if linked {
+            assert!(is_main_image(link.to_str().unwrap()), "a hard link to the main image");
+        } else {
+            eprintln!("NOTE: no hard link across directories here; that case is not read");
+        }
+        assert!(!is_main_image(copy.to_str().unwrap()), "a byte copy is another file");
+        assert!(!is_main_image("/usr/bin/true"), "another file");
+        assert!(!is_main_image(d.join("missing").to_str().unwrap()), "a missing path");
+        assert!(kernel_started(true, &me));
+        assert!(!kernel_started(false, &me), "not the kernel route");
+        assert!(!kernel_started(true, "/usr/bin/true"), "the kernel route, another file");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
