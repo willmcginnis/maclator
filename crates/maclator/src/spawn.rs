@@ -81,6 +81,15 @@ fn file_id(p: &str) -> Option<(u64, u64)> {
     (unsafe { libc::stat(c.as_ptr(), &mut s) } == 0).then_some((s.st_dev as u64, s.st_ino as u64))
 }
 
+/// Whether `p` names the file the kernel holds as this process's main image (compared by device and inode): under the
+/// kernel route, whether `p` is the program the kernel started.
+pub(crate) fn is_main_image(p: &str) -> bool {
+    match (main_image().as_deref().and_then(file_id), file_id(p)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Whether the file `p` holds an arm64 slice.
 fn has_arm64(p: &str) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else { return false };

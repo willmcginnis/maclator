@@ -23,6 +23,7 @@ macro_rules! print {
 }
 
 mod aot;
+mod apple_strings;
 mod appsandbox;
 mod bundle;
 mod cache;
@@ -75,6 +76,8 @@ fn usage() -> ! {
 }
 
 fn main() {
+    // This process's own apple[] strings, read before anything else runs.
+    let own_apple = apple_strings::own();
     memlimit::init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut dyld = std::env::var("MACLATOR_DYLD").unwrap_or_else(|_| "/usr/lib/dyld".to_string());
@@ -413,7 +416,13 @@ fn main() {
     if syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);
     }
-    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, &[]) {
+    // The kernel's executable_cdhash= and executable_boothash= for the program, when the kernel started this process
+    // as the program the guest runs and its runtime handed them on (apple_strings.rs); otherwise none.
+    let code_signing = apple_strings::for_guest(&own_apple, kernel_route && spawn::is_main_image(&exe));
+    if syscalls::TRACE.load(Ordering::Relaxed) {
+        eprintln!("[maclator] the kernel's code-signing strings for the guest: {}", if code_signing.is_empty() { "none" } else { "handed on" });
+    }
+    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, &code_signing) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("maclator: {e}");
