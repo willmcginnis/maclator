@@ -3180,7 +3180,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
             }
         }
     }
-    if n == 47 && crate::iokit::intercept(args[0], args[1], args[6] as u32) {
+    if n == 47 && crate::iokit::intercept(args[0], args[1], (args[2] >> 32) as u32, args[6] as u32) {
         if trace {
             eprintln!("[mach] msg2 answered by iokit shim");
         }

@@ -550,13 +550,14 @@ const TRAILER_BYTES: u32 = 8;
 /// answer before).
 ///
 /// # Safety
-/// `m` is a message with msgh_id 3603 (its msgh_size bytes readable and writable, at least a 24-byte header) in a
-/// buffer of at least `rcv_size` bytes (MIG sizes it for THREAD_STATE_MAX words).
-pub(crate) unsafe fn answer(m: *mut u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) {
+/// `m` is a message with msgh_id 3603 of `send_size` bytes (at least a 24-byte header) in a buffer of at least
+/// `rcv_size` bytes (MIG sizes it for THREAD_STATE_MAX words). `send_size` is the trap's, not the header's msgh_size
+/// word, which a sender need not write.
+pub(crate) unsafe fn answer(m: *mut u32, send_size: u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) {
     let thread = *m.add(2);
     let reply_port = *m.add(3);
     // A request shorter than thread_get_state's 40 bytes has no flavor and count to read: the old answer.
-    if *m.add(1) < 40 {
+    if send_size < 40 {
         write_error(m, rcv_size, reply_port, KERN_FAILURE);
         return;
     }
@@ -612,8 +613,8 @@ unsafe fn write_reply(m: *mut u32, reply_port: u32, r: &Regs) {
 ///
 /// # Safety
 /// As `answer`.
-pub(crate) unsafe fn answer_get_state(m: *mut u32, rcv_size: u32) {
-    answer(m, rcv_size, state_of);
+pub(crate) unsafe fn answer_get_state(m: *mut u32, send_size: u32, rcv_size: u32) {
+    answer(m, send_size, rcv_size, state_of);
 }
 
 #[cfg(test)]

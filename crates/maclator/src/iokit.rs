@@ -86,9 +86,10 @@ unsafe fn write_service_reply(msg: *mut u32, req_id: u32, reply_port: u32, port:
 }
 
 /// Called for `mach_msg2` before it reaches the host. Returns true when the
-/// message was answered here. `rcv_size`: the receive buffer's size (the low half of the
-/// trap's seventh argument).
-pub fn intercept(msg_addr: u64, options: u64, rcv_size: u32) -> bool {
+/// message was answered here. `send_size`: the message's size as the trap is given it (the high
+/// half of its third argument; the kernel's own source for it, not the header word in memory).
+/// `rcv_size`: the receive buffer's size (the low half of the trap's seventh argument).
+pub fn intercept(msg_addr: u64, options: u64, send_size: u32, rcv_size: u32) -> bool {
     if msg_addr == 0 || options & 1 == 0 || options & 2 == 0 {
         return false; // only combined send+receive RPCs
     }
@@ -142,7 +143,7 @@ pub fn intercept(msg_addr: u64, options: u64, rcv_size: u32) -> bool {
                     return true;
                 }
                 3603 => {
-                    crate::tstate::answer_get_state(m, rcv_size);
+                    crate::tstate::answer_get_state(m, send_size, rcv_size);
                     return true;
                 }
                 _ => {}

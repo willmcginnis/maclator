@@ -300,7 +300,7 @@ fn the_reply_is_the_one_the_mig_client_checks() {
     let r = regs(7);
     let mut m = request(6, 68);
     unsafe {
-        answer(m.as_mut_ptr(), MIG_RCV, |t| {
+        answer(m.as_mut_ptr(), 40, MIG_RCV, |t| {
             assert_eq!(t, 0x1203);
             Some(r)
         })
@@ -315,40 +315,49 @@ fn the_reply_is_the_one_the_mig_client_checks() {
     assert_eq!(m[80], 0xdead_beef, "nothing written past the trailer");
     // A bigger count is answered with 68.
     let mut m = request(6, 1296);
-    unsafe { answer(m.as_mut_ptr(), MIG_RCV, |_| Some(r)) };
+    unsafe { answer(m.as_mut_ptr(), 40, MIG_RCV, |_| Some(r)) };
     assert_eq!((m[1], m[8], m[9]), (312, 0, 68));
     // The receive buffer must hold the reply and its trailer, 320 bytes; at 319 the old answer, KERN_FAILURE, and
     // nothing written past the error reply's 36 bytes.
     let mut m = request(6, 68);
-    unsafe { answer(m.as_mut_ptr(), 320, |_| Some(r)) };
+    unsafe { answer(m.as_mut_ptr(), 40, 320, |_| Some(r)) };
     assert_eq!((m[1], m[8]), (312, 0), "control: 320 bytes hold it");
     let mut m = request(6, 68);
-    unsafe { answer(m.as_mut_ptr(), 319, |_| Some(r)) };
+    unsafe { answer(m.as_mut_ptr(), 40, 319, |_| Some(r)) };
     assert_eq!(&m[..11], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 0, 8], "319 bytes: the error reply and its trailer");
     assert_eq!(m[11], 0xdead_beef, "nothing past the trailer");
     // An error reply whose trailer does not fit gets none (and nothing past its 36 bytes).
     let mut m = request(6, 68);
-    unsafe { answer(m.as_mut_ptr(), 43, |_| Some(r)) };
+    unsafe { answer(m.as_mut_ptr(), 40, 43, |_| Some(r)) };
     assert_eq!(&m[..10], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 68], "43 bytes: no room for the trailer");
-    // A request too short to hold a flavor and a count (the words past its 36 bytes look like a valid one): the old
-    // answer, without using them.
+    // A request too short to hold a flavor and a count, by the trap's send size (the words past its 36 bytes look like
+    // a valid one): the old answer, without using them.
     let mut m = request(6, 68);
-    m[1] = 36;
     let asked = Cell::new(false);
     unsafe {
-        answer(m.as_mut_ptr(), MIG_RCV, |_| {
+        answer(m.as_mut_ptr(), 36, MIG_RCV, |_| {
             asked.set(true);
             Some(r)
         })
     };
     assert_eq!(&m[..11], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 0, 8], "a 36-byte request");
     assert!(!asked.get(), "a short request asks for no state");
+    // The header's msgh_size word is not what decides: a sender need not write it, so a buffer that held an error
+    // reply before (36 there) carries a whole 40-byte request now.
+    let mut m = request(6, 68);
+    m[1] = 36;
+    unsafe { answer(m.as_mut_ptr(), 40, MIG_RCV, |_| Some(r)) };
+    assert_eq!((m[1], m[8], m[9]), (312, 0, 68), "a stale msgh_size word");
+    let mut m = request(6, 67);
+    m[1] = 36;
+    unsafe { answer(m.as_mut_ptr(), 40, MIG_RCV, |_| Some(r)) };
+    assert_eq!((m[1], m[8]), (36, 4), "a stale msgh_size word, count 67: KERN_INVALID_ARGUMENT");
     // count 67: KERN_INVALID_ARGUMENT, without asking for the state; another flavor and no state: KERN_FAILURE.
     for (flavor, count, have, kr) in [(6u32, 67u32, true, 4u32), (17, 132, true, 5), (7, 4, true, 5), (6, 68, false, 5)] {
         let mut m = request(flavor, count);
         let asked = Cell::new(false);
         unsafe {
-            answer(m.as_mut_ptr(), MIG_RCV, |_| {
+            answer(m.as_mut_ptr(), 40, MIG_RCV, |_| {
                 asked.set(true);
                 have.then_some(r)
             })
