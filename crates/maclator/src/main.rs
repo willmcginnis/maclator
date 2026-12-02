@@ -82,6 +82,8 @@ fn usage() -> ! {
 fn main() {
     // This process's own apple[] strings, read before anything else runs.
     let own_apple = apple_strings::own();
+    // The environment the kernel delivered, read before anything here changes the environment (exec_env.rs).
+    let exec_environment = exec_env::exec_time();
     memlimit::init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut dyld = std::env::var("MACLATOR_DYLD").unwrap_or_else(|_| "/usr/lib/dyld".to_string());
@@ -411,10 +413,9 @@ fn main() {
         }
     }
 
-    let mut envp: Vec<String> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("MACLATOR_") || matches!(k.as_str(), "MACLATOR_DUMP_ON_FAULT" | "MACLATOR_GPU_BRIDGE" | "MACLATOR_JIT_THRESHOLD" | "MACLATOR_STATS" | "MACLATOR_FALLBACK_HIST"))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
+    // The environment the kernel delivered, not the one this process's own x86_64 start-up left (its libxpc rewrites
+    // XPC_FLAGS): exec_env.rs. A variable set above with set_var reaches the guest only if exec_env passes it on.
+    let mut envp = exec_env::guest_environment(&exec_environment);
 
     if gpu_active && !gpu::inject(&mut envp) {
         eprintln!("maclator: GPU bridge: libmclmetal.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");

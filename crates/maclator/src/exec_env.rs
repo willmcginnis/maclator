@@ -24,6 +24,10 @@ pub(crate) enum NotRead {
     Unexpected(&'static str),
 }
 
+/// The translator's own variables (MACLATOR_*) the guest still gets, taken from the environment as the translator left
+/// it (it sets MACLATOR_DUMP_ON_FAULT itself, from --dump-on-fault); its other MACLATOR_* variables never reach the guest.
+const PASSED: [&str; 5] = ["MACLATOR_DUMP_ON_FAULT", "MACLATOR_GPU_BRIDGE", "MACLATOR_JIT_THRESHOLD", "MACLATOR_STATS", "MACLATOR_FALLBACK_HIST"];
+
 /// Most argv or envp slots walked: the kernel bounds the exec area by bytes, and each entry costs at least its NUL and an
 /// 8-byte pointer against that bound, so a real list stays near 116 thousand entries; this only bounds a walk over
 /// memory that is not a list.
@@ -230,6 +234,105 @@ fn strlen(d: &[u8], s: usize) -> usize {
     d[s..].iter().position(|&b| b == 0).unwrap_or(d.len() - s)
 }
 
+/// The guest's environment: the one the kernel delivered (`exec`, exec_time's), less the translator's own MACLATOR_*
+/// variables but for the ones it passes on (PASSED), which come from the environment as the translator left it; and if
+/// the kernel's could not be read, the translator's environment, as before. The guest's own start-up then does to it
+/// what it does natively (its libxpc reads launchd's XPC_FLAGS and rewrites it itself). Under the trace: how many entries,
+/// and the names of the variables the translator's own start-up changed (never values); why the kernel's was not read,
+/// said without the trace too where the area was not as the kernel lays it out. A variable the translator sets with
+/// set_var reaches the guest only through PASSED.
+pub(crate) fn guest_environment(exec: &Result<Vec<String>, NotRead>) -> Vec<String> {
+    let trace = crate::syscalls::TRACE.load(std::sync::atomic::Ordering::Relaxed);
+    match exec {
+        Ok(list) => {
+            let live: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+            let out = with_passed(list, &live);
+            if trace {
+                eprintln!("[env] guest environment from the exec: {} entries; the translator's own start-up changed: {}", out.len(), changed(list, &live));
+            }
+            out
+        }
+        Err(e) => {
+            if let Some(line) = said(e, trace) {
+                eprintln!("{line}");
+            }
+            std::env::vars()
+                .filter(|(k, _)| !k.starts_with("MACLATOR_") || PASSED.contains(&k.as_str()))
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect()
+        }
+    }
+}
+
+/// The name of an environment entry: up to its first '=' (all of it if it has none).
+fn name_of(e: &str) -> &str {
+    e.split('=').next().unwrap_or(e)
+}
+
+/// `exec` in its order, less MACLATOR_* entries, with each PASSED variable the translator's environment `live` holds:
+/// where the kernel's list had it, else after the rest (the translator set it itself).
+fn with_passed(exec: &[String], live: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(exec.len() + PASSED.len());
+    let mut done: Vec<&str> = Vec::new();
+    let mut pass = |k: &'static str, out: &mut Vec<String>| {
+        if !done.contains(&k) {
+            done.push(k);
+            if let Some((_, v)) = live.iter().find(|(n, _)| n == k) {
+                out.push(format!("{k}={v}"));
+            }
+        }
+    };
+    for e in exec {
+        let n = name_of(e);
+        if !n.starts_with("MACLATOR_") {
+            out.push(e.clone());
+        } else if let Some(&k) = PASSED.iter().find(|&&k| k == n) {
+            pass(k, &mut out);
+        }
+    }
+    for (n, _) in live {
+        if let Some(&k) = PASSED.iter().find(|&&k| k == n) {
+            pass(k, &mut out);
+        }
+    }
+    out
+}
+
+/// The names, sorted, of the variables whose first value differs between the kernel's list `exec` and the translator's
+/// environment `live`, or that only one of them holds, less MACLATOR_*: what the translator's own start-up changed.
+fn changed(exec: &[String], live: &[(String, String)]) -> String {
+    let first = |k: &str| exec.iter().find(|e| name_of(e) == k).map(|e| e.get(k.len() + 1..).unwrap_or(""));
+    let mut names: Vec<&str> = Vec::new();
+    for e in exec {
+        let k = name_of(e);
+        if !k.starts_with("MACLATOR_") && live.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()) != first(k) {
+            names.push(k);
+        }
+    }
+    for (k, _) in live {
+        if !k.starts_with("MACLATOR_") && first(k).is_none() {
+            names.push(k);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The line that says why the kernel's environment was not read, if one is said: always where the area was not as the
+/// kernel lays it out, under the trace for a refusal.
+fn said(e: &NotRead, trace: bool) -> Option<String> {
+    match e {
+        NotRead::Unexpected(why) => Some(format!("[env] exec-time environment unreadable ({why}); using the translator's")),
+        NotRead::Refused(why) if trace => Some(format!("[env] exec-time environment unreadable ({why}); using the translator's")),
+        NotRead::Refused(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +497,40 @@ mod tests {
         assert!(matches!(parse(&d, 1, &at_all(&offs), Some(a1)), Err(NotRead::Refused(_))));
     }
 
+    fn live(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The translator's own MACLATOR_* variables stay its own but for PASSED, whose value is the translator's (it may
+    /// have set it), in the kernel's order where the kernel had it and after the rest where it did not.
+    #[test]
+    fn the_translators_own_variables_stay_its_own() {
+        let exec = strings(&["A=1", "MACLATOR_TRACE=1", "MACLATOR_STATS=1", "XPC_FLAGS=0x1", "MACLATOR_CACHE=/c"]);
+        let l = live(&[("A", "1"), ("MACLATOR_TRACE", "1"), ("MACLATOR_STATS", "2"), ("XPC_FLAGS", "0x0"), ("MACLATOR_CACHE", "/c"), ("MACLATOR_DUMP_ON_FAULT", "1")]);
+        assert_eq!(with_passed(&exec, &l), strings(&["A=1", "MACLATOR_STATS=2", "XPC_FLAGS=0x1", "MACLATOR_DUMP_ON_FAULT=1"]));
+        // a PASSED variable the translator removed is not given; one given twice by the kernel is given once
+        let exec = strings(&["MACLATOR_STATS=1", "B=2", "MACLATOR_STATS=3"]);
+        assert_eq!(with_passed(&exec, &live(&[("B", "2")])), strings(&["B=2"]));
+        assert_eq!(with_passed(&exec, &live(&[("MACLATOR_STATS", "1"), ("B", "2")])), strings(&["MACLATOR_STATS=1", "B=2"]));
+    }
+
+    #[test]
+    fn the_trace_names_what_the_start_up_changed() {
+        let exec = strings(&["A=1", "XPC_FLAGS=0x1", "MACLATOR_TRACE=1", "GONE=x"]);
+        let l = live(&[("A", "1"), ("XPC_FLAGS", "0x0"), ("MACLATOR_TRACE", "2"), ("ADDED", "y")]);
+        assert_eq!(changed(&exec, &l), "ADDED, GONE, XPC_FLAGS");
+        assert_eq!(changed(&strings(&["A=1"]), &live(&[("A", "1")])), "none");
+    }
+
+    /// An area not as the kernel lays it out is said without the trace (once per process, by main); a refusal only
+    /// under it.
+    #[test]
+    fn an_unexpected_area_is_said_without_the_trace() {
+        assert!(said(&NotRead::Unexpected("x"), false).is_some_and(|l| l.contains("unreadable (x)")));
+        assert!(said(&NotRead::Refused("y"), false).is_none());
+        assert!(said(&NotRead::Refused("y"), true).is_some_and(|l| l.contains("unreadable (y)")));
+    }
+
     /// A line of a child's stdout after `tag` (the harness prints "test <name> ... " before the child's own lines).
     fn line_after(out: &std::process::Output, tag: &str) -> Option<String> {
         String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.find(tag).map(|i| l[i + tag.len()..].to_string()))
@@ -493,5 +630,154 @@ mod tests {
         assert_eq!(line_after(&first, "MCL-LIMIT "), Some(r#"err Refused("the area is larger than the kernel gives back whole (kern.argmax)")"#.to_string()), "{n} bytes");
         let smaller = run(n - 4096).unwrap();
         assert_eq!(line_after(&smaller, "MCL-LIMIT "), Some(format!("ok 2 {}", n - 4096)), "4 KiB less is read whole");
+    }
+
+    /// The guest program of the end-to-end test: whether its libxpc counts it as managed (vproc_swap_integer key 5, the
+    /// byte libxpc's start-up sets from XPC_FLAGS bit 0, as airportd asks), XPC_FLAGS as its own start-up left it, the
+    /// XPC_FLAGS string it received (every one among the strings its argv[] and apple[] lie between, where the exec
+    /// places the environment, natively or under the translator), and its environment, one entry a line.
+    const PROBE: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern char **environ;
+extern void *vproc_swap_integer(void *vp, int key, int64_t *inval, int64_t *outval);
+static void span(const char *s, uintptr_t *lo, uintptr_t *hi) {
+    if ((uintptr_t)s < *lo) *lo = (uintptr_t)s;
+    if ((uintptr_t)s + strlen(s) + 1 > *hi) *hi = (uintptr_t)s + strlen(s) + 1;
+}
+int main(int argc, char **argv, char **envp, char **apple) {
+    (void)envp;
+    int64_t out = (int64_t)0xAAAAAAAAAAAAAAAAULL;
+    void *rc = vproc_swap_integer(NULL, 5, NULL, &out);
+    const char *xf = getenv("XPC_FLAGS");
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int i = 0; i < argc; i++) span(argv[i], &lo, &hi);
+    for (char **a = apple; *a; a++) span(*a, &lo, &hi);
+    printf("XPROBE out=0x%llx rc=%s getenv=%s received=", (unsigned long long)out, rc ? "error" : "0", xf ? xf : "(unset)");
+    int n = 0;
+    for (const char *p = (const char *)lo; p < (const char *)hi; p += strlen(p) + 1)
+        if (!strncmp(p, "XPC_FLAGS=", 10)) printf("%s%s", n++ ? "," : "", p + 10);
+    printf("%s\n", n ? "" : "(none)");
+    for (char **e = environ; *e; e++) printf("XENV %s\n", *e);
+    return 0;
+}
+"#;
+
+    const E2E: &str = "exec_env::tests::a_guest_gets_the_xpc_flags_supplied_at_exec";
+
+    /// Whether this Mac's kernel runs an arm64 program itself (Apple silicon; also for a test under Rosetta 2).
+    fn host_runs_arm64() -> bool {
+        sysctl_named::<i32>(c"hw.optional.arm64") == Some(1)
+    }
+
+    /// In a child of the test binary (MCL_XPC_PROBE set), started with XPC_FLAGS in its environment: the guest's
+    /// environment as main builds it (exec_time first, then guest_environment), or, for MCL_XPC_MODE=live, the
+    /// translator's as before (the fallback path: the must-fail control); the guest runs to its end, which ends this
+    /// process. guest_environment's line is said under the trace, which is then turned off again.
+    fn run_guest_in_child(probe: &str, mode: &str) -> ! {
+        let exec = exec_time();
+        let exec = if mode == "live" { Err(NotRead::Refused("the control: the translator's environment, as before")) } else { exec };
+        crate::syscalls::TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let envp = guest_environment(&exec);
+        crate::syscalls::TRACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::memlimit::init();
+        crate::aot::set_enabled(false);
+        let _cp = crate::commpage::CommPage::install();
+        let argv = vec![probe.to_string()];
+        let (_loaded, mut cpu) = crate::loader::load_program(probe, "/usr/lib/dyld", &argv, &envp, &[], false).expect("load the probe");
+        crate::workq::prepare();
+        crate::memlimit::guest_starts();
+        crate::appsandbox::guest_starts();
+        crate::engine::run_thread(&mut cpu);
+        std::process::exit(3);
+    }
+
+    /// End to end, as far as a host without launchd jobs of our own allows (none is loaded: the variable is set by the
+    /// test, as launchd sets it for a job): an arm64 program started with XPC_FLAGS=0x1 reads "managed" natively, and as
+    /// the translator's guest it must read the same, receive the same XPC_FLAGS string and end with the same
+    /// environment, less the test's own MCL_XPC_* variables. The MUST-FAIL CONTROL is the translator's environment as
+    /// before (mode live): its guest received 0x0, which this host's own x86_64 libxpc left, and reads "not managed".
+    /// Without XPC_FLAGS both read "not managed".
+    #[test]
+    fn a_guest_gets_the_xpc_flags_supplied_at_exec() {
+        if let (Ok(probe), Ok(mode)) = (std::env::var("MCL_XPC_PROBE"), std::env::var("MCL_XPC_MODE")) {
+            run_guest_in_child(&probe, &mode);
+        }
+        if !host_runs_arm64() {
+            eprintln!("NO READING: this Mac's kernel does not run arm64 programs, so the native reference cannot run here");
+            return;
+        }
+        /// The test's directory, removed when the test ends however it ends: the guests' store in it holds the slid
+        /// shared cache, hundreds of MB.
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("mcl-xpcflags-{}", std::process::id())));
+        let d = &dir.0;
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d.join("cache")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("cache"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(d.join("probe.c"), PROBE).unwrap();
+        let probe = d.join("xpcflags-probe");
+        // through arch: a child of a process under Rosetta 2 takes a universal program's x86_64 slice
+        let st = std::process::Command::new("/usr/bin/arch")
+            .args(["-arm64", "/usr/bin/clang", "-arch", "arm64", "-O1", "-o"])
+            .arg(&probe)
+            .arg(d.join("probe.c"))
+            .status()
+            .expect("run clang");
+        assert!(st.success(), "clang: {st}");
+        let probe = probe.to_str().unwrap().to_string();
+        let base = |xf: Option<&str>| {
+            let mut v: Vec<(String, String)> = vec![("PATH".into(), "/usr/bin:/bin".into()), ("MCLX_KEEP".into(), "kept=as=is".into()), ("__XPC_MCLX_SVC".into(), "1".into())];
+            if let Some(x) = xf {
+                v.push(("XPC_FLAGS".into(), x.into()));
+            }
+            v
+        };
+        let native = |xf: Option<&str>| std::process::Command::new(&probe).env_clear().envs(base(xf)).output().unwrap();
+        let guest = |xf: Option<&str>, mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", E2E, "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .envs(base(xf))
+                .env("MCL_XPC_PROBE", &probe)
+                .env("MCL_XPC_MODE", mode)
+                .env("MACLATOR_CACHE", d.join("cache"))
+                .output()
+                .unwrap()
+        };
+        // the environment the program ends with, but the test's own harness variables (MCL_XPC_*), which only the
+        // translator's runs carry
+        let env_of = |o: &std::process::Output| lines_after(o, "XENV ").into_iter().filter(|e| !e.starts_with("MCL_XPC_")).collect::<Vec<_>>();
+        let say = |o: &std::process::Output| format!("status {:?}; stderr {}", o.status, String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.starts_with('[') || l.starts_with("[env]")).take(8).collect::<Vec<_>>().join(" | "));
+        let env_line = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("[env]")).map(str::to_string).collect::<Vec<_>>();
+
+        let n1 = native(Some("0x1"));
+        assert_eq!(line_after(&n1, "XPROBE "), Some("out=0x1 rc=0 getenv=0x0 received=0x1".to_string()), "CONTROL: the native reference: {}", say(&n1));
+
+        let g1 = guest(Some("0x1"), "exec");
+        assert_eq!(g1.status.code(), Some(0), "the guest did not run to its end: {}", say(&g1));
+        assert_eq!(line_after(&g1, "XPROBE "), line_after(&n1, "XPROBE "), "the guest given XPC_FLAGS=0x1 does not read as the native program: {}", say(&g1));
+        assert_eq!(env_of(&g1), env_of(&n1), "the guest's environment at main is not the native program's");
+        assert!(env_of(&n1).iter().any(|e| e == "MCLX_KEEP=kept=as=is"), "CONTROL: the environment lines were read: {:?}", env_of(&n1));
+        assert_eq!(env_line(&g1), vec![format!("[env] guest environment from the exec: {} entries; the translator's own start-up changed: XPC_FLAGS", base(Some("0x1")).len() + 2)], "the trace line");
+
+        let c1 = guest(Some("0x1"), "live");
+        assert_eq!(c1.status.code(), Some(0), "MUST-FAIL CONTROL: the guest did not run to its end: {}", say(&c1));
+        assert_eq!(line_after(&c1, "XPROBE "), Some("out=0x0 rc=0 getenv=0x0 received=0x0".to_string()), "MUST-FAIL CONTROL: the translator's environment as before: {}", say(&c1));
+        assert_ne!(line_after(&c1, "XPROBE "), line_after(&n1, "XPROBE "), "MUST-FAIL CONTROL: the old environment reads as native, so this test cannot see the defect");
+
+        let n0 = native(None);
+        let g0 = guest(None, "exec");
+        assert_eq!(line_after(&n0, "XPROBE "), Some("out=0x0 rc=0 getenv=(unset) received=(none)".to_string()), "CONTROL: the native reference without XPC_FLAGS: {}", say(&n0));
+        assert_eq!(line_after(&g0, "XPROBE "), line_after(&n0, "XPROBE "), "without XPC_FLAGS: {}", say(&g0));
+        assert_eq!(env_of(&g0), env_of(&n0), "without XPC_FLAGS, the environment at main");
+        assert_eq!(env_line(&g0), vec![format!("[env] guest environment from the exec: {} entries; the translator's own start-up changed: none", base(None).len() + 2)], "the trace line without XPC_FLAGS");
     }
 }
