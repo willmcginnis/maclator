@@ -2340,9 +2340,17 @@ mod map_unit_tests {
         assert!(volume_forbids(Some(LOCAL | MNT_NOEXEC)), "mounted noexec");
         assert!(volume_forbids(Some(LOCAL | MNT_QUARANTINE)), "a quarantined volume");
         assert!(volume_forbids(None), "no reading");
+        // The control reads the test binary's own volume, and checks that the struct is read as the kernel wrote it: its
+        // file system's name, further on in the same struct, must read as one (a misread layout would also put some other
+        // field where the flags are, and APFS's block size, 4096, happens to have MNT_LOCAL's bit set).
         let f = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         let fl = volume_flags(f.as_raw_fd());
-        assert!(fl.is_some_and(|fl| fl & MNT_LOCAL != 0), "control: the test binary's own volume reads as local ({fl:?})");
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0, "fstatfs");
+        let fs = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().into_owned();
+        assert!(fs == "apfs" || fs == "hfs", "control: the test binary's volume reads as APFS or HFS+, not {fs:?}");
+        assert_eq!(fl, Some(st.f_flags), "volume_flags gives that struct's flags");
+        assert!(fl.is_some_and(|fl| fl & MNT_LOCAL != 0 && fl & MNT_NOEXEC == 0), "control: the test binary's own volume reads as local, not noexec ({fl:?})");
     }
 
     #[test]
