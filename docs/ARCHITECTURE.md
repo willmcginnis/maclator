@@ -45,10 +45,11 @@ after an hour or in a later boot, so to force a rebuild remove the image's `.bui
 mapped from the file, read and execute, private and never written, so its pages are the file's: they are not the
 process's own memory, cost its footprint far less than a copy does, and are shared by every process mapping the file, as Rosetta 2 maps its translations. A
 file carrying a quarantine or provenance attribute is still copied (mapping such a file PROT_EXEC can make
-Gatekeeper pop "Apple could not verify…" dialogs), as is a file whose attributes cannot be read, and so is every file
-in a process whose code signing is enforced (an unsigned page it runs is a violation), whose sandbox does not allow
-`file-map-executable`, or whose mapping was refused. Bump `TRANSLATOR_VERSION` (currently **26**) whenever codegen
-changes. Every
+Gatekeeper pop "Apple could not verify…" dialogs), as is a file whose attributes cannot be read, every file on a
+volume that is not local or is removable, noexec or quarantined (a mapping reads the file for the life of the
+process), and every file in a process whose code signing is enforced (an unsigned page it runs is a violation),
+whose sandbox does not allow `file-map-executable`, or whose mapping was refused. Bump `TRANSLATOR_VERSION`
+(currently **26**) whenever codegen changes. Every
 version bump invalidates the *whole* cache (files are shared between binaries: two builds with different versions on
 the same machine build each image once each, and the last one's file stays, so A/B-test translators with `--no-aot`).
 Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g. DevTools

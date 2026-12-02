@@ -544,6 +544,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //    code-signing violation the process may be killed for, at the first page it runs, after the mapping has succeeded;
 //  * the file carries a quarantine or provenance attribute, which can make macOS assess the file when it is mapped
 //    executable (Gatekeeper's "could not verify" dialog), or whether it carries one cannot be read;
+//  * the file's volume is not local, is removable, is mounted noexec or is quarantined: a mapping reads the file at every
+//    page-in for the life of the process, so a volume that goes away or fails a read would kill a process a copy keeps;
 //  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are; the sandbox
 //    resolves the path itself, so /tmp and /private/tmp are one);
 //  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process,
@@ -570,6 +572,8 @@ pub(crate) enum NotMapped {
     Quarantined,
     /// Whether the file carries one could not be read (this errno).
     Attributes(i32),
+    /// The file's volume (its statfs flags; None: they could not be read) is not local, is removable, noexec or quarantined.
+    Volume(Option<u32>),
     /// The process's sandbox does not allow mapping the file executable.
     Sandbox,
     /// mmap failed with this errno.
@@ -587,6 +591,8 @@ impl std::fmt::Display for Loaded {
             Loaded::Copied(NotMapped::Signing(None)) => write!(f, "copied: the code-signing flags could not be read"),
             Loaded::Copied(NotMapped::Quarantined) => write!(f, "copied: the file carries a quarantine or provenance attribute"),
             Loaded::Copied(NotMapped::Attributes(e)) => write!(f, "copied: its attributes could not be read (errno {e})"),
+            Loaded::Copied(NotMapped::Volume(Some(fl))) => write!(f, "copied: its volume is not local, or is removable, noexec or quarantined (flags {fl:#x})"),
+            Loaded::Copied(NotMapped::Volume(None)) => write!(f, "copied: its volume could not be read"),
             Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),
             Loaded::Copied(NotMapped::Refused(e)) => write!(f, "copied: the mapping was refused (errno {e})"),
             Loaded::Copied(NotMapped::RefusedEarlier) => write!(f, "copied: an earlier mapping was refused"),
@@ -637,10 +643,32 @@ fn quarantined(fd: libc::c_int) -> Result<bool, i32> {
     Ok(false)
 }
 
+/// MNT_NOEXEC, MNT_REMOVABLE, MNT_QUARANTINE, MNT_LOCAL (sys/mount.h).
+const MNT_NOEXEC: u32 = 0x4;
+const MNT_REMOVABLE: u32 = 0x200;
+const MNT_QUARANTINE: u32 = 0x400;
+const MNT_LOCAL: u32 = 0x1000;
+
+/// Whether a volume with statfs flags `flags` (None: not read) is no place to run a mapped translation from: not local,
+/// removable, mounted noexec or quarantined, or no reading.
+fn volume_forbids(flags: Option<u32>) -> bool {
+    flags.is_none_or(|fl| fl & MNT_LOCAL == 0 || fl & (MNT_REMOVABLE | MNT_NOEXEC | MNT_QUARANTINE) != 0)
+}
+
+/// The statfs flags of the volume holding the open file `fd`, None when they cannot be read.
+fn volume_flags(fd: libc::c_int) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(fl) = std::env::var("MCL_TEST_VOLUME_FLAGS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        return Some(fl);
+    }
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstatfs(fd, &mut st) } == 0).then_some(st.f_flags)
+}
+
 /// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined (or the
-/// errno that kept it from being read), and (asked last, only when everything else allows it) whether the sandbox allows
-/// it; else why it is copied instead.
-fn decide(flags: Option<u32>, quarantined: Result<bool, i32>, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
+/// errno that kept it from being read), its volume's flags, and (asked last, only when everything else allows it) whether
+/// the sandbox allows it; else why it is copied instead.
+fn decide(flags: Option<u32>, quarantined: Result<bool, i32>, volume: Option<u32>, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
     if signing_forbids(flags) {
         return Some(NotMapped::Signing(flags));
     }
@@ -648,6 +676,9 @@ fn decide(flags: Option<u32>, quarantined: Result<bool, i32>, sandbox_allows: im
         Ok(true) => return Some(NotMapped::Quarantined),
         Err(e) => return Some(NotMapped::Attributes(e)),
         Ok(false) => {}
+    }
+    if volume_forbids(volume) {
+        return Some(NotMapped::Volume(volume));
     }
     if !sandbox_allows() {
         return Some(NotMapped::Sandbox);
@@ -670,7 +701,7 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     #[cfg(not(test))]
     let ask = true;
     let fd = f.as_raw_fd();
-    decide(own_signing_flags(), quarantined(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
+    decide(own_signing_flags(), quarantined(fd), volume_flags(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.
@@ -2267,6 +2298,8 @@ mod map_unit_tests {
     /// fstyp's code-signing flags as read for it running translated (VALID, RESTRICT, ENTITLEMENTS_VALIDATED, RUNTIME,
     /// NO_UNTRUSTED_HELPERS, PLATFORM_BINARY, SIGNED): no enforcement and no library validation.
     const FSTYP: u32 = 0x2601_4801;
+    /// A local volume's flags with nothing else set that matters here (MNT_LOCAL | MNT_JOURNALED | MNT_DOVOLFS).
+    const LOCAL: u32 = MNT_LOCAL | 0x80_0000 | 0x8000;
 
     #[test]
     fn code_signing_enforcement_or_library_validation_forbids_mapping() {
@@ -2279,28 +2312,43 @@ mod map_unit_tests {
     }
 
     #[test]
+    fn only_a_local_fixed_volume_that_allows_execution_is_mapped_from() {
+        assert!(!volume_forbids(Some(LOCAL)), "a local volume");
+        assert!(volume_forbids(Some(LOCAL & !MNT_LOCAL)), "a network volume");
+        assert!(volume_forbids(Some(LOCAL | MNT_REMOVABLE)), "removable media");
+        assert!(volume_forbids(Some(LOCAL | MNT_NOEXEC)), "mounted noexec");
+        assert!(volume_forbids(Some(LOCAL | MNT_QUARANTINE)), "a quarantined volume");
+        assert!(volume_forbids(None), "no reading");
+        let f = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let fl = volume_flags(f.as_raw_fd());
+        assert!(fl.is_some_and(|fl| fl & MNT_LOCAL != 0), "control: the test binary's own volume reads as local ({fl:?})");
+    }
+
+    #[test]
     fn each_reason_not_to_map_is_given_in_order_and_the_sandbox_is_asked_last() {
         let asked = std::cell::Cell::new(0);
         let yes = || {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(Some(FSTYP), Ok(false), yes), None, "everything allows it");
+        assert_eq!(decide(Some(FSTYP), Ok(false), Some(LOCAL), yes), None, "everything allows it");
         assert_eq!(asked.get(), 1, "the sandbox is asked when everything else allows it");
         let no = || {
             asked.set(asked.get() + 1);
             false
         };
-        assert_eq!(decide(Some(FSTYP), Ok(false), no), Some(NotMapped::Sandbox));
+        assert_eq!(decide(Some(FSTYP), Ok(false), Some(LOCAL), no), Some(NotMapped::Sandbox));
         asked.set(0);
         let count = || {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), Ok(false), count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
-        assert_eq!(decide(None, Ok(false), count), Some(NotMapped::Signing(None)));
-        assert_eq!(decide(Some(FSTYP), Ok(true), count), Some(NotMapped::Quarantined));
-        assert_eq!(decide(Some(FSTYP), Err(libc::EPERM), count), Some(NotMapped::Attributes(libc::EPERM)));
+        assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), Ok(false), Some(LOCAL), count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
+        assert_eq!(decide(None, Ok(false), Some(LOCAL), count), Some(NotMapped::Signing(None)));
+        assert_eq!(decide(Some(FSTYP), Ok(true), Some(LOCAL), count), Some(NotMapped::Quarantined));
+        assert_eq!(decide(Some(FSTYP), Err(libc::EPERM), Some(LOCAL), count), Some(NotMapped::Attributes(libc::EPERM)));
+        assert_eq!(decide(Some(FSTYP), Ok(false), Some(LOCAL | MNT_REMOVABLE), count), Some(NotMapped::Volume(Some(LOCAL | MNT_REMOVABLE))));
+        assert_eq!(decide(Some(FSTYP), Ok(false), None, count), Some(NotMapped::Volume(None)));
         assert_eq!(asked.get(), 0, "the sandbox is not asked when something else already refuses");
     }
 
@@ -2327,8 +2375,9 @@ mod map_unit_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// why_not_map itself, in a child process (it reads the process-wide switch): with mapping on, a sound file and a
-    /// quarantined file, each also after a refusal by policy. It maps nothing.
+    /// why_not_map itself, in a child process (it reads the process-wide switch): with mapping on, a sound file, the same
+    /// file on a removable volume (its flags given by the test hook), a quarantined file, and each after a refusal by
+    /// policy. It maps nothing.
     #[test]
     fn why_not_map_reads_each_reason_from_the_file_and_the_process() {
         if let Ok(path) = std::env::var("MCL_MAP_WHY") {
@@ -2354,6 +2403,7 @@ mod map_unit_tests {
                 .env("MCL_MAP_WHY_OUT", &out)
                 .env_remove("MACLATOR_AOT_MAP")
                 .env_remove("MCL_TEST_CS_FLAGS")
+                .env_remove("MCL_TEST_VOLUME_FLAGS")
                 .env_remove("MCL_TEST_NO_MAP_PRECHECK")
                 .stdout(std::process::Stdio::null());
             for (k, v) in env {
@@ -2364,6 +2414,12 @@ mod map_unit_tests {
             std::fs::read_to_string(&out).unwrap()
         };
         assert_eq!(run("sound", &[]), "None\nSome(RefusedEarlier)\n", "a sound file may be mapped; after a refusal it may not");
+        let removable = format!("{:x}", MNT_LOCAL | MNT_REMOVABLE);
+        assert_eq!(
+            run("removable", &[("MCL_TEST_VOLUME_FLAGS", &removable)]),
+            format!("Some(Volume(Some({})))\nSome(RefusedEarlier)\n", MNT_LOCAL | MNT_REMOVABLE),
+            "the volume's flags reach the decision"
+        );
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
         let v = b"0081;00000000;mcl-test;";
         assert_eq!(unsafe { libc::setxattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0, 0) }, 0);
