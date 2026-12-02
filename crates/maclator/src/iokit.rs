@@ -58,7 +58,7 @@ fn kind_of(port: u32) -> Option<Kind> {
     FAKE_PORTS.lock().unwrap().as_ref().and_then(|m| m.get(&port).copied())
 }
 
-unsafe fn write_error_reply(msg: *mut u32, req_id: u32, reply_port: u32, kr: u32) {
+pub(crate) unsafe fn write_error_reply(msg: *mut u32, req_id: u32, reply_port: u32, kr: u32) {
     // mig_reply_error_t: header, NDR record, RetCode.
     *msg = 0x1200;
     *msg.add(1) = 36;
@@ -127,8 +127,9 @@ pub fn intercept(msg_addr: u64, options: u64) -> bool {
     }
     // Thread suspend/resume/get_state on guest threads (Chromium's stack-sampling profiler).
     // Host threads run guest code, so suspending one can deadlock the whole process and the
-    // host register state is meaningless to the guest: make suspend/resume no-ops and
-    // get_state a failure.
+    // host register state is meaningless to the guest: make suspend/resume no-ops, and answer
+    // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
+    // in a system call, of this or another engine process), a failure otherwise.
     if msg_addr != 0 && options & 3 == 3 {
         let m = msg_addr as *mut u32;
         unsafe {
@@ -140,7 +141,7 @@ pub fn intercept(msg_addr: u64, options: u64) -> bool {
                     return true;
                 }
                 3603 => {
-                    write_error_reply(m, id, lport, 5 /* KERN_FAILURE */);
+                    crate::tstate::answer_get_state(m);
                     return true;
                 }
                 _ => {}

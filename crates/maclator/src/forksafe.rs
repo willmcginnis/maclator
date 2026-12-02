@@ -100,6 +100,7 @@ pub(crate) fn hold_all() -> Held {
     take(&mut v, &crate::signals::ACTIONS);
     take(&mut v, &crate::iokit::FAKE_PORTS);
     take(&mut v, &crate::spawn::FORWARD);
+    take(&mut v, &crate::tstate::TASKS);
     take(&mut v, &crate::jit::HIST);
     take(&mut v, &crate::engine::CPUS);
     take(&mut v, &crate::forksync::LAZY_GATE);
@@ -211,6 +212,7 @@ mod tests {
             ("signals::ACTIONS", || crate::signals::ACTIONS.try_lock().is_ok()),
             ("iokit::FAKE_PORTS", || crate::iokit::FAKE_PORTS.try_lock().is_ok()),
             ("spawn::FORWARD", || crate::spawn::FORWARD.try_lock().is_ok()),
+            ("tstate::TASKS", || crate::tstate::TASKS.try_lock().is_ok()),
             ("engine::CPUS", || crate::engine::CPUS.try_lock().is_ok()),
             ("forksync::LAZY_GATE", || crate::forksync::LAZY_GATE.try_lock().is_ok()),
         ]
@@ -221,7 +223,7 @@ mod tests {
         "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "jit::BLOCKS", "symbols::CACHE_IMAGES_LOADED",
         "cache::CACHE", "symbols::IMAGES", "workq::WL", "workq::MANAGER", "workq::IDLE", "workq::ANON_QOS",
         "workq::WLOG", "workq::ANON_START", "workq::WL_MON_START", "syscalls::FD_VPATHS", "syscalls::CWD_VPATHS", "syscalls::SYNTHETIC_OIDS", "paths::CACHE_DIR",
-        "paths::OVERLAY_ROOT", "signals::ACTIONS", "iokit::FAKE_PORTS", "spawn::FORWARD", "jit::HIST",
+        "paths::OVERLAY_ROOT", "signals::ACTIONS", "iokit::FAKE_PORTS", "spawn::FORWARD", "tstate::TASKS", "jit::HIST",
         "engine::CPUS", "forksync::LAZY_GATE",
     ];
 
@@ -271,6 +273,8 @@ mod tests {
         ("symbols", "maclator/src/symbols.rs", include_str!("symbols.rs")),
         ("syscalls", "maclator/src/syscalls.rs", include_str!("syscalls.rs")),
         ("threads", "maclator/src/threads.rs", include_str!("threads.rs")),
+        ("tstate", "maclator/src/tstate.rs", include_str!("tstate.rs")),
+        ("tstate::tests", "maclator/src/tstate_tests.rs", include_str!("tstate_tests.rs")),
         ("workq", "maclator/src/workq.rs", include_str!("workq.rs")),
         ("core", "core/src/lib.rs", include_str!("../../core/src/lib.rs")),
         ("core::cpu", "core/src/cpu.rs", include_str!("../../core/src/cpu.rs")),

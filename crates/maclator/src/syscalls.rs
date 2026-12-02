@@ -158,10 +158,18 @@ pub fn handle_svc(cpu: &mut Cpu) {
         }
         return;
     }
+    // An inspection tool asking for this thread's state while it is in this call gets the state at the SVC
+    // (tstate.rs); the call may change cpu, so the snapshot is taken first.
+    crate::tstate::enter_svc(cpu);
     if num < 0 {
         mach_trap(cpu, (-num) as u64);
-        return;
+    } else {
+        bsd_svc(cpu, num);
     }
+    crate::tstate::leave_svc(crate::engine::exit_requested());
+}
+
+fn bsd_svc(cpu: &mut Cpu, num: i32) {
     let mut n = num as u64;
     let mut args = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7]];
     let original_args = args;
@@ -3181,6 +3189,8 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     }
     // mach_msg2: remember the request id/size before the reply overwrites the header.
     let req_id = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 20) as *const u32) } } else { 0 };
+    // ...and the port it was sent to (for task_threads, the task its thread ports belong to).
+    let req_port = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 8) as *const u32) } } else { 0 };
     if trace && n == 47 && args[0] != 0 {
         unsafe {
             let h = args[0] as *const u32;
@@ -3217,6 +3227,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         // we already run in the interpreter/JIT, so pretend it worked.
         if req_id == 8000 && reply_id == req_id + 100 && retcode == 46 {
             unsafe { *((args[0] + 32) as *mut u32) = 0 };
+        }
+        // task_threads: which task each returned thread port is of, for thread_get_state (tstate.rs).
+        if req_id == 3402 && reply_id == req_id + 100 && r.rax == 0 {
+            unsafe { crate::tstate::note_task_threads(req_port, args[0]) };
         }
     }
     if trace {

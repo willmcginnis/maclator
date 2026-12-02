@@ -18,6 +18,11 @@ pub fn exit_current_thread() {
     EXIT_REQUESTED.with(|f| f.set(true));
 }
 
+/// The current guest thread is leaving run_thread (it terminated, parked or exited).
+pub(crate) fn exit_requested() -> bool {
+    EXIT_REQUESTED.with(|f| f.get())
+}
+
 pub fn invalidate_range(_addr: u64, _len: u64) {
     crate::jit::invalidate_range(_addr, _len);
 }
@@ -35,6 +40,7 @@ pub(crate) static CPUS: crate::forksync::FMutex<Vec<usize>> = crate::forksync::F
 pub(crate) fn reset_in_child() {
     let me = CURRENT_CPU.with(|c| c.get());
     CPUS.lock().unwrap().retain(|&k| k == me);
+    crate::tstate::reset_in_child();
     if DUMP_W.load(Ordering::SeqCst) >= 0 {
         let (r, w) = (DUMP_R.swap(-1, Ordering::SeqCst), DUMP_W.swap(-1, Ordering::SeqCst));
         unsafe {
@@ -280,7 +286,9 @@ pub fn run_thread(cpu: &mut Cpu) {
     EXIT_REQUESTED.with(|f| f.set(false));
     let key = cpu as *mut Cpu as usize;
     CPUS.lock().unwrap().push(key);
+    crate::tstate::thread_running();
     crate::jit::run(cpu);
+    crate::tstate::thread_left(crate::workq::parked());
     CPUS.lock().unwrap().retain(|&k| k != key);
     CURRENT_CPU.with(|c| c.set(0));
     crate::signals::leave_thread();

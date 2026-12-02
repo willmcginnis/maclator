@@ -47,6 +47,7 @@ mod spawn;
 mod symbols;
 mod syscalls;
 mod threads;
+mod tstate;
 mod workq;
 
 use std::sync::atomic::Ordering;
@@ -427,6 +428,7 @@ fn main() {
         gpu::preload();
     }
     engine::install_debug_handler();
+    tstate::init();
     let cp = commpage::CommPage::install();
     if syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);

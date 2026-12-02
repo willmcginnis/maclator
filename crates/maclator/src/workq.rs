@@ -359,6 +359,11 @@ thread_local! {
     static BOUND_WL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// The current thread's guest thread returned to the workqueue (WQOPS_THREAD_RETURN) rather than terminating.
+pub(crate) fn parked() -> bool {
+    PARK.with(|p| p.get())
+}
+
 fn take_worker() -> Option<Worker> {
     if let Some(w) = IDLE.lock().unwrap().pop() {
         return Some(w);
