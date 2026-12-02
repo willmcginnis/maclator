@@ -456,7 +456,10 @@ fn mapping_reduces_translation_footprint() {
     assert_eq!(get(&map, "region_file"), real(&run.aot(2, BIG_AT)), "mapped: {map:?}");
     assert!(cost(&copy).saturating_sub(cost(&map)) >= code_len * 3 / 4, "mapping saved only {} B of footprint for {code_len} B of code: {copy:?} {map:?}", cost(&copy).saturating_sub(cost(&map)));
     assert!(read(&map) < code_len / 8, "reading every page of the mapped code cost {} B of footprint for {code_len} B: {map:?}", read(&map));
-    assert!(ran(&map) < code_len / 8, "running a mapped block cost {} B of footprint: {map:?}", ran(&map));
+    // Running a block charges the thread's first entry too (its CPU state), in either mode: what running mapped code may
+    // add is the difference from the copy's run, and no page of the mapped region may become the process's own.
+    assert!(ran(&map).saturating_sub(ran(&copy)) < code_len / 8, "running a mapped block cost {} B more than a copied one: {copy:?} {map:?}", ran(&map).saturating_sub(ran(&copy)));
+    assert_eq!(num(&map, "private_resident_after"), 0, "no page of the mapped translation is the process's own after the run: {map:?}");
     assert_eq!((num(&map, "x0"), num(&copy, "x0")), (42, 42), "both run");
 }
 
