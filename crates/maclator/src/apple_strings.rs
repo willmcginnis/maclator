@@ -419,6 +419,106 @@ mod tests {
         assert_eq!(for_this_image(&strings, Some(&sig)), Ok(()));
         assert!(for_this_image(&both(), Some(&sig)).is_err(), "another file's CDHash was accepted");
         assert!(for_this_image(&strings, None).is_err(), "an unsigned image was accepted");
+        let mut unreadable = sig.clone();
+        unreadable[0] ^= 1; // not a SuperBlob
+        assert_eq!(
+            for_this_image(&strings, Some(&unreadable)),
+            Err("the code signature of the image the guest runs cannot be read as the kernel reads it"),
+            "a signature the parse cannot read was accepted"
+        );
+    }
+
+    /// Each hash type the kernel ranks is hashed with its own function when it wins (checked against shasum, an
+    /// instrument independent of the parse), and the ranks are the kernel's whichever slot each CodeDirectory is in:
+    /// SHA-384 over SHA-256 over SHA-256 truncated over SHA-1. The CodeDirectories are /usr/bin/true's (arm64e, the one
+    /// the kernel uses) with the hash-type byte set; they are only hashed, never run.
+    #[test]
+    fn every_hash_type_is_hashed_with_its_own_function_and_ranked_as_the_kernel_ranks_it() {
+        let (_, slice) = slice_of("/usr/bin/true", crate::slices::CPU_TYPE_ARM64).expect("/usr/bin/true's arm64e slice");
+        let sig = signature_of(&slice).expect("signed");
+        let be = |b: &[u8], o: usize| u32::from_be_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+        let cd_offsets: Vec<usize> = (0..be(&sig, 8))
+            .filter(|&n| {
+                let t = be(&sig, 12 + 8 * n) as u32;
+                t == CSSLOT_CODEDIRECTORY || (CSSLOT_ALTERNATE_CODEDIRECTORIES..CSSLOT_ALTERNATE_CODEDIRECTORY_LIMIT).contains(&t)
+            })
+            .map(|n| be(&sig, 16 + 8 * n))
+            .collect();
+        let at = *cd_offsets.iter().find(|&&o| sig[o + 37] == 2).expect("a SHA-256 CodeDirectory");
+        let cd = sig[at..at + be(&sig, at + 4)].to_vec();
+        let with_type = |t: u8| {
+            let mut c = cd.clone();
+            c[37] = t;
+            c
+        };
+        // a SuperBlob of the given CodeDirectories: the first in the primary slot, the others in 0x1000, 0x1001, ...
+        let blob = |cds: &[&Vec<u8>]| -> Vec<u8> {
+            let head = 12 + 8 * cds.len();
+            let total = head + cds.iter().map(|c| c.len()).sum::<usize>();
+            let mut b = Vec::with_capacity(total);
+            b.extend(CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+            b.extend((total as u32).to_be_bytes());
+            b.extend((cds.len() as u32).to_be_bytes());
+            let mut off = head;
+            for (i, c) in cds.iter().enumerate() {
+                let slot = if i == 0 { CSSLOT_CODEDIRECTORY } else { CSSLOT_ALTERNATE_CODEDIRECTORIES + i as u32 - 1 };
+                b.extend(slot.to_be_bytes());
+                b.extend((off as u32).to_be_bytes());
+                off += c.len();
+            }
+            for c in cds {
+                b.extend(c.iter());
+            }
+            b
+        };
+        let shasum = |bits: &str, data: &[u8]| -> String {
+            let f = std::env::temp_dir().join(format!("mcl-cdtype-{}-{bits}", std::process::id()));
+            std::fs::write(&f, data).unwrap();
+            let out = std::process::Command::new("/usr/bin/shasum").args(["-a", bits, f.to_str().unwrap()]).output().expect("run shasum");
+            let _ = std::fs::remove_file(&f);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && text.len() >= 40, "CONTROL: shasum -a {bits} answered {text:?}");
+            text[..40].to_string()
+        };
+        assert_eq!(kernel_cdhash(&blob(&[&cd])), kernel_cdhash(&sig), "CONTROL: the SuperBlob rebuilt around the kernel's CodeDirectory");
+        for (t, bits) in [(1u8, "1"), (2, "256"), (3, "256"), (4, "384")] {
+            let c = with_type(t);
+            assert_eq!(kernel_cdhash(&blob(&[&c])), Some(shasum(bits, &c)), "hash type {t} is not hashed with SHA-{bits}");
+        }
+        for (lo, hi) in [(1u8, 3u8), (3, 2), (2, 4), (1, 4)] {
+            let (a, b) = (with_type(lo), with_type(hi));
+            let want = kernel_cdhash(&blob(&[&b]));
+            assert!(want.is_some() && want != kernel_cdhash(&blob(&[&a])), "CONTROL: types {lo} and {hi} hash apart");
+            assert_eq!(kernel_cdhash(&blob(&[&a, &b])), want, "type {hi} must win over type {lo} (it is in an alternate slot)");
+            assert_eq!(kernel_cdhash(&blob(&[&b, &a])), want, "type {hi} must win over type {lo} (it is in the primary slot)");
+        }
+    }
+
+    /// own() reads the apple list past an environment longer than its first cap of 4096 entries: a child of the test
+    /// binary, started with 5000 more environment entries, reads its own list from its first entry, executable_path=.
+    #[test]
+    fn own_reads_past_a_long_environment() {
+        const NAME: &str = "apple_strings::tests::own_reads_past_a_long_environment";
+        if std::env::var_os("MCL_OWN_CHILD").is_some() {
+            let own = own();
+            println!("MCL-OWN {} {} envp {}", own.len(), own.first().map(|s| s.split('=').next().unwrap_or("")).unwrap_or("-"), std::env::vars_os().count());
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", NAME, "--test-threads=1", "--nocapture"]).env("MCL_OWN_CHILD", "1");
+        for i in 0..5000 {
+            cmd.env(format!("MCL_PAD_{i}"), "x");
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = text.lines().find_map(|l| l.find("MCL-OWN ").map(|i| l[i + 8..].to_string())).unwrap_or_default();
+        let envp: usize = line.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert!(envp > 5000, "CONTROL: the child did not start with more than 5000 environment entries: {line:?} (status {:?})", out.status);
+        let mut words = line.split(' ');
+        let (count, first) = (words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0), words.next().unwrap_or(""));
+        assert!(count > 0 && first == "executable_path", "own() read past {envp} environment entries: {line:?}");
     }
 
     /// The list this process really started with (here the test binary's, as the kernel or Rosetta 2 built it): it
