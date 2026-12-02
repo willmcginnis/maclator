@@ -646,8 +646,14 @@ fn own_signing_flags() -> Option<u32> {
     if let Some(fl) = std::env::var("MCL_TEST_CS_FLAGS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
         return Some(fl);
     }
+    signing_flags_of(unsafe { libc::getpid() })
+}
+
+/// The code-signing flags of process `pid` (CS_OPS_STATUS, which any process may ask of any other), None when they
+/// cannot be read.
+fn signing_flags_of(pid: libc::pid_t) -> Option<u32> {
     let mut fl = 0u32;
-    (unsafe { csops(libc::getpid(), 0, &mut fl as *mut u32 as *mut libc::c_void, 4) } == 0).then_some(fl)
+    (unsafe { csops(pid, 0, &mut fl as *mut u32 as *mut libc::c_void, 4) } == 0).then_some(fl)
 }
 
 /// Whether the open file `fd` carries an attribute that can make macOS assess it when it is mapped executable;
@@ -2338,6 +2344,18 @@ mod map_unit_tests {
         assert!(signing_forbids(Some(FSTYP | CS_REQUIRE_LV)), "library validation required");
         assert!(signing_forbids(Some(FSTYP | CS_FORCED_LV)), "library validation forced");
         assert!(signing_forbids(None), "flags that cannot be read");
+    }
+
+    /// The reader itself, on a process whose flags are known: launchd is a valid platform binary. A reader that read
+    /// nothing, or the wrong thing, would give flags without those bits (and the tests that give flags through
+    /// MCL_TEST_CS_FLAGS never reach it).
+    #[test]
+    fn the_code_signing_flags_are_read_as_the_kernel_keeps_them() {
+        const CS_VALID: u32 = 0x1;
+        const CS_PLATFORM_BINARY: u32 = 0x400_0000;
+        let fl = signing_flags_of(1);
+        assert!(fl.is_some_and(|fl| fl & CS_VALID != 0 && fl & CS_PLATFORM_BINARY != 0), "launchd's flags: {fl:x?}");
+        assert!(signing_flags_of(unsafe { libc::getpid() }).is_some(), "this process's own flags can be read");
     }
 
     #[test]
