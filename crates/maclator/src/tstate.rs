@@ -444,13 +444,15 @@ pub(crate) static TASKS: FMutex<Option<Inspect>> = FMutex::new(None);
 /// task_threads reply its OOL ports array is mapped (the kernel just placed it).
 pub(crate) unsafe fn note_task_threads(task: u32, msg: u64) {
     let Some(names) = task_threads_names(msg) else { return };
-    let mut g = TASKS.lock().unwrap();
-    let st = g.get_or_insert_with(Inspect::default);
+    note_into(TASKS.lock().unwrap().get_or_insert_with(Inspect::default), task, &names);
+}
+
+fn note_into(st: &mut Inspect, task: u32, names: &[u32]) {
     if st.tasks.len() + names.len() > MAX_NAMES {
         st.tasks.clear();
         st.slots.clear();
     }
-    for n in names {
+    for &n in names {
         st.tasks.insert(n, task);
     }
 }
@@ -548,11 +550,16 @@ const TRAILER_BYTES: u32 = 8;
 /// answer before).
 ///
 /// # Safety
-/// `m` is a thread_get_state request (msgh_id 3603, at least 40 bytes) in a buffer of at least `rcv_size` bytes and at
-/// least as big as a MIG error reply (MIG sizes it for THREAD_STATE_MAX words).
+/// `m` is a message with msgh_id 3603 (its msgh_size bytes readable and writable, at least a 24-byte header) in a
+/// buffer of at least `rcv_size` bytes (MIG sizes it for THREAD_STATE_MAX words).
 pub(crate) unsafe fn answer(m: *mut u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) {
     let thread = *m.add(2);
     let reply_port = *m.add(3);
+    // A request shorter than thread_get_state's 40 bytes has no flavor and count to read: the old answer.
+    if *m.add(1) < 40 {
+        write_error(m, rcv_size, reply_port, KERN_FAILURE);
+        return;
+    }
     let flavor = *m.add(8);
     let count = *m.add(9);
     let kr = if flavor != ARM_THREAD_STATE64 {
@@ -567,7 +574,16 @@ pub(crate) unsafe fn answer(m: *mut u32, rcv_size: u32, state: impl FnOnce(u32) 
     } else {
         KERN_FAILURE
     };
+    write_error(m, rcv_size, reply_port, kr);
+}
+
+/// mig_reply_error_t (36 bytes), as before, and the null trailer after it when the receive buffer holds it.
+unsafe fn write_error(m: *mut u32, rcv_size: u32, reply_port: u32, kr: u32) {
     crate::iokit::write_error_reply(m, ID_THREAD_GET_STATE, reply_port, kr);
+    if rcv_size >= 36 + TRAILER_BYTES {
+        *m.add(9) = 0;
+        *m.add(10) = TRAILER_BYTES;
+    }
 }
 
 unsafe fn write_reply(m: *mut u32, reply_port: u32, r: &Regs) {

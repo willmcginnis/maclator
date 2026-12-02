@@ -324,9 +324,25 @@ fn the_reply_is_the_one_the_mig_client_checks() {
     assert_eq!((m[1], m[8]), (312, 0), "control: 320 bytes hold it");
     let mut m = request(6, 68);
     unsafe { answer(m.as_mut_ptr(), 319, |_| Some(r)) };
-    assert_eq!(&m[..9], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5], "319 bytes");
-    assert_eq!(m[9], 68, "the request's count word is untouched past the error reply");
-    assert_eq!(m[10], 0xdead_beef);
+    assert_eq!(&m[..11], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 0, 8], "319 bytes: the error reply and its trailer");
+    assert_eq!(m[11], 0xdead_beef, "nothing past the trailer");
+    // An error reply whose trailer does not fit gets none (and nothing past its 36 bytes).
+    let mut m = request(6, 68);
+    unsafe { answer(m.as_mut_ptr(), 43, |_| Some(r)) };
+    assert_eq!(&m[..10], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 68], "43 bytes: no room for the trailer");
+    // A request too short to hold a flavor and a count (the words past its 36 bytes look like a valid one): the old
+    // answer, without using them.
+    let mut m = request(6, 68);
+    m[1] = 36;
+    let asked = Cell::new(false);
+    unsafe {
+        answer(m.as_mut_ptr(), MIG_RCV, |_| {
+            asked.set(true);
+            Some(r)
+        })
+    };
+    assert_eq!(&m[..11], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5, 0, 8], "a 36-byte request");
+    assert!(!asked.get(), "a short request asks for no state");
     // count 67: KERN_INVALID_ARGUMENT, without asking for the state; another flavor and no state: KERN_FAILURE.
     for (flavor, count, have, kr) in [(6u32, 67u32, true, 4u32), (17, 132, true, 5), (7, 4, true, 5), (6, 68, false, 5)] {
         let mut m = request(flavor, count);
@@ -337,7 +353,7 @@ fn the_reply_is_the_one_the_mig_client_checks() {
                 have.then_some(r)
             })
         };
-        assert_eq!(&m[..9], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, kr], "flavor {flavor} count {count}");
+        assert_eq!(&m[..11], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, kr, 0, 8], "flavor {flavor} count {count}");
         assert_eq!(asked.get(), flavor == 6 && count >= 68, "flavor {flavor} count {count}: state asked");
     }
 }
@@ -378,13 +394,14 @@ fn a_task_threads_reply_names_its_threads_and_nothing_else_does() {
     bad("null array", &|b| b[28..36].fill(0));
     let none: [u32; 0] = [];
     assert_eq!(unsafe { task_threads_names(reply(&none).as_ptr() as u64) }, Some(vec![]), "a task with no threads");
-    // note_task_threads records them under the task.
-    unsafe { note_task_threads(0x7777_0003, good.as_ptr() as u64) };
-    let g = TASKS.lock().unwrap();
-    let st = g.as_ref().unwrap();
+    // Recorded under the task, in a map of the test's own (the process-wide one is the reader test's).
+    let mut st = Inspect::default();
+    note_into(&mut st, 0x7777_0003, &names);
     for n in names {
         assert_eq!(st.tasks.get(&n), Some(&0x7777_0003));
     }
+    note_into(&mut st, 0x7777_0007, &names[..1]);
+    assert_eq!(st.tasks.get(&names[0]), Some(&0x7777_0007), "a later task_threads wins");
 }
 
 /// The whole reader path of another engine process, on this process: a table at TABLE_AT (where every engine maps
