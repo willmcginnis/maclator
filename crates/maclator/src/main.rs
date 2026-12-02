@@ -427,11 +427,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if syscalls::TRACE.load(Ordering::Relaxed) {
-        let given = match (&code_signing, &loaded.code_signing) {
-            (Err(why), _) | (Ok(_), Err(why)) => format!("none ({why})"),
-            (Ok(_), Ok(())) => "handed on".to_string(),
-        };
+    // Said under the trace, and without it when strings the runtime handed on were refused (apple_strings::outcome).
+    let (given, always) = apple_strings::outcome(&code_signing, &loaded.code_signing);
+    if always || syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[maclator] the kernel's code-signing strings for the guest: {given}");
     }
     let (lo, hi) = loaded.main.macho.vm_range();

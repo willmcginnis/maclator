@@ -101,6 +101,18 @@ pub(crate) fn for_guest(own: &[String], kernel_started_it: bool) -> Result<Vec<S
     Ok(out)
 }
 
+/// What the trace says about the two strings (`asked`, for_guest's answer; `given`, the loader's check), and whether it
+/// is said without the trace too: only when the runtime handed both on for a program the kernel started and the loader
+/// still refused them for the image it mapped. That is never the ordinary "none", and without a line a program
+/// libmalloc counts as security critical would show only libmalloc's trap.
+pub(crate) fn outcome(asked: &Result<Vec<String>, Why>, given: &Result<(), Why>) -> (String, bool) {
+    match (asked, given) {
+        (Err(why), _) => (format!("none ({why})"), false),
+        (Ok(_), Err(why)) => (format!("none ({why})"), true),
+        (Ok(_), Ok(())) => ("handed on".to_string(), false),
+    }
+}
+
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
 const CSSLOT_CODEDIRECTORY: u32 = 0;
@@ -275,6 +287,14 @@ mod tests {
                 .collect();
             assert_eq!(for_guest(&own, true), Err("a value not in the kernel's form"), "value {bad:?}");
         }
+    }
+
+    /// Only a refusal of strings the runtime handed on is said without the trace; the ordinary "none"s stay quiet.
+    #[test]
+    fn a_refusal_of_handed_on_strings_is_said_without_the_trace() {
+        assert_eq!(outcome(&Ok(both()), &Ok(())), ("handed on".to_string(), false));
+        assert_eq!(outcome(&Ok(both()), &Err("x")), ("none (x)".to_string(), true));
+        assert_eq!(outcome(&Err("y"), &Err("none asked for")), ("none (y)".to_string(), false));
     }
 
     #[test]
