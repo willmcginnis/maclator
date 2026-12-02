@@ -546,7 +546,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //    executable (Gatekeeper's "could not verify" dialog);
 //  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are; the sandbox
 //    resolves the path itself, so /tmp and /private/tmp are one);
-//  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process.
+//  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process,
+//    which then copies without asking anything.
 // Every check of a copy is made first (validated: ownership, this format, sizes, the index), on the same descriptor the
 // code is mapped from. A file replaced in the store after it was mapped (a new build is published by rename, an old one
 // retired by unlink) leaves the mapping on the file as it was mapped; nothing writes into a published file.
@@ -626,16 +627,9 @@ fn quarantined(f: &std::fs::File) -> bool {
         .any(|name| unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0)
 }
 
-/// None: a translation may be mapped, given whether mapping is wanted, whether one was refused by policy before, this
-/// process's code-signing flags, whether the file is quarantined, and (asked last, only when everything else allows it)
-/// whether the sandbox allows it; else why it is copied instead.
-fn decide(wanted: bool, refused_before: bool, flags: Option<u32>, quarantined: bool, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
-    if !wanted {
-        return Some(NotMapped::Off);
-    }
-    if refused_before {
-        return Some(NotMapped::RefusedEarlier);
-    }
+/// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined, and
+/// (asked last, only when everything else allows it) whether the sandbox allows it; else why it is copied instead.
+fn decide(flags: Option<u32>, quarantined: bool, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
     if signing_forbids(flags) {
         return Some(NotMapped::Signing(flags));
     }
@@ -648,16 +642,20 @@ fn decide(wanted: bool, refused_before: bool, flags: Option<u32>, quarantined: b
     None
 }
 
-/// None: the translation in `f` (opened at `path`) may be mapped; else why it is copied instead.
+/// None: the translation in `f` (opened at `path`) may be mapped; else why it is copied instead. Mapping off, or a refusal
+/// by policy earlier in this process, answers before anything is asked.
 fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     if !map_wanted() {
         return Some(NotMapped::Off);
+    }
+    if MAP_REFUSED.load(Ordering::Relaxed) {
+        return Some(NotMapped::RefusedEarlier);
     }
     #[cfg(test)]
     let ask = std::env::var_os("MCL_TEST_NO_MAP_PRECHECK").is_none();
     #[cfg(not(test))]
     let ask = true;
-    decide(true, MAP_REFUSED.load(Ordering::Relaxed), own_signing_flags(), quarantined(f), || !ask || crate::sandboxcheck::may_map_executable(path))
+    decide(own_signing_flags(), quarantined(f), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.
@@ -2271,23 +2269,21 @@ mod map_unit_tests {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(true, false, Some(FSTYP), false, yes), None, "everything allows it");
+        assert_eq!(decide(Some(FSTYP), false, yes), None, "everything allows it");
         assert_eq!(asked.get(), 1, "the sandbox is asked when everything else allows it");
         let no = || {
             asked.set(asked.get() + 1);
             false
         };
-        assert_eq!(decide(true, false, Some(FSTYP), false, no), Some(NotMapped::Sandbox));
+        assert_eq!(decide(Some(FSTYP), false, no), Some(NotMapped::Sandbox));
         asked.set(0);
         let count = || {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(false, false, Some(FSTYP), false, count), Some(NotMapped::Off));
-        assert_eq!(decide(true, true, Some(FSTYP), false, count), Some(NotMapped::RefusedEarlier));
-        assert_eq!(decide(true, false, Some(FSTYP | CS_ENFORCEMENT), false, count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
-        assert_eq!(decide(true, false, None, false, count), Some(NotMapped::Signing(None)));
-        assert_eq!(decide(true, false, Some(FSTYP), true, count), Some(NotMapped::Quarantined));
+        assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), false, count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
+        assert_eq!(decide(None, false, count), Some(NotMapped::Signing(None)));
+        assert_eq!(decide(Some(FSTYP), true, count), Some(NotMapped::Quarantined));
         assert_eq!(asked.get(), 0, "the sandbox is not asked when something else already refuses");
     }
 
@@ -2310,6 +2306,50 @@ mod map_unit_tests {
             assert_eq!(unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), 0) }, 0, "remove {name:?}");
             assert!(!quarantined(&f), "control: {name:?} removed");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// why_not_map itself, in a child process (it reads the process-wide switch): with mapping on, a sound file and a
+    /// quarantined file, each also after a refusal by policy. It maps nothing.
+    #[test]
+    fn why_not_map_reads_each_reason_from_the_file_and_the_process() {
+        if let Ok(path) = std::env::var("MCL_MAP_WHY") {
+            set_map(true);
+            let p = std::path::Path::new(&path);
+            let f = std::fs::File::open(p).unwrap();
+            let mut r = format!("{:?}\n", why_not_map(&f, p));
+            MAP_REFUSED.store(true, Ordering::Relaxed);
+            r += &format!("{:?}\n", why_not_map(&f, p));
+            std::fs::write(std::env::var("MCL_MAP_WHY_OUT").unwrap(), r).unwrap();
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("mcl-map-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("t.aot");
+        std::fs::write(&p, b"not a translation").unwrap();
+        let run = |what: &str, env: &[(&str, &str)]| {
+            let out = d.join(format!("{what}.out"));
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "aot::map_unit_tests::why_not_map_reads_each_reason_from_the_file_and_the_process", "--test-threads=1"])
+                .env("MCL_MAP_WHY", &p)
+                .env("MCL_MAP_WHY_OUT", &out)
+                .env_remove("MACLATOR_AOT_MAP")
+                .env_remove("MCL_TEST_CS_FLAGS")
+                .env_remove("MCL_TEST_NO_MAP_PRECHECK")
+                .stdout(std::process::Stdio::null());
+            for (k, v) in env {
+                c.env(k, v);
+            }
+            let st = c.status().unwrap();
+            assert!(st.success(), "{what}: the child failed: {st}");
+            std::fs::read_to_string(&out).unwrap()
+        };
+        assert_eq!(run("sound", &[]), "None\nSome(RefusedEarlier)\n", "a sound file may be mapped; after a refusal it may not");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let v = b"0081;00000000;mcl-test;";
+        assert_eq!(unsafe { libc::setxattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0, 0) }, 0);
+        assert_eq!(run("quarantined", &[]), "Some(Quarantined)\nSome(RefusedEarlier)\n", "the file's attribute reaches the decision");
         let _ = std::fs::remove_dir_all(&d);
     }
 
