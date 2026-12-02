@@ -62,9 +62,14 @@ pub(crate) fn exec_time() -> Result<Vec<String>, NotRead> {
     parse(&area.bytes, area.argc, &slots, apple1.and_then(inside))
 }
 
+/// Most NULL words skipped between envp's NULL and apple[0]: libc's unsetenv shifts the array it works on down in place,
+/// so each variable a start-up removed while the environment was still the stack's array leaves one more NULL there.
+const MAX_GAP: usize = 64;
+
 /// The address in every envp slot of this process's stack arrays as they are now, and apple[1]'s (apple[0] is the path,
 /// which the kernel writes before the arguments; apple[1] is the first string it writes after the environment). The
-/// walk is apple_strings::own's: argv, its NULL, envp, its NULL, apple[]. None if it cannot be walked.
+/// walk is apple_strings::own's: argv, its NULL, envp, its NULL, apple[], past the NULLs an unsetenv leaves (MAX_GAP).
+/// None if it cannot be walked.
 fn stack_slots() -> Option<(Vec<usize>, Option<usize>)> {
     extern "C" {
         fn _NSGetArgc() -> *mut libc::c_int;
@@ -89,7 +94,13 @@ fn stack_slots() -> Option<(Vec<usize>, Option<usize>)> {
             env.push(*p as usize);
             p = p.add(1);
         }
-        let apple = p.add(1);
+        let mut apple = p.add(1);
+        for _ in 0..MAX_GAP {
+            if !(*apple).is_null() {
+                break;
+            }
+            apple = apple.add(1);
+        }
         let apple1 = if (*apple).is_null() || (*apple.add(1)).is_null() { None } else { Some(*apple.add(1) as usize) };
         Some((env, apple1))
     }
@@ -589,6 +600,92 @@ mod tests {
         assert_eq!(exec.len(), live.len(), "the child's array");
         let differ: Vec<(&String, &String)> = exec.iter().zip(live.iter()).filter(|(x, y)| x != y).collect();
         assert_eq!(differ, vec![(&"XPC_FLAGS=0x1".to_string(), &"XPC_FLAGS=0x0".to_string())]);
+    }
+
+    const GONE: &str = "exec_env::tests::variables_a_start_up_removed_from_the_array_are_read_back";
+
+    /// What a start-up can do to the stack's envp array before main, done in a child of the test binary before it reads
+    /// its exec-time environment: libc's unsetenv while the environment is still that array ("unset": the array shifts
+    /// down and leaves one more NULL before apple[]), and dyld's pruning of DYLD_* in a restricted process ("pruned":
+    /// dyld4's ProcessConfig::Security::pruneEnvVars, done here by hand: the array compacted, apple[] slid down, NULLs
+    /// after). Both read back every variable the child was started with; the CONTROL is that the child's environment as
+    /// left lacks the removed one, and, for "unset", that the environment was the stack's array.
+    #[test]
+    fn variables_a_start_up_removed_from_the_array_are_read_back() {
+        if let Ok(mode) = std::env::var("MCL_GONE_CHILD") {
+            extern "C" {
+                fn _NSGetArgc() -> *mut libc::c_int;
+                fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
+                fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+            }
+            unsafe {
+                let envp = (*_NSGetArgv()).add(*_NSGetArgc() as usize + 1);
+                println!("MCL-GONE-STACK {}", *_NSGetEnviron() == envp);
+                if mode == "unset" {
+                    libc::unsetenv(c"MCL_GONE".as_ptr());
+                } else {
+                    let (mut s, mut d, mut removed) = (envp, envp, 0usize);
+                    while !(*s).is_null() {
+                        if std::ffi::CStr::from_ptr(*s).to_bytes().starts_with(b"DYLD_") {
+                            removed += 1;
+                        } else {
+                            *d = *s;
+                            d = d.add(1);
+                        }
+                        s = s.add(1);
+                    }
+                    *d = std::ptr::null_mut();
+                    d = d.add(1);
+                    if removed > 0 {
+                        loop {
+                            *d = *d.add(removed);
+                            let was = *d;
+                            d = d.add(1);
+                            if was.is_null() {
+                                break;
+                            }
+                        }
+                        for _ in 0..removed {
+                            *d = std::ptr::null_mut();
+                            d = d.add(1);
+                        }
+                    }
+                }
+            }
+            match exec_time() {
+                Ok(list) => println!("MCL-GONE-READ ok {}", list.join("\u{1f}")),
+                Err(e) => println!("MCL-GONE-READ err {e:?}"),
+            }
+            println!("MCL-GONE-LIVE {}", std::env::vars().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\u{1f}"));
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        for (mode, gone) in [("unset", "MCL_GONE=x"), ("pruned", "DYLD_FALLBACK_FRAMEWORK_PATH=/nonexistent-mcl")] {
+            let given = ["A=1", gone, "MCL_GONE_CHILD", "Z=26"];
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", GONE, "--test-threads=1", "--nocapture"]).env_clear();
+            for g in given {
+                let (k, v) = g.split_once('=').unwrap_or((g, mode));
+                cmd.env(k, v);
+            }
+            let want: Vec<String> = {
+                let mut w: Vec<String> = given.iter().map(|g| if g.contains('=') { g.to_string() } else { format!("{g}={mode}") }).collect();
+                w.sort();
+                w
+            };
+            let out = cmd.output().unwrap();
+            let live: Vec<String> = line_after(&out, "MCL-GONE-LIVE ").unwrap_or_default().split('\u{1f}').map(str::to_string).collect();
+            assert!(!live.iter().any(|e| e == gone) && live.len() == 3, "CONTROL ({mode}): the child's environment as left still has {gone}: {live:?}; status {:?}", out.status);
+            if mode == "unset" {
+                assert_eq!(line_after(&out, "MCL-GONE-STACK "), Some("true".into()), "CONTROL: the unsetenv did not work on the stack's array");
+            }
+            let got = line_after(&out, "MCL-GONE-READ ").unwrap_or_default();
+            let list = got.strip_prefix("ok ").unwrap_or_else(|| panic!("{mode}: the exec-time environment was not read: {got}"));
+            let mut list: Vec<String> = list.split('\u{1f}').map(str::to_string).collect();
+            list.sort();
+            assert_eq!(list, want, "{mode}: the exec-time environment is not what the child was started with");
+        }
     }
 
     const LIMIT: &str = "exec_env::tests::an_area_larger_than_one_read_returns_gives_none";
