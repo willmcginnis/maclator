@@ -519,9 +519,15 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
         let task = *st.tasks.get(&thread)?;
         (task, st.slots.get(&(task, tid)).copied())
     };
+    // pid_for_task is a trap and fails at once for a name that is no longer a task port (the tool released it and the
+    // name was reused); mach_vm_read_overwrite is a message, which a port of another kind may never answer. So nothing
+    // is read through a name that does not name a task now.
     let mut pid = 0i32;
-    let pid = (unsafe { pid_for_task(task, &mut pid) } == 0).then_some(pid as u64);
-    if pid.is_some() && pid == own_pid {
+    if unsafe { pid_for_task(task, &mut pid) } != 0 {
+        return None;
+    }
+    let pid = Some(pid as u64);
+    if pid == own_pid {
         return None;
     }
     let mem = Task(task);
