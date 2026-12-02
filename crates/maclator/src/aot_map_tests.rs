@@ -211,7 +211,9 @@ fn load_in_child() {
         }
         r += &format!("fp2={}\n", footprint());
         let (x0, pc) = run_block(start, h);
-        r += &format!("x0={x0}\npc={pc:#x}\n");
+        // After the block has run: the footprint, and whether running it made any page of the region the process's own.
+        let private_after = region(h).map(|x| x.5).unwrap_or(u32::MAX);
+        r += &format!("x0={x0}\npc={pc:#x}\nfp3={}\nprivate_resident_after={private_after}\n", footprint());
     } else {
         r += "host=none\n";
     }
@@ -400,6 +402,7 @@ fn a_translation_is_mapped_from_its_file_and_runs() {
     assert_eq!(num(&map, "registered"), num(&map, "blocks"), "every block of the file is registered: {map:?}");
     assert_eq!(get(&map, "region_file"), aot, "the block is in a region backed by the translation file: {map:?}");
     assert_eq!(num(&map, "private_resident"), 0, "a mapped translation has no page of the process's own: {map:?}");
+    assert_eq!(num(&map, "private_resident_after"), 0, "nor after its block has run: {map:?}");
     assert_eq!(num(&map, "bytes_equal"), 1, "the block's code is the file's: {map:?}");
     assert_eq!((num(&map, "x0"), get(&map, "pc")), (42, "0x55550000"), "the mapped block runs: {map:?}");
     assert_eq!(num(&map, "attempts"), 1, "one mapping, for the one image: {map:?}");
@@ -417,19 +420,23 @@ fn mapping_reduces_translation_footprint() {
     let copy = run.load(2, BIG_AT, true, &[]);
     let map = run.load(2, BIG_AT, true, &[MAP_ON]);
     let code_len = num(&map, "code_len");
-    // Loading registers every block in the dispatcher's table, in either mode (the heap); the code is what differs.
-    let cost = |r: &Report| num(r, "fp2").saturating_sub(num(r, "fp0"));
+    // Loading registers every block in the dispatcher's table, in either mode (the heap); the code is what differs. The
+    // cost is taken after every page was read and a block has run.
+    let cost = |r: &Report| num(r, "fp3").saturating_sub(num(r, "fp0"));
     let load = |r: &Report| num(r, "fp1").saturating_sub(num(r, "fp0"));
     let read = |r: &Report| num(r, "fp2").saturating_sub(num(r, "fp1"));
+    let ran = |r: &Report| num(r, "fp3").saturating_sub(num(r, "fp2"));
     println!(
-        "map-footprint| blocks {} code_len {code_len} B (built in {:.1} s); copied: load {} B, then reading every page and running a block {} B, total {} B; mapped: load {} B, then {} B, total {} B; copied - mapped {} B",
+        "map-footprint| blocks {} code_len {code_len} B (built in {:.1} s); copied: load {} B, reading every page {} B, running a block {} B, total {} B; mapped: load {} B, reading {} B, running {} B, total {} B; copied - mapped {} B",
         num(&map, "blocks"),
         built.as_secs_f64(),
         load(&copy),
         read(&copy),
+        ran(&copy),
         cost(&copy),
         load(&map),
         read(&map),
+        ran(&map),
         cost(&map),
         cost(&copy) as i64 - cost(&map) as i64
     );
@@ -438,6 +445,7 @@ fn mapping_reduces_translation_footprint() {
     assert_eq!(get(&map, "region_file"), real(&run.aot(2, BIG_AT)), "mapped: {map:?}");
     assert!(cost(&copy).saturating_sub(cost(&map)) >= code_len * 3 / 4, "mapping saved only {} B of footprint for {code_len} B of code: {copy:?} {map:?}", cost(&copy).saturating_sub(cost(&map)));
     assert!(read(&map) < code_len / 8, "reading every page of the mapped code cost {} B of footprint for {code_len} B: {map:?}", read(&map));
+    assert!(ran(&map) < code_len / 8, "running a mapped block cost {} B of footprint: {map:?}", ran(&map));
     assert_eq!((num(&map, "x0"), num(&copy, "x0")), (42, 42), "both run");
 }
 
