@@ -558,7 +558,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //    CS_FORCED_LV), or cannot be read: a translation is not signed, and an unsigned page run under enforcement is a
 //    code-signing violation the process may be killed for, at the first page it runs, after the mapping has succeeded;
 //  * the file carries a quarantine or provenance attribute, which can make macOS assess the file when it is mapped
-//    executable (Gatekeeper's "could not verify" dialog), or whether it carries one cannot be read;
+//    executable (Gatekeeper's "could not verify" dialog), or whether it carries one cannot be read (its sandbox is asked
+//    first, without a report, whether it may read them);
 //  * the file's volume is not local, is removable, is mounted noexec or is quarantined: a mapping reads the file at every
 //    page-in for the life of the process, so a volume that goes away or fails a read would kill a process a copy keeps;
 //  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are; the sandbox
@@ -646,6 +647,8 @@ fn own_signing_flags() -> Option<u32> {
 /// Whether the open file `fd` carries an attribute that can make macOS assess it when it is mapped executable; Err(errno)
 /// when that cannot be read (an error other than "no such attribute": a sandbox that refuses reading attributes, say).
 fn quarantined(fd: libc::c_int) -> Result<bool, i32> {
+    #[cfg(test)]
+    map_tests::note_xattr_read();
     for name in [c"com.apple.quarantine", c"com.apple.provenance"] {
         if (unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) }) >= 0 {
             return Ok(true);
@@ -716,7 +719,10 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     #[cfg(not(test))]
     let ask = true;
     let fd = f.as_raw_fd();
-    decide(own_signing_flags(), quarantined(fd), volume_flags(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
+    // Asked first, so that a sandbox that does not let the process read the attributes logs no refusal: copied, with the
+    // errno the read would have met.
+    let attrs = if !ask || crate::sandboxcheck::may_read_xattr(path) { quarantined(fd) } else { Err(libc::EPERM) };
+    decide(own_signing_flags(), attrs, volume_flags(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.

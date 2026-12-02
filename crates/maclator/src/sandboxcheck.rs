@@ -57,6 +57,17 @@ pub fn may_map_executable(path: &std::path::Path) -> bool {
     unsafe { sandbox_check(libc::getpid(), c"file-map-executable".as_ptr(), SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, c.as_ptr()) == 0 }
 }
 
+/// Whether this process may read the extended attributes of the file at `path`: always, unsandboxed; sandboxed, only
+/// where its sandbox allows the operation `file-read-xattr` on that path (asked without a report, as `may_read` asks).
+/// An answer the check cannot give (-1) is a no.
+pub fn may_read_xattr(path: &std::path::Path) -> bool {
+    if !sandboxed() {
+        return true;
+    }
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    unsafe { sandbox_check(libc::getpid(), c"file-read-xattr".as_ptr(), SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, c.as_ptr()) == 0 }
+}
+
 /// With tracing on, say once per process that the stores were left alone because the process is sandboxed.
 pub fn note_left_alone(what: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
