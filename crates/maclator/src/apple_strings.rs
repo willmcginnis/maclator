@@ -30,9 +30,20 @@ const MAX_ENTRIES: usize = 4096;
 /// most and never comes near this; it only bounds a walk over memory that is not a list.
 const MAX_ENV: usize = 1 << 20;
 
+/// Most NULL words skipped between envp's NULL and apple[0] (exec_env.rs's walk does the same): libc's unsetenv shifts
+/// the array it works on down in place, so each variable a start-up removed while the environment was still the stack's
+/// array leaves one more NULL there.
+const MAX_GAP: usize = 64;
+
+/// How apple[0] begins: the kernel writes the path under this name, and the kernel's translator runtime writes the
+/// translator's path under it in its place.
+const APPLE0: &[u8] = b"executable_path=";
+
 /// This process's own apple[] strings: the list after the environment's terminating NULL, on the stack the kernel (or
-/// the kernel's translator runtime) built. Empty if it cannot be read. Read it before anything changes the environment
-/// (main does so first): an unsetenv works on the very array the walk crosses.
+/// the kernel's translator runtime) built, past the NULLs an unsetenv leaves (MAX_GAP). Empty if it cannot be read, and
+/// empty if apple[0] is not the path: then the walk stopped early, at a NULL a setenv whose allocation failed left in an
+/// envp slot, and what follows is the rest of the environment. Read it before anything changes the environment (main
+/// does so first): an unsetenv works on the very array the walk crosses.
 pub(crate) fn own() -> Vec<String> {
     extern "C" {
         fn _NSGetArgc() -> *mut libc::c_int;
@@ -59,6 +70,15 @@ pub(crate) fn own() -> Vec<String> {
             p = p.add(1);
         }
         let mut p = p.add(1);
+        for _ in 0..MAX_GAP {
+            if !(*p).is_null() {
+                break;
+            }
+            p = p.add(1);
+        }
+        if (*p).is_null() || !std::ffi::CStr::from_ptr(*p).to_bytes().starts_with(APPLE0) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         while !(*p).is_null() {
             if out.len() == MAX_ENTRIES {
@@ -529,6 +549,86 @@ mod tests {
         let mut words = line.split(' ');
         let (count, first) = (words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0), words.next().unwrap_or(""));
         assert!(count > 0 && first == "executable_path", "own() read past {envp} environment entries: {line:?}");
+    }
+
+    const ENVP: &str = "apple_strings::tests::own_reads_past_what_a_start_up_did_to_envp";
+
+    /// What a start-up can leave in the stack's envp array before main, done in a child of the test binary before it
+    /// reads its apple[] list: libc's unsetenv while the environment is still that array ("unset", of two variables: the
+    /// array shifts down and leaves one more NULL before apple[] for each), and a setenv whose allocation failed ("null":
+    /// NULL in the slot it was replacing, here the first, with variables after it). After the unsetenvs own() still reads
+    /// the apple[] list; after the stray NULL it reads none, never the environment strings after it: two of them here are
+    /// the very forwarded names, so a walk that took them for apple[] would offer the guest an environment's values as the
+    /// kernel's. CONTROL: the environment was the stack's array, and after the unsetenvs that array ends in three NULLs
+    /// (its own and the two the shifts left), so the change is where the walk looks.
+    #[test]
+    fn own_reads_past_what_a_start_up_did_to_envp() {
+        if let Ok(mode) = std::env::var("MCL_ENVP_CHILD") {
+            extern "C" {
+                fn _NSGetArgc() -> *mut libc::c_int;
+                fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
+                fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+            }
+            unsafe {
+                let envp = (*_NSGetArgv()).add(*_NSGetArgc() as usize + 1);
+                println!("MCL-ENVP-STACK {}", *_NSGetEnviron() == envp);
+                if mode == "unset" {
+                    libc::unsetenv(c"MCL_GONE".as_ptr());
+                    libc::unsetenv(c"MCL_GONE2".as_ptr());
+                    let mut p = envp;
+                    while !(*p).is_null() {
+                        p = p.add(1);
+                    }
+                    let mut gap = 0;
+                    while gap < 128 && (*p).is_null() {
+                        gap += 1;
+                        p = p.add(1);
+                    }
+                    println!("MCL-ENVP-GAP {gap}");
+                } else {
+                    *envp = std::ptr::null_mut();
+                }
+            }
+            let own = own();
+            let keys: Vec<&str> = own.iter().map(|s| s.split('=').next().unwrap_or("")).collect();
+            println!("MCL-ENVP-OWN {}", keys.join(","));
+            println!("MCL-ENVP-GUEST {}", match for_guest(&own, true) {
+                Ok(v) => format!("ok {}", v.len()),
+                Err(why) => format!("err {why}"),
+            });
+            println!("MCL-ENVP-LIVE {}", std::env::var_os("MCL_GONE").is_some() || std::env::var_os("MCL_GONE2").is_some());
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        let run = |mode: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", ENVP, "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env("A", "1")
+                .env("MCL_GONE", "x")
+                .env("MCL_GONE2", "y")
+                .env("MCL_ENVP_CHILD", mode)
+                .env(format!("{FORWARDED}executable_cdhash"), "ab".repeat(20))
+                .env(format!("{FORWARDED}executable_boothash"), "cd".repeat(20))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let after = |tag: &str| text.lines().find_map(|l| l.find(tag).map(|i| l[i + tag.len()..].to_string()));
+            assert_eq!(after("MCL-ENVP-STACK "), Some("true".into()), "CONTROL ({mode}): the environment was not the stack's array; status {:?}", out.status);
+            assert!(out.status.success(), "the child ({mode}) did not run to its end: status {:?}", out.status);
+            (after("MCL-ENVP-OWN "), after("MCL-ENVP-GUEST ").unwrap_or_default(), after("MCL-ENVP-LIVE "), after("MCL-ENVP-GAP "))
+        };
+        let (keys, guest, live, gap) = run("unset");
+        assert_eq!(live, Some("false".into()), "CONTROL: the unsetenvs did not remove MCL_GONE and MCL_GONE2");
+        assert_eq!(gap, Some("3".into()), "CONTROL: the unsetenvs did not leave their NULLs in the stack's array");
+        let keys = keys.unwrap_or_default();
+        let keys: Vec<&str> = keys.split(',').collect();
+        assert!(keys.first() == Some(&"executable_path") && keys.contains(&"main_stack"), "after an unsetenv own() read {keys:?}, not the apple[] list");
+        assert!(guest.starts_with("err "), "after an unsetenv the guest was given {guest}: the test's own apple[] list holds no forwarded names");
+        let (keys, guest, _, _) = run("null");
+        assert_eq!(keys, Some(String::new()), "after a stray NULL in envp own() read {keys:?}");
+        assert!(guest.starts_with("err "), "after a stray NULL in envp the guest was given the environment's values as the kernel's: {guest}");
     }
 
     /// The list this process really started with (here the test binary's, as the kernel or Rosetta 2 built it): it
