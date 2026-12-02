@@ -326,6 +326,8 @@ pub(crate) struct Worker {
     stack_low: u64,
     pthread: u64,
     tx: Option<Sender<Job>>,
+    /// The parked worker's thread-state slot (tstate.rs), stopped from answering when the worker is taken.
+    ts: Option<crate::tstate::SlotRef>,
 }
 
 impl Worker {
@@ -342,7 +344,7 @@ impl Worker {
             p as u64
         };
         let stack_low = base + GUARD;
-        Some(Worker { stack_low, pthread: stack_low + STACK_SIZE + PTHREAD_T_OFFSET, tx: None })
+        Some(Worker { stack_low, pthread: stack_low + STACK_SIZE + PTHREAD_T_OFFSET, tx: None, ts: None })
     }
     fn kevent_list(&self) -> u64 {
         self.pthread - WQ_KEVENT_LIST_LEN * KEV_SIZE
@@ -365,7 +367,11 @@ pub(crate) fn parked() -> bool {
 }
 
 fn take_worker() -> Option<Worker> {
-    if let Some(w) = IDLE.lock().unwrap().pop() {
+    let idle = IDLE.lock().unwrap().pop();
+    if let Some(w) = idle {
+        if let Some(r) = w.ts {
+            crate::tstate::invalidate(r);
+        }
         return Some(w);
     }
     Worker::new()
@@ -433,7 +439,7 @@ fn spawn_worker_thread(w: Worker, job: Job, rx: Receiver<Job>) {
                 };
                 (rx, tx) = (r, t);
                 // The workloop (if any) was released by the return path.
-                IDLE.lock().unwrap().push(Worker { stack_low, pthread, tx: Some(tx.clone()) });
+                IDLE.lock().unwrap().push(Worker { stack_low, pthread, tx: Some(tx.clone()), ts: crate::tstate::mine() });
                 match rx.recv() {
                     Ok(j) => job = j,
                     Err(_) => break,

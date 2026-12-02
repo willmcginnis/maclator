@@ -246,13 +246,17 @@ fn a_thread_gives_its_slot_back_when_it_ends_unless_it_parked() {
         enter_svc(&cpu);
         leave_svc(true);
         thread_left(true);
-        tx.send(current_tid()).unwrap();
+        tx.send((current_tid(), mine())).unwrap();
         go_rx.recv().unwrap();
     });
-    let tid = rx.recv().unwrap();
+    let (tid, slot) = rx.recv().unwrap();
     let i = find_slot(&Local, b, tid, None).expect("a parked worker keeps its slot");
     let r = read_state(&Local, b, i, tid).expect("and shows the call it parked in");
     assert_eq!((r[0], r[29], r[30], r[31], r[32], r[33]), (0x55, 0x7000_0000_1000, 0x6_0000_1234, 0x7000_0000_0ff0, 0x6_0000_4568, 0x6000_0000));
+    // Taken for a job (workq::take_worker, on another thread): its stack is about to be written, no state from now.
+    invalidate(slot.expect("mine() names the slot"));
+    assert!(read_state(&Local, b, i, tid).is_none(), "a taken worker shows no state");
+    assert_eq!(find_slot(&Local, b, tid, None), Some(i), "but keeps its slot");
     go_tx.send(()).unwrap();
     h.join().unwrap();
     assert_eq!(find_slot(&Local, b, tid, None), None, "the host thread's end gave it back");
@@ -288,12 +292,15 @@ fn request(flavor: u32, count: u32) -> Vec<u32> {
     m
 }
 
+/// MIG's receive buffer for thread_get_state: the reply union, sized for THREAD_STATE_MAX words, plus a trailer.
+const MIG_RCV: u32 = 40 + 1296 * 4 + 68;
+
 #[test]
 fn the_reply_is_the_one_the_mig_client_checks() {
     let r = regs(7);
     let mut m = request(6, 68);
     unsafe {
-        answer(m.as_mut_ptr(), |t| {
+        answer(m.as_mut_ptr(), MIG_RCV, |t| {
             assert_eq!(t, 0x1203);
             Some(r)
         })
@@ -304,17 +311,28 @@ fn the_reply_is_the_one_the_mig_client_checks() {
     }
     assert_eq!(m[76], r[33] as u32, "cpsr");
     assert_eq!(m[77], 1, "flags: no pointer authentication");
-    assert_eq!(m[78], 0xdead_beef, "nothing written past the reply");
+    assert_eq!((m[78], m[79]), (0, 8), "the null trailer the kernel appends");
+    assert_eq!(m[80], 0xdead_beef, "nothing written past the trailer");
     // A bigger count is answered with 68.
     let mut m = request(6, 1296);
-    unsafe { answer(m.as_mut_ptr(), |_| Some(r)) };
+    unsafe { answer(m.as_mut_ptr(), MIG_RCV, |_| Some(r)) };
     assert_eq!((m[1], m[8], m[9]), (312, 0, 68));
+    // The receive buffer must hold the reply and its trailer, 320 bytes; at 319 the old answer, KERN_FAILURE, and
+    // nothing written past the error reply's 36 bytes.
+    let mut m = request(6, 68);
+    unsafe { answer(m.as_mut_ptr(), 320, |_| Some(r)) };
+    assert_eq!((m[1], m[8]), (312, 0), "control: 320 bytes hold it");
+    let mut m = request(6, 68);
+    unsafe { answer(m.as_mut_ptr(), 319, |_| Some(r)) };
+    assert_eq!(&m[..9], &[0x1200, 36, 0, 0x2303, 0, 3703, 0, 1, 5], "319 bytes");
+    assert_eq!(m[9], 68, "the request's count word is untouched past the error reply");
+    assert_eq!(m[10], 0xdead_beef);
     // count 67: KERN_INVALID_ARGUMENT, without asking for the state; another flavor and no state: KERN_FAILURE.
     for (flavor, count, have, kr) in [(6u32, 67u32, true, 4u32), (17, 132, true, 5), (7, 4, true, 5), (6, 68, false, 5)] {
         let mut m = request(flavor, count);
         let asked = Cell::new(false);
         unsafe {
-            answer(m.as_mut_ptr(), |_| {
+            answer(m.as_mut_ptr(), MIG_RCV, |_| {
                 asked.set(true);
                 have.then_some(r)
             })

@@ -271,6 +271,28 @@ pub(crate) fn thread_running() {
     thread_running_in(BASE.load(Ordering::Relaxed));
 }
 
+/// A thread's slot, for a parked workqueue worker to hand on with itself (workq::take_worker).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotRef {
+    base: u64,
+    idx: usize,
+    tid: u64,
+}
+
+/// This thread's slot, if it has one.
+pub(crate) fn mine() -> Option<SlotRef> {
+    MINE.with(|m| (m.idx.get() != NONE).then(|| SlotRef { base: m.base.get(), idx: m.idx.get(), tid: m.tid.get() }))
+}
+
+/// A parked workqueue worker is being taken for a job: another thread is about to write the job's events into its
+/// stack, where the state it still shows (the trap it parked in) has its sp and fp. Stop giving that state out now.
+/// Its owner is parked and publishes nothing until run_thread starts it again.
+pub(crate) fn invalidate(r: SlotRef) {
+    if word(r.base, TIDS + r.idx * 8).load(Ordering::Acquire) == r.tid {
+        mark_running(r.base, r.idx);
+    }
+}
+
 /// handle_svc's start: publish the state at this SVC.
 pub(crate) fn enter_svc(cpu: &Cpu) {
     MINE.with(|m| {
@@ -516,14 +538,19 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
     read_state(&mem, TABLE_AT, i, tid)
 }
 
+/// The state reply and the null trailer the kernel appends to every received message.
+const REPLY_BYTES: u32 = 40 + ARM_THREAD_STATE64_COUNT * 4;
+const TRAILER_BYTES: u32 = 8;
+
 /// Answer the thread_get_state request in `m` in place, as the kernel's MIG reply would arrive: the state for
-/// ARM_THREAD_STATE64 when `state` has it, KERN_INVALID_ARGUMENT for a count under 68 (as an arm64 kernel answers),
-/// KERN_FAILURE otherwise (the answer before).
+/// ARM_THREAD_STATE64 when `state` has it and the caller's receive buffer (`rcv_size` bytes) holds it with its
+/// trailer, KERN_INVALID_ARGUMENT for a count under 68 (as an arm64 kernel answers), KERN_FAILURE otherwise (the
+/// answer before).
 ///
 /// # Safety
-/// `m` is a thread_get_state request (msgh_id 3603, at least 40 bytes) in a buffer big enough for its reply (MIG
-/// sizes it for THREAD_STATE_MAX words).
-pub(crate) unsafe fn answer(m: *mut u32, state: impl FnOnce(u32) -> Option<Regs>) {
+/// `m` is a thread_get_state request (msgh_id 3603, at least 40 bytes) in a buffer of at least `rcv_size` bytes and at
+/// least as big as a MIG error reply (MIG sizes it for THREAD_STATE_MAX words).
+pub(crate) unsafe fn answer(m: *mut u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) {
     let thread = *m.add(2);
     let reply_port = *m.add(3);
     let flavor = *m.add(8);
@@ -532,6 +559,8 @@ pub(crate) unsafe fn answer(m: *mut u32, state: impl FnOnce(u32) -> Option<Regs>
         KERN_FAILURE
     } else if count < ARM_THREAD_STATE64_COUNT {
         KERN_INVALID_ARGUMENT
+    } else if rcv_size < REPLY_BYTES + TRAILER_BYTES {
+        KERN_FAILURE
     } else if let Some(r) = state(thread) {
         write_reply(m, reply_port, &r);
         return;
@@ -558,14 +587,17 @@ unsafe fn write_reply(m: *mut u32, reply_port: u32, r: &Regs) {
     }
     *m.add(76) = r[33] as u32; // cpsr
     *m.add(77) = FLAGS_NO_PTRAUTH;
+    // mach_msg_trailer_t: MACH_MSG_TRAILER_FORMAT_0, its size.
+    *m.add(78) = 0;
+    *m.add(79) = TRAILER_BYTES;
 }
 
 /// iokit::intercept's thread_get_state branch.
 ///
 /// # Safety
 /// As `answer`.
-pub(crate) unsafe fn answer_get_state(m: *mut u32) {
-    answer(m, state_of);
+pub(crate) unsafe fn answer_get_state(m: *mut u32, rcv_size: u32) {
+    answer(m, rcv_size, state_of);
 }
 
 #[cfg(test)]
