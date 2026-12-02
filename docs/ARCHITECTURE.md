@@ -48,7 +48,8 @@ file carrying a quarantine or provenance attribute is still copied (mapping such
 Gatekeeper pop "Apple could not verify…" dialogs), as is a file whose attributes cannot be read, every file on a
 volume that is not local or is removable, noexec or quarantined (a mapping reads the file for the life of the
 process), and every file in a process whose code signing or library validation is enforced (an unsigned page it runs
-is a violation), whose sandbox does not allow `file-map-executable`, or whose mapping was refused. Because a mapped
+is a violation), whose sandbox, asked first, does not say it may read the file's attributes or map it executable
+(`file-map-executable`), or whose mapping was refused. Because a mapped
 file is read for the life of the process, replace a store file only as the engine does (a new file renamed over it,
 or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **26**) whenever codegen
 changes. Every
