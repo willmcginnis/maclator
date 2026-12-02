@@ -447,6 +447,18 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     let r = other(port).expect("answered through the task port");
     assert_eq!((r[1], r[32]), (0x1234, 0x6_0000_8888));
     assert_eq!(other(port).map(|r| r[32]), Some(0x6_0000_8888), "again, through the remembered slot");
+    // A name recorded as the task that is not a task port (here a thread port): no answer, and nothing is sent to it.
+    {
+        let mut g = TASKS.lock().unwrap();
+        let st = g.get_or_insert_with(Inspect::default);
+        let saved = st.tasks.insert(port, port);
+        drop(g);
+        assert!(other(port).is_none(), "a thread port recorded as the task");
+        let mut g = TASKS.lock().unwrap();
+        let st = g.get_or_insert_with(Inspect::default);
+        st.tasks.insert(port, saved.unwrap());
+    }
+    assert!(other(port).is_some(), "control: answered again through its real task");
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");
