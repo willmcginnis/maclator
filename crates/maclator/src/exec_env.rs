@@ -185,7 +185,8 @@ fn sysctl_named<T: Copy + Default>(name: &std::ffi::CStr) -> Option<T> {
 /// argument strings, the environment, its padding, the apple[] strings), whose apple[1] is at `apple1`; `slots` are this
 /// process's envp slots now. `apple0` is where apple[0] points if that is inside `d`, which it never is when the walk found
 /// the real apple[]: the kernel's path string begins before `d`, the runtime's is its own; a walk that stopped early (a
-/// NULL left in envp by a setenv whose allocation failed) takes two environment strings for apple[0] and apple[1]. The environment is the strings from the end of the arguments to the padding before apple[1].
+/// NULL left in envp by a setenv whose allocation failed) takes two environment strings for apple[0] and apple[1]. (Not
+/// caught: such a NULL followed by a string of the process's own, which lies outside `d`.) The environment is the strings from the end of the arguments to the padding before apple[1].
 /// The kernel pads with NULs, so an empty string at the end of the environment is taken only where a slot points at it.
 /// Every slot that still points into the area must point at one of these strings, in order, and a slot this process's
 /// start-up gave a string of its own must name one of the strings between its neighbours: otherwise the area is not read
@@ -791,6 +792,46 @@ mod tests {
             .unwrap();
         assert_eq!(line_after(&out, "MCL-STALE-CONTROL "), Some("moved true slot-live false".into()), "CONTROL: the stack's slot was not left behind; status {:?}", out.status);
         assert_eq!(line_after(&out, "MCL-STALE-READ "), Some(r#"err Unexpected("an environment slot holds a string the process no longer has")"#.into()));
+    }
+
+    const SHORT: &str = "exec_env::tests::a_walk_stopped_by_a_null_in_envp_gives_none";
+
+    /// What a setenv whose allocation failed leaves (libc stores the result in the slot before checking it): a NULL in envp's
+    /// first slot, with the kernel's strings after it. exec_time must refuse, not read the two strings after the NULL as
+    /// apple[0] and apple[1] and the area before them as a shorter environment. CONTROL: the environment was the stack's
+    /// array, so the NULL is where the walk looks.
+    #[test]
+    fn a_walk_stopped_by_a_null_in_envp_gives_none() {
+        if std::env::var_os("MCL_SHORT_CHILD").is_some() {
+            extern "C" {
+                fn _NSGetArgc() -> *mut libc::c_int;
+                fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
+                fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+            }
+            unsafe {
+                let envp = (*_NSGetArgv()).add(*_NSGetArgc() as usize + 1);
+                println!("MCL-SHORT-STACK {}", *_NSGetEnviron() == envp);
+                *envp = std::ptr::null_mut();
+            }
+            match exec_time() {
+                Ok(list) => println!("MCL-SHORT-READ ok {}", list.join("\u{1f}")),
+                Err(e) => println!("MCL-SHORT-READ err {e:?}"),
+            }
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SHORT, "--test-threads=1", "--nocapture"])
+            .env_clear()
+            .env("A", "1")
+            .env("B", "22")
+            .env("C", "333")
+            .env("MCL_SHORT_CHILD", "1")
+            .output()
+            .unwrap();
+        assert_eq!(line_after(&out, "MCL-SHORT-STACK "), Some("true".into()), "CONTROL: the environment was not the stack's array; status {:?}", out.status);
+        assert_eq!(line_after(&out, "MCL-SHORT-READ "), Some(r#"err Unexpected("apple[0] points into the area's strings: the walk did not find apple[]")"#.into()));
     }
 
     const LIMIT: &str = "exec_env::tests::an_area_larger_than_one_read_returns_gives_none";
