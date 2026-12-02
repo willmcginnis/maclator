@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """thread_get_state(ARM_THREAD_STATE64) about translated threads, as sampling tools ask it (guest/thread_state.c).
 
-Cases: "self" (threads of the asking process) and "inspect" (threads of a child, through its task port and
-task_threads). Every row of the guest must print PASS and the guest must exit 0, within a deadline per process group.
+Cases: "self" (threads of the asking process, run as "self engine": the engine's stated answer for those is
+KERN_FAILURE) and "inspect" (threads of a child, through its task port and task_threads). Every row of the guest must print PASS and the guest must exit 0, within a deadline per process group.
 An engine without published thread state answers KERN_FAILURE to every request: the "count67" rows of both cases and
-the "blocked", "readport" and "waiting" rows of "inspect" fail there. ("self"'s "blocked" row also passes on KERN_FAILURE:
-a thread of the asking process is not answered while the engine's thread_suspend is a no-op.)
+the "blocked", "readport" and "waiting" rows of "inspect" fail there. ("self engine"'s "blocked" and "selftask" rows pass
+there too: a thread of the asking process is not answered while the engine's thread_suspend is a no-op, before and
+after; they fail if the engine starts answering it.)
 """
 import argparse
 import json
@@ -16,6 +17,7 @@ import subprocess
 import time
 
 ALL = ["self", "inspect"]
+ARGS = {"self": ["self", "engine"], "inspect": ["inspect"]}
 p = argparse.ArgumentParser()
 p.add_argument("--runtime", required=True)
 p.add_argument("--guest", required=True)
@@ -30,7 +32,7 @@ output.mkdir(parents=True, exist_ok=True)
 guest = str(Path(a.guest).resolve())
 results = []
 for case in a.cases:
-    command = [a.runtime, "--interp" if a.interp else "--no-aot", "--sysroot", a.sysroot, guest, case]
+    command = [a.runtime, "--interp" if a.interp else "--no-aot", "--sysroot", a.sysroot, guest, *ARGS[case]]
     started = time.monotonic()
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     timed_out = False

@@ -1,6 +1,8 @@
 /* thread_get_state(ARM_THREAD_STATE64) as macOS's sampling tools ask it (CoreSymbolication: count 68).
  *
  *   thread_state self      about threads of this process
+ *   thread_state self engine   the same, holding a translator to its stated answer for a thread of the asking process:
+ *                          KERN_FAILURE (it cannot really suspend one), never a state
  *   thread_state inspect   about threads of a child (this program, "target"), whose task port it hands over through
  *                          a port registered with mach_ports_register; the threads come from task_threads, as a
  *                          sampler gets them
@@ -10,13 +12,15 @@
  * except where a row says what a translator may answer instead:
  *   blocked   a thread blocked in read(): KERN_SUCCESS, pc inside read (after its svc), lr inside its caller, sp and fp
  *             on its stack; asked about a thread of the asking process ("self"), a translator that cannot really suspend
- *             a thread may answer KERN_FAILURE instead, never another state
+ *             a thread may answer KERN_FAILURE instead, never another state ("self engine": KERN_FAILURE only)
+ *   selftask  (self) the same thread through task_threads(mach_task_self()), as a sampler of itself would get it
  *   readport  (inspect) the same through a read port (TASK_READ_PORT, task_threads on it), as CoreSymbolication's
  *             task_read_for_pid gives
  *   count67   the same thread with a count one short: KERN_INVALID_ARGUMENT
  *   running   a thread in a loop with no system call: KERN_SUCCESS with pc inside spin_fn, or KERN_FAILURE (no whole
  *             state published); never another pc
- *   waiting   (inspect) the child's main thread, waiting in pause(): KERN_SUCCESS, sp and fp on its stack
+ *   waiting   (inspect) the child's main thread, waiting in pause(): KERN_SUCCESS, sp and fp on its stack, pc inside
+ *             __sigsuspend or sigsuspend when either name resolves
  */
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -24,6 +28,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +42,7 @@ static volatile uint64_t spins;
 static int fds[2];
 static volatile uint64_t stack_of_block, stack_of_main;
 static volatile uint64_t tid_spin, tid_block;
+static _Atomic int block_ready;
 
 __attribute__((noinline)) static void *spin_fn(void *a) {
   (void)a;
@@ -55,6 +61,7 @@ __attribute__((noinline)) static void *block_fn(void *a) {
   pthread_threadid_np(NULL, (uint64_t *)&tid_block);
   char c;
   for (;;) {
+    atomic_store(&block_ready, 1);
     if (read(fds[0], &c, 1) <= 0) pause();
   }
   return NULL;
@@ -64,12 +71,12 @@ static void start(pthread_t *ps, pthread_t *pb) {
   if (pipe(fds) != 0) { perror("pipe"); exit(3); }
   pthread_create(ps, NULL, spin_fn, NULL);
   pthread_create(pb, NULL, block_fn, NULL);
-  for (int i = 0; i < 200 && (!tid_spin || !tid_block || spins < 1000); i++) usleep(10000);
-  usleep(300000); /* the blocked thread is in read by now */
+  for (int i = 0; i < 500 && (!tid_spin || !tid_block || spins < 1000 || !atomic_load(&block_ready)); i++) usleep(10000);
+  usleep(300000); /* the blocked thread is in read by now: it set block_ready just before calling it */
 }
 
 typedef struct {
-  uint64_t read_fn, block_fn, spin_fn, stack_block, stack_main, tid_spin, tid_block, tid_main;
+  uint64_t read_fn, block_fn, spin_fn, stack_block, stack_main, tid_spin, tid_block, tid_main, sigsusp[2];
 } addrs_t;
 
 static int failures;
@@ -121,9 +128,12 @@ static void check_waiting(thread_act_t t, const addrs_t *a) {
   uint64_t st[34];
   mach_msg_type_number_t n;
   kern_return_t kr = get(t, st, ARM_THREAD_STATE64_COUNT, &n);
-  uint64_t sp = st[31], fp = PLAIN(st[29]);
-  int ok = kr == KERN_SUCCESS && sp <= a->stack_main && a->stack_main - sp < 0x10000 && fp >= sp;
-  row("waiting", ok, "kr=%d pc=%#llx sp=%#llx fp=%#llx (stack %#llx)", kr, PLAIN(st[32]), sp, fp, a->stack_main);
+  uint64_t sp = st[31], fp = PLAIN(st[29]), pc = PLAIN(st[32]);
+  int named = a->sigsusp[0] || a->sigsusp[1];
+  int at = (a->sigsusp[0] && IN(pc, a->sigsusp[0], 0x40)) || (a->sigsusp[1] && IN(pc, a->sigsusp[1], 0x40));
+  int ok = kr == KERN_SUCCESS && sp <= a->stack_main && a->stack_main - sp < 0x10000 && fp >= sp && (!named || at);
+  row("waiting", ok, "kr=%d pc=%#llx (__sigsuspend %#llx, sigsuspend %#llx) sp=%#llx fp=%#llx (stack %#llx)", kr, pc,
+      a->sigsusp[0], a->sigsusp[1], sp, fp, a->stack_main);
 }
 
 static uint64_t tid_of_port(thread_act_t t) {
@@ -143,6 +153,23 @@ static void fill(addrs_t *a) {
   a->tid_spin = tid_spin;
   a->tid_block = tid_block;
   pthread_threadid_np(NULL, &a->tid_main);
+  a->sigsusp[0] = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "__sigsuspend");
+  a->sigsusp[1] = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sigsuspend");
+}
+
+static int strict_failure; /* "self engine": a thread of the asking process gets KERN_FAILURE, nothing else */
+
+static void check_own(const char *name, thread_act_t t, const addrs_t *a) {
+  if (!strict_failure) {
+    check_blocked(name, t, a, 1);
+    return;
+  }
+  uint64_t st[34];
+  mach_msg_type_number_t n;
+  kern_return_t kr = get(t, st, ARM_THREAD_STATE64_COUNT, &n);
+  row(name, kr == KERN_FAILURE, "kr=%d (want %d: a thread of the asking process) pc=%#llx", kr, KERN_FAILURE, PLAIN(st[32]));
+  kr = get(t, st, ARM_THREAD_STATE64_COUNT - 1, &n);
+  row("count67", kr == KERN_INVALID_ARGUMENT, "kr=%d (want %d)", kr, KERN_INVALID_ARGUMENT);
 }
 
 static int run_self(void) {
@@ -150,7 +177,15 @@ static int run_self(void) {
   start(&ps, &pb);
   addrs_t a;
   fill(&a);
-  check_blocked("blocked", pthread_mach_thread_np(pb), &a, 1);
+  check_own("blocked", pthread_mach_thread_np(pb), &a);
+  thread_act_array_t th = NULL;
+  mach_msg_type_number_t nth = 0;
+  kern_return_t kr = task_threads(mach_task_self(), &th, &nth);
+  int found = 0;
+  for (mach_msg_type_number_t i = 0; kr == KERN_SUCCESS && i < nth; i++) {
+    if (tid_of_port(th[i]) == a.tid_block) { check_own("selftask", th[i], &a); found = 1; }
+  }
+  row("selflist", kr == KERN_SUCCESS && found, "task_threads(self) kr=%d n=%u found=%d", kr, nth, found);
   check_running(pthread_mach_thread_np(ps), &a);
   row("ids", tid_of_port(pthread_mach_thread_np(pb)) == a.tid_block, "thread_info %llu, pthread %llu",
       tid_of_port(pthread_mach_thread_np(pb)), a.tid_block);
@@ -186,7 +221,7 @@ static int run_target(void) {
   m.task.type = MACH_MSG_PORT_DESCRIPTOR;
   fill(&m.a);
   if (mach_msg(&m.h, MACH_SEND_MSG, sizeof m, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) != KERN_SUCCESS) return 5;
-  for (;;) pause();
+  for (;;) pause(); /* the inspector waits 300 ms after the handoff before it asks about this thread */
 }
 
 static int run_inspect(const char *self) {
@@ -206,6 +241,7 @@ static int run_inspect(const char *self) {
   memset(&r, 0, sizeof r);
   kern_return_t kr = mach_msg(&r.m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof r, rp, 20000, MACH_PORT_NULL);
   row("handoff", kr == KERN_SUCCESS, "kr=%#x child %d", kr, pid);
+  usleep(300000); /* the child's main thread is in pause() by now */
   if (kr == KERN_SUCCESS) {
     task_t task = r.m.task.name;
     thread_act_array_t th = NULL;
@@ -239,7 +275,10 @@ static int run_inspect(const char *self) {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
-  if (argc >= 2 && strcmp(argv[1], "self") == 0) return run_self();
+  if (argc >= 2 && strcmp(argv[1], "self") == 0) {
+    strict_failure = argc >= 3 && strcmp(argv[2], "engine") == 0;
+    return run_self();
+  }
   if (argc >= 2 && strcmp(argv[1], "target") == 0) return run_target();
   if (argc >= 2 && strcmp(argv[1], "inspect") == 0) return run_inspect(argv[0]);
   fprintf(stderr, "usage: thread_state self|inspect\n");
