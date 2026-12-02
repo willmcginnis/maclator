@@ -48,7 +48,7 @@ pub(crate) enum Slot {
 /// checked against this process's stack arrays. Read it first in main, before anything changes the environment: an
 /// unsetenv shifts the very array the walk crosses.
 pub(crate) fn exec_time() -> Result<Vec<String>, NotRead> {
-    let (env, apple1) = stack_slots().ok_or(NotRead::Unexpected("this process's stack arrays cannot be walked"))?;
+    let (env, apple0, apple1) = stack_slots().ok_or(NotRead::Unexpected("this process's stack arrays cannot be walked"))?;
     let area = area()?;
     let inside = |p: usize| p.checked_sub(area.base).filter(|&o| o < area.bytes.len());
     let slots: Vec<Slot> = env
@@ -59,18 +59,18 @@ pub(crate) fn exec_time() -> Result<Vec<String>, NotRead> {
             None => Slot::Moved(unsafe { std::ffi::CStr::from_ptr(p as *const libc::c_char) }.to_bytes().split(|&b| b == b'=').next().unwrap_or(&[]).to_vec()),
         })
         .collect();
-    parse(&area.bytes, area.argc, &slots, apple1.and_then(inside))
+    parse(&area.bytes, area.argc, &slots, apple0.and_then(inside), apple1.and_then(inside))
 }
 
 /// Most NULL words skipped between envp's NULL and apple[0]: libc's unsetenv shifts the array it works on down in place,
 /// so each variable a start-up removed while the environment was still the stack's array leaves one more NULL there.
 const MAX_GAP: usize = 64;
 
-/// The address in every envp slot of this process's stack arrays as they are now, and apple[1]'s (apple[0] is the path,
-/// which the kernel writes before the arguments; apple[1] is the first string it writes after the environment). The
-/// walk is apple_strings::own's: argv, its NULL, envp, its NULL, apple[], past the NULLs an unsetenv leaves (MAX_GAP).
-/// None if it cannot be walked.
-fn stack_slots() -> Option<(Vec<usize>, Option<usize>)> {
+/// The address in every envp slot of this process's stack arrays as they are now, apple[0]'s (the path, which the kernel
+/// writes before the arguments, and the kernel route's runtime replaces with its own) and apple[1]'s (the first string
+/// the kernel writes after the environment). The walk is apple_strings::own's: argv, its NULL, envp, its NULL, apple[],
+/// past the NULLs an unsetenv leaves (MAX_GAP). None if it cannot be walked.
+fn stack_slots() -> Option<(Vec<usize>, Option<usize>, Option<usize>)> {
     extern "C" {
         fn _NSGetArgc() -> *mut libc::c_int;
         fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
@@ -101,8 +101,9 @@ fn stack_slots() -> Option<(Vec<usize>, Option<usize>)> {
             }
             apple = apple.add(1);
         }
+        let apple0 = (!(*apple).is_null()).then(|| *apple as usize);
         let apple1 = if (*apple).is_null() || (*apple.add(1)).is_null() { None } else { Some(*apple.add(1) as usize) };
-        Some((env, apple1))
+        Some((env, apple0, apple1))
     }
 }
 
@@ -157,14 +158,19 @@ fn sysctl_named<T: Copy + Default>(name: &std::ffi::CStr) -> Option<T> {
 
 /// The environment in the kernel's area `d` (KERN_PROCARGS2's bytes after argc: the exec path, its padding, `argc`
 /// argument strings, the environment, its padding, the apple[] strings), whose apple[1] is at `apple1`; `slots` are this
-/// process's envp slots now. The environment is the strings from the end of the arguments to the padding before apple[1].
+/// process's envp slots now. `apple0` is where apple[0] points if that is inside `d`, which it never is when the walk found
+/// the real apple[]: the kernel's path string begins before `d`, the runtime's is its own; a walk that stopped early (a
+/// NULL left in envp by a setenv whose allocation failed) takes two environment strings for apple[0] and apple[1]. The environment is the strings from the end of the arguments to the padding before apple[1].
 /// The kernel pads with NULs, so an empty string at the end of the environment is taken only where a slot points at it.
 /// Every slot that still points into the area must point at one of these strings, in order, and a slot this process's
 /// start-up gave a string of its own must name one of the strings between its neighbours: otherwise the area is not read
 /// as the kernel laid it out, and nothing is returned. Strings the start-up removed from the array are returned: they are
 /// what the kernel delivered.
-pub(crate) fn parse(d: &[u8], argc: usize, slots: &[Slot], apple1: Option<usize>) -> Result<Vec<String>, NotRead> {
+pub(crate) fn parse(d: &[u8], argc: usize, slots: &[Slot], apple0: Option<usize>, apple1: Option<usize>) -> Result<Vec<String>, NotRead> {
     use NotRead::Unexpected;
+    if apple0.is_some() {
+        return Err(Unexpected("apple[0] points into the area's strings: the walk did not find apple[]"));
+    }
     if d.len() % 8 != 0 {
         return Err(Unexpected("the area's length is not the kernel's (a multiple of 8)"));
     }
@@ -397,10 +403,10 @@ mod tests {
     fn the_environment_is_the_strings_between_the_arguments_and_apple() {
         let env: [&[u8]; 3] = [b"XPC_FLAGS=0x1", b"XPC_SERVICE_NAME=com.apple.airportd", b"PATH=/usr/bin:/bin"];
         let (d, offs, a1) = kernel_area("/usr/libexec/airportd", &[b"/usr/libexec/airportd", b"-x"], &env, &APPLE);
-        assert_eq!(parse(&d, 2, &at_all(&offs), Some(a1)), Ok(strings(&["XPC_FLAGS=0x1", "XPC_SERVICE_NAME=com.apple.airportd", "PATH=/usr/bin:/bin"])));
+        assert_eq!(parse(&d, 2, &at_all(&offs), None, Some(a1)), Ok(strings(&["XPC_FLAGS=0x1", "XPC_SERVICE_NAME=com.apple.airportd", "PATH=/usr/bin:/bin"])));
         // none at all
         let (d, _, a1) = kernel_area("/bin/x", &[b"x"], &[], &APPLE);
-        assert_eq!(parse(&d, 1, &[], Some(a1)), Ok(Vec::new()));
+        assert_eq!(parse(&d, 1, &[], None, Some(a1)), Ok(Vec::new()));
     }
 
     /// libxpc's start-up sets XPC_FLAGS again (a string of its own in the slot): the kernel's string is the one given.
@@ -409,10 +415,10 @@ mod tests {
         let env: [&[u8]; 3] = [b"A=1", b"XPC_FLAGS=0x1", b"B=2"];
         let (d, offs, a1) = kernel_area("/p", &[b"/p"], &env, &APPLE);
         let slots = vec![Slot::At(offs[0]), Slot::Moved(b"XPC_FLAGS".to_vec()), Slot::At(offs[2])];
-        assert_eq!(parse(&d, 1, &slots, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])));
+        assert_eq!(parse(&d, 1, &slots, None, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])));
         // first and last slots moved too
         let slots = vec![Slot::Moved(b"A".to_vec()), Slot::At(offs[1]), Slot::Moved(b"B".to_vec())];
-        assert_eq!(parse(&d, 1, &slots, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])));
+        assert_eq!(parse(&d, 1, &slots, None, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])));
     }
 
     /// The apple[] strings follow the environment with nothing between but padding; the first is not emptied until
@@ -426,7 +432,7 @@ mod tests {
         for env in [vec![&b"A=123"[..]], vec![&b"A=1"[..]], vec![&b"LONGER_NAME=value"[..], &b"Z=9"[..]]] {
             let (d, offs, a1) = kernel_area("/bin/p", &[b"p"], &env, &APPLE);
             let want: Vec<String> = env.iter().map(|s| String::from_utf8(s.to_vec()).unwrap()).collect();
-            assert_eq!(parse(&d, 1, &at_all(&offs), Some(a1)), Ok(want), "env {env:?}");
+            assert_eq!(parse(&d, 1, &at_all(&offs), None, Some(a1)), Ok(want), "env {env:?}");
         }
     }
 
@@ -441,7 +447,7 @@ mod tests {
         for argv in [vec![&b""[..]], vec![&b""[..], &b""[..]], vec![&b"x"[..], &b""[..]]] {
             for path in ["/p", "/bin/sh", "/bin/seven", "/usr/bin/fifteen"] {
                 let (d, offs, a1) = kernel_area(path, &argv, &env, &APPLE);
-                assert_eq!(parse(&d, argv.len(), &at_all(&offs), Some(a1)), Ok(strings(&["A=1", "B=2"])), "path {path} argv {argv:?}");
+                assert_eq!(parse(&d, argv.len(), &at_all(&offs), None, Some(a1)), Ok(strings(&["A=1", "B=2"])), "path {path} argv {argv:?}");
             }
         }
     }
@@ -451,12 +457,12 @@ mod tests {
     #[test]
     fn the_padding_after_the_environment_is_not_an_entry() {
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &[b"A=1"], &APPLE);
-        assert_eq!(parse(&d, 1, &at_all(&offs), Some(a1)), Ok(strings(&["A=1"])));
+        assert_eq!(parse(&d, 1, &at_all(&offs), None, Some(a1)), Ok(strings(&["A=1"])));
         let env: [&[u8]; 4] = [b"A=1", b"", b"B=2", b""];
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &env, &APPLE);
-        assert_eq!(parse(&d, 1, &at_all(&offs), Some(a1)), Ok(strings(&["A=1", "", "B=2", ""])));
+        assert_eq!(parse(&d, 1, &at_all(&offs), None, Some(a1)), Ok(strings(&["A=1", "", "B=2", ""])));
         // the middle one is a string between two others, so it is kept even without a slot
-        assert_eq!(parse(&d, 1, &at_all(&offs[..1]), Some(a1)), Ok(strings(&["A=1", "", "B=2"])));
+        assert_eq!(parse(&d, 1, &at_all(&offs[..1]), None, Some(a1)), Ok(strings(&["A=1", "", "B=2"])));
     }
 
     /// dyld removes DYLD_* from a restricted process's array, and an unsetenv removes a slot: the kernel delivered them,
@@ -466,7 +472,7 @@ mod tests {
         let env: [&[u8]; 4] = [b"A=1", b"DYLD_INSERT_LIBRARIES=/x.dylib", b"B=2", b"DYLD_PRINT_STATISTICS=1"];
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &env, &APPLE);
         let slots = vec![Slot::At(offs[0]), Slot::At(offs[2])];
-        assert_eq!(parse(&d, 1, &slots, Some(a1)), Ok(strings(&["A=1", "DYLD_INSERT_LIBRARIES=/x.dylib", "B=2", "DYLD_PRINT_STATISTICS=1"])));
+        assert_eq!(parse(&d, 1, &slots, None, Some(a1)), Ok(strings(&["A=1", "DYLD_INSERT_LIBRARIES=/x.dylib", "B=2", "DYLD_PRINT_STATISTICS=1"])));
     }
 
     /// Anything not laid out as the kernel lays it out gives nothing (the caller keeps the translator's environment).
@@ -476,38 +482,44 @@ mod tests {
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &env, &APPLE);
         let ok = at_all(&offs);
         let unexpected = |r: Result<Vec<String>, NotRead>| matches!(r, Err(NotRead::Unexpected(_)));
-        assert_eq!(parse(&d, 1, &ok, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])), "CONTROL: the area as the kernel lays it out");
-        assert!(unexpected(parse(&d, 1, &ok, None)), "no apple[1]");
-        assert!(unexpected(parse(&d, 1, &ok, Some(a1 + 8))), "apple[1] inside the first apple string, at an 8-byte boundary");
-        assert!(unexpected(parse(&d, 1, &ok, Some(a1 - 8))), "apple[1] inside the environment");
-        assert!(unexpected(parse(&d, 1, &ok, Some(a1 + 1))), "apple[1] off the 8-byte boundary");
-        assert!(unexpected(parse(&d[..a1], 1, &ok, Some(a1))), "the area ends where apple[1] begins");
-        assert!(unexpected(parse(&d[..d.len() - 1], 1, &ok, Some(a1))), "not a multiple of 8");
-        assert!(unexpected(parse(&d, 2, &ok, Some(a1))), "one argument too many");
+        assert_eq!(parse(&d, 1, &ok, None, Some(a1)), Ok(strings(&["A=1", "XPC_FLAGS=0x1", "B=2"])), "CONTROL: the area as the kernel lays it out");
+        assert!(unexpected(parse(&d, 1, &ok, None, None)), "no apple[1]");
+        assert!(unexpected(parse(&d, 1, &ok, None, Some(a1 + 8))), "apple[1] inside the first apple string, at an 8-byte boundary");
+        assert!(unexpected(parse(&d, 1, &ok, None, Some(a1 - 8))), "apple[1] inside the environment");
+        assert!(unexpected(parse(&d, 1, &ok, None, Some(a1 + 1))), "apple[1] off the 8-byte boundary");
+        // a walk that stopped at a NULL a failed setenv left in envp's first slot takes the next two environment strings for
+        // apple[0] and apple[1]; the area then reads as an environment of the strings before them, unless apple[0] is checked
+        let env3: [&[u8]; 3] = [b"XPC_FLAGS=0x1", b"A=1", b"B=12345"];
+        let (d3, offs3, _) = kernel_area("/p", &[b"m", b"/gp"], &env3, &APPLE);
+        assert_eq!(parse(&d3, 2, &[], None, Some(offs3[2])), Ok(strings(&["XPC_FLAGS=0x1", "A=1"])), "CONTROL: without apple[0], the short walk passes every other check");
+        assert!(unexpected(parse(&d3, 2, &[], Some(offs3[1]), Some(offs3[2]))), "apple[0] inside the area: the walk stopped early");
+        assert!(unexpected(parse(&d[..a1], 1, &ok, None, Some(a1))), "the area ends where apple[1] begins");
+        assert!(unexpected(parse(&d[..d.len() - 1], 1, &ok, None, Some(a1))), "not a multiple of 8");
+        assert!(unexpected(parse(&d, 2, &ok, None, Some(a1))), "one argument too many");
         // eight NULs more before the apple strings than the kernel's padding: the environment does not end there
         let mut wide = d.clone();
         wide.splice(a1..a1, [0u8; 8]);
-        assert!(unexpected(parse(&wide, 1, &ok, Some(a1 + 8))), "more NULs before apple[1] than the kernel pads");
+        assert!(unexpected(parse(&wide, 1, &ok, None, Some(a1 + 8))), "more NULs before apple[1] than the kernel pads");
         let mut mid = ok.clone();
         mid[1] = Slot::At(offs[1] + 2);
-        assert!(unexpected(parse(&d, 1, &mid, Some(a1))), "a slot pointing into the middle of a string");
+        assert!(unexpected(parse(&d, 1, &mid, None, Some(a1))), "a slot pointing into the middle of a string");
         let swapped = vec![Slot::At(offs[2]), Slot::At(offs[0])];
-        assert!(unexpected(parse(&d, 1, &swapped, Some(a1))), "slots out of the area's order");
+        assert!(unexpected(parse(&d, 1, &swapped, None, Some(a1))), "slots out of the area's order");
         let twice = vec![Slot::At(offs[0]), Slot::At(offs[0])];
-        assert!(unexpected(parse(&d, 1, &twice, Some(a1))), "one string in two slots");
+        assert!(unexpected(parse(&d, 1, &twice, None, Some(a1))), "one string in two slots");
         let renamed = vec![Slot::At(offs[0]), Slot::Moved(b"OTHER".to_vec()), Slot::At(offs[2])];
-        assert!(unexpected(parse(&d, 1, &renamed, Some(a1))), "a moved slot named as no string between its neighbours");
+        assert!(unexpected(parse(&d, 1, &renamed, None, Some(a1))), "a moved slot named as no string between its neighbours");
         let misplaced = vec![Slot::At(offs[1]), Slot::Moved(b"A".to_vec())];
-        assert!(unexpected(parse(&d, 1, &misplaced, Some(a1))), "a moved slot whose string is before its left neighbour");
+        assert!(unexpected(parse(&d, 1, &misplaced, None, Some(a1))), "a moved slot whose string is before its left neighbour");
         let mut run_on = d.clone();
         run_on[offs[2] + 3] = b'x'; // "B=2" loses its NUL and runs on into apple[1]'s string
-        assert!(unexpected(parse(&run_on, 1, &ok, Some(a1))), "the last string running into apple[1]");
+        assert!(unexpected(parse(&run_on, 1, &ok, None, Some(a1))), "the last string running into apple[1]");
     }
 
     #[test]
     fn an_entry_that_is_not_utf8_gives_none() {
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &[b"A=\xff"], &APPLE);
-        assert!(matches!(parse(&d, 1, &at_all(&offs), Some(a1)), Err(NotRead::Refused(_))));
+        assert!(matches!(parse(&d, 1, &at_all(&offs), None, Some(a1)), Err(NotRead::Refused(_))));
     }
 
     fn live(v: &[(&str, &str)]) -> Vec<(String, String)> {
