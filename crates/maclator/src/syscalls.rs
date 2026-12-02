@@ -2320,11 +2320,16 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
     match n {
         crate::gpu::SYS_MCL_HOSTCALL => crate::gpu::hostcall(cpu),
         SYS_VFORK | SYS_FORK => {
+            // Nothing more once this process is ending for a crash (engine::park_if_crashing).
+            crate::engine::park_if_crashing();
             // vfork shares our address space and stack: use fork instead. Go through libc's
             // fork (not the raw syscall) so the host libSystem re-initialises in the child
             // (mach_task_self, MIG reply ports, ...); the JIT reads guest memory through
             // mach_vm_read with the cached task port.
             crate::engine::flush_profile();
+            // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
+            // crash waits only for the fork itself.
+            let _start = crate::engine::child_start();
             // With every translator lock held across it.
             let pid = crate::forksafe::fork();
             if pid < 0 {
@@ -2485,9 +2490,14 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             Err(e) => set_err(cpu, e),
         },
         SYS_EXECVE | SYS_POSIX_SPAWN => {
+            // Nothing more once this process is ending for a crash (engine::park_if_crashing).
+            crate::engine::park_if_crashing();
             if n == SYS_EXECVE {
                 crate::engine::flush_profile();
             }
+            // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
+            // crash waits only for the exec or spawn itself.
+            let _start = crate::engine::child_start();
             let r = crate::spawn::exec_like(n, &args);
             set_res(cpu, r);
         }

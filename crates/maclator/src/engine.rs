@@ -7,7 +7,7 @@ use maclator_core::cpu::Cpu;
 use maclator_core::disasm::disasm;
 use maclator_core::interp::{self, Exit};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 thread_local! {
     static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -40,6 +40,9 @@ pub(crate) static CPUS: crate::forksync::FMutex<Vec<usize>> = crate::forksync::F
 pub(crate) fn reset_in_child() {
     let me = CURRENT_CPU.with(|c| c.get());
     CPUS.lock().unwrap().retain(|&k| k == me);
+    // The child is not ending for its parent's crash, and of the threads starting a child only this one is here.
+    CRASHING.store(false, Ordering::SeqCst);
+    STARTING_CHILD.store(IN_CHILD_START.with(|s| s.get()) as usize, Ordering::SeqCst);
     crate::tstate::reset_in_child();
     if DUMP_W.load(Ordering::SeqCst) >= 0 {
         let (r, w) = (DUMP_R.swap(-1, Ordering::SeqCst), DUMP_W.swap(-1, Ordering::SeqCst));
@@ -428,6 +431,14 @@ pub fn handle_exit(cpu: &mut Cpu, e: Exit) -> bool {
 /// waiting parent and the crash reporter see that signal (it used to exit with status 134).
 pub fn crash(cpu: &Cpu, why: &str, sig: i32) -> ! {
     use std::fmt::Write as _;
+    // From here no other thread starts a child (child_start), and a child another thread is starting now is waited for,
+    // briefly, so it gets this process's stderr and signal actions as they were, not what is set up below.
+    CRASHING.store(true, Ordering::SeqCst);
+    let own = IN_CHILD_START.with(|s| s.get()) as usize;
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(CRASH_CHILD_WAIT_MS);
+    while STARTING_CHILD.load(Ordering::SeqCst) > own && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     // Until the one bounded write at the end, fd 2 is /dev/null: a note written on the way (a refused guest read) must
     // not block on a full stderr before the report is saved and the signal sent.
     let stderr = quiet_stderr();
@@ -488,6 +499,88 @@ pub fn crash(cpu: &Cpu, why: &str, sig: i32) -> ! {
 
 /// What stderr was, once a crash has put /dev/null on fd 2: -1 before, -2 while a thread is putting it there.
 static KEPT_STDERR: AtomicI32 = AtomicI32::new(-1);
+
+/// Set once a thread has begun to end this process for a crash. Natively, a fault the program does not handle ends the
+/// process there and then, and no other thread of it starts a child afterwards. Here the end takes a moment (the report
+/// is written, stderr is waited for), and a child started in it would inherit what the crash sets up for itself: /dev/null
+/// on fd 2, and SIGPIPE and SIGXFSZ ignored. So a thread that would start one waits for the end instead (child_start).
+static CRASHING: AtomicBool = AtomicBool::new(false);
+/// Threads now starting a child (fork, vfork, execve, posix_spawn), each counted while it holds a ChildStart.
+static STARTING_CHILD: AtomicUsize = AtomicUsize::new(0);
+/// The most a crash waits for a child another thread is starting.
+const CRASH_CHILD_WAIT_MS: u64 = 1000;
+
+thread_local! {
+    /// This thread holds a ChildStart.
+    static IN_CHILD_START: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Held while a thread starts a child of the guest's (syscalls.rs).
+pub(crate) struct ChildStart(());
+
+/// If this process is already ending for a crash, wait for the end here, before a child's start saves anything
+/// (syscalls.rs): a process ended by its fault natively runs nothing more. child_start checks again, for a crash that
+/// begins after this.
+pub(crate) fn park_if_crashing() {
+    if CRASHING.load(Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+}
+
+/// Begin starting a child. Once this process is ending for a crash, this does not return: the thread waits for the end,
+/// as natively it would be gone.
+pub(crate) fn child_start() -> ChildStart {
+    #[cfg(test)]
+    {
+        if TEST_HOLD_BEFORE_CHILD_START.load(Ordering::SeqCst) {
+            TEST_HELD_BEFORE_CHILD_START.fetch_add(1, Ordering::SeqCst);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !CRASHING.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+    STARTING_CHILD.fetch_add(1, Ordering::SeqCst);
+    if CRASHING.load(Ordering::SeqCst) {
+        STARTING_CHILD.fetch_sub(1, Ordering::SeqCst);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    IN_CHILD_START.with(|s| s.set(true));
+    #[cfg(test)]
+    {
+        let ms = TEST_CHILD_START_HOLD_MS.load(Ordering::SeqCst);
+        if ms > 0 {
+            TEST_CHILD_STARTS_HELD.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+    ChildStart(())
+}
+
+/// Tests: how long a child's start is held once it has begun (a crash beginning meanwhile must wait for it), and how many
+/// have been. Set and read only in a run of the test binary for one crash case (engine_crash_tests.rs), where they start
+/// at 0: no other test sets them.
+#[cfg(test)]
+pub(crate) static TEST_CHILD_START_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TEST_CHILD_STARTS_HELD: AtomicUsize = AtomicUsize::new(0);
+/// Tests, the same way: a thread that has saved and passed park_if_crashing is held before its start is counted until a
+/// crash has begun (at most 20 s), so the check child_start makes itself is what stops it; and how many have been.
+#[cfg(test)]
+pub(crate) static TEST_HOLD_BEFORE_CHILD_START: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static TEST_HELD_BEFORE_CHILD_START: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for ChildStart {
+    fn drop(&mut self) {
+        IN_CHILD_START.with(|s| s.set(false));
+        STARTING_CHILD.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Put /dev/null on fd 2, and return a descriptor of what stderr was (fd 2 itself when it cannot be kept). Once per
 /// process: a second thread crashing at once gets the same descriptor, not a duplicate of /dev/null.
