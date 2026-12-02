@@ -278,29 +278,25 @@ fn name_of(e: &str) -> &str {
 }
 
 /// `exec` in its order, less MACLATOR_* entries, with each PASSED variable the translator's environment `live` holds:
-/// where the kernel's list had it, else after the rest (the translator set it itself).
+/// each entry of the kernel's list that names one takes the next entry of that name in `live` (so a variable given twice
+/// is passed twice, as before), and the ones the kernel's list did not name (the translator set them itself) follow the rest.
 fn with_passed(exec: &[String], live: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::with_capacity(exec.len() + PASSED.len());
-    let mut done: Vec<&str> = Vec::new();
-    let mut pass = |k: &'static str, out: &mut Vec<String>| {
-        if !done.contains(&k) {
-            done.push(k);
-            if let Some((_, v)) = live.iter().find(|(n, _)| n == k) {
-                out.push(format!("{k}={v}"));
-            }
-        }
-    };
+    let mut taken = vec![false; live.len()];
     for e in exec {
         let n = name_of(e);
         if !n.starts_with("MACLATOR_") {
             out.push(e.clone());
-        } else if let Some(&k) = PASSED.iter().find(|&&k| k == n) {
-            pass(k, &mut out);
+        } else if PASSED.contains(&n) {
+            if let Some(i) = (0..live.len()).find(|&i| !taken[i] && live[i].0 == n) {
+                taken[i] = true;
+                out.push(format!("{n}={}", live[i].1));
+            }
         }
     }
-    for (n, _) in live {
-        if let Some(&k) = PASSED.iter().find(|&&k| k == n) {
-            pass(k, &mut out);
+    for (i, (k, v)) in live.iter().enumerate() {
+        if !taken[i] && PASSED.contains(&k.as_str()) {
+            out.push(format!("{k}={v}"));
         }
     }
     out
@@ -529,6 +525,8 @@ mod tests {
         let exec = strings(&["MACLATOR_STATS=1", "B=2", "MACLATOR_STATS=3"]);
         assert_eq!(with_passed(&exec, &live(&[("B", "2")])), strings(&["B=2"]));
         assert_eq!(with_passed(&exec, &live(&[("MACLATOR_STATS", "1"), ("B", "2")])), strings(&["MACLATOR_STATS=1", "B=2"]));
+        // given twice and still twice in the translator's environment: passed twice, in order, as the old environment did
+        assert_eq!(with_passed(&exec, &live(&[("MACLATOR_STATS", "1"), ("B", "2"), ("MACLATOR_STATS", "3")])), strings(&["MACLATOR_STATS=1", "B=2", "MACLATOR_STATS=3"]));
     }
 
     #[test]
