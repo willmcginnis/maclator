@@ -9,7 +9,10 @@
  * means within a fixed window from that function's start. The rows are written to hold on a native arm64 Mac too,
  * except where a row says what a translator may answer instead:
  *   blocked   a thread blocked in read(): KERN_SUCCESS, pc inside read (after its svc), lr inside its caller, sp and fp
- *             on its stack
+ *             on its stack; asked about a thread of the asking process ("self"), a translator that cannot really suspend
+ *             a thread may answer KERN_FAILURE instead, never another state
+ *   readport  (inspect) the same through a read port (TASK_READ_PORT, task_threads on it), as CoreSymbolication's
+ *             task_read_for_pid gives
  *   count67   the same thread with a count one short: KERN_INVALID_ARGUMENT
  *   running   a thread in a loop with no system call: KERN_SUCCESS with pc inside spin_fn, or KERN_FAILURE (no whole
  *             state published); never another pc
@@ -92,15 +95,15 @@ static kern_return_t get(thread_act_t t, uint64_t st[34], mach_msg_type_number_t
 /* Pointer authentication bits sit above the 47-bit user address space. */
 #define PLAIN(v) ((v) & 0x00007fffffffffffULL)
 
-static void check_blocked(thread_act_t t, const addrs_t *a) {
+static void check_blocked(const char *name, thread_act_t t, const addrs_t *a, int failure_ok) {
   uint64_t st[34];
   mach_msg_type_number_t n;
   kern_return_t kr = get(t, st, ARM_THREAD_STATE64_COUNT, &n);
   uint64_t pc = PLAIN(st[32]), lr = PLAIN(st[30]), sp = st[31], fp = PLAIN(st[29]);
   int ok = kr == KERN_SUCCESS && n == ARM_THREAD_STATE64_COUNT && IN(pc, a->read_fn + 4, 0x40) && IN(lr, a->block_fn, 0x200) &&
            sp <= a->stack_block && a->stack_block - sp < 0x10000 && fp >= sp && fp - sp < 0x10000;
-  row("blocked", ok, "kr=%d count=%u pc=%#llx (read %#llx) lr=%#llx (block_fn %#llx) sp=%#llx fp=%#llx (stack %#llx)", kr, n,
-      pc, a->read_fn, lr, a->block_fn, sp, fp, a->stack_block);
+  row(name, ok || (failure_ok && kr == KERN_FAILURE), "kr=%d count=%u pc=%#llx (read %#llx) lr=%#llx (block_fn %#llx) sp=%#llx fp=%#llx (stack %#llx)%s",
+      kr, n, pc, a->read_fn, lr, a->block_fn, sp, fp, a->stack_block, failure_ok ? " [KERN_FAILURE allowed]" : "");
   kr = get(t, st, ARM_THREAD_STATE64_COUNT - 1, &n);
   row("count67", kr == KERN_INVALID_ARGUMENT, "kr=%d (want %d)", kr, KERN_INVALID_ARGUMENT);
 }
@@ -147,7 +150,7 @@ static int run_self(void) {
   start(&ps, &pb);
   addrs_t a;
   fill(&a);
-  check_blocked(pthread_mach_thread_np(pb), &a);
+  check_blocked("blocked", pthread_mach_thread_np(pb), &a, 1);
   check_running(pthread_mach_thread_np(ps), &a);
   row("ids", tid_of_port(pthread_mach_thread_np(pb)) == a.tid_block, "thread_info %llu, pthread %llu",
       tid_of_port(pthread_mach_thread_np(pb)), a.tid_block);
@@ -212,11 +215,21 @@ static int run_inspect(const char *self) {
     int seen = 0;
     for (mach_msg_type_number_t i = 0; kr == KERN_SUCCESS && i < nth; i++) {
       uint64_t id = tid_of_port(th[i]);
-      if (id && id == r.m.a.tid_block) { check_blocked(th[i], &r.m.a); seen |= 1; }
+      if (id && id == r.m.a.tid_block) { check_blocked("blocked", th[i], &r.m.a, 0); seen |= 1; }
       else if (id && id == r.m.a.tid_spin) { check_running(th[i], &r.m.a); seen |= 2; }
       else if (id && id == r.m.a.tid_main) { check_waiting(th[i], &r.m.a); seen |= 4; }
     }
     row("found", seen == 7, "threads matched by id: %d of 7", seen);
+    mach_port_t rport = MACH_PORT_NULL;
+    kr = task_get_special_port(task, TASK_READ_PORT, &rport);
+    thread_act_array_t rth = NULL;
+    mach_msg_type_number_t nr = 0;
+    kern_return_t kr2 = kr == KERN_SUCCESS ? task_threads(rport, &rth, &nr) : kr;
+    int found = 0;
+    for (mach_msg_type_number_t i = 0; kr2 == KERN_SUCCESS && i < nr; i++) {
+      if (tid_of_port(rth[i]) == r.m.a.tid_block) { check_blocked("readport", rth[i], &r.m.a, 0); found = 1; }
+    }
+    row("readlist", kr == KERN_SUCCESS && kr2 == KERN_SUCCESS && found, "task_get_special_port(READ) kr=%d task_threads kr=%d n=%u found=%d", kr, kr2, nr, found);
   }
   kill(pid, SIGKILL);
   int st = 0;

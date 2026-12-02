@@ -3,8 +3,9 @@
 
 Cases: "self" (threads of the asking process) and "inspect" (threads of a child, through its task port and
 task_threads). Every row of the guest must print PASS and the guest must exit 0, within a deadline per process group.
-An engine without published thread state answers KERN_FAILURE to every request: the "blocked", "count67" and
-"waiting" rows fail there.
+An engine without published thread state answers KERN_FAILURE to every request: the "count67" rows of both cases and
+the "blocked", "readport" and "waiting" rows of "inspect" fail there. ("self"'s "blocked" row also passes on KERN_FAILURE:
+a thread of the asking process is not answered while the engine's thread_suspend is a no-op.)
 """
 import argparse
 import json
