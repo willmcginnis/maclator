@@ -58,7 +58,8 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-/// Whether loaded translations are mapped from their files: 0 not decided yet, 1 yes, 2 no.
+/// Whether loaded translations are mapped from their files: 0 not decided yet; 1 yes, 2 no, by the option; 3 yes, 4 no,
+/// by the environment (or the default).
 static MAP_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// `--aot-map` (true) or `--no-aot-map` (false): over MACLATOR_AOT_MAP.
@@ -70,13 +71,25 @@ pub fn set_map(on: bool) {
 /// MACLATOR_AOT_MAP=1, else not (the default; see "Mapped translations").
 pub fn map_wanted() -> bool {
     match MAP_MODE.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
+        1 | 3 => true,
+        2 | 4 => false,
         _ => {
             let on = std::env::var_os("MACLATOR_AOT_MAP").is_some_and(|v| v == "1");
-            MAP_MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            MAP_MODE.store(if on { 3 } else { 4 }, Ordering::Relaxed);
             on
         }
+    }
+}
+
+/// The option a re-launched child must be given so that it maps as this process does: `--aot-map` when mapping is on,
+/// `--no-aot-map` when the option turned it off, none otherwise (the default, which the child has too).
+pub fn map_option_for_child() -> Option<&'static str> {
+    if map_wanted() {
+        Some("--aot-map")
+    } else if MAP_MODE.load(Ordering::Relaxed) == 2 {
+        Some("--no-aot-map")
+    } else {
+        None
     }
 }
 
@@ -2424,6 +2437,44 @@ mod map_unit_tests {
         let v = b"0081;00000000;mcl-test;";
         assert_eq!(unsafe { libc::setxattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0, 0) }, 0);
         assert_eq!(run("quarantined", &[]), "Some(Quarantined)\nSome(RefusedEarlier)\n", "the file's attribute reaches the decision");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What a re-launched child is given, in a child process for each case (the switch is process-wide): the option on or
+    /// off, the environment on, and neither (the default, which a child has without being told).
+    #[test]
+    fn the_switch_reaches_a_relaunched_child_as_an_option() {
+        if let Ok(how) = std::env::var("MCL_MAP_OPT") {
+            match how.as_str() {
+                "on" => set_map(true),
+                "off" => set_map(false),
+                _ => {}
+            }
+            let r = format!("{:?} {}\n", map_option_for_child(), map_wanted());
+            std::fs::write(std::env::var("MCL_MAP_OPT_OUT").unwrap(), r).unwrap();
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("mcl-map-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let run = |how: &str, env: Option<&str>| {
+            let out = d.join(format!("{how}-{}.out", env.unwrap_or("none")));
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "aot::map_unit_tests::the_switch_reaches_a_relaunched_child_as_an_option", "--test-threads=1"])
+                .env("MCL_MAP_OPT", how)
+                .env("MCL_MAP_OPT_OUT", &out)
+                .env_remove("MACLATOR_AOT_MAP")
+                .stdout(std::process::Stdio::null());
+            if let Some(v) = env {
+                c.env("MACLATOR_AOT_MAP", v);
+            }
+            assert!(c.status().unwrap().success(), "{how}: the child failed");
+            std::fs::read_to_string(&out).unwrap()
+        };
+        assert_eq!(run("on", None), "Some(\"--aot-map\") true\n");
+        assert_eq!(run("off", Some("1")), "Some(\"--no-aot-map\") false\n", "the option turned off over the environment");
+        assert_eq!(run("none", Some("1")), "Some(\"--aot-map\") true\n", "the environment, passed on as the option");
+        assert_eq!(run("none", None), "None false\n", "the default: nothing to pass");
         let _ = std::fs::remove_dir_all(&d);
     }
 

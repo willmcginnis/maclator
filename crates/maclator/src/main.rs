@@ -365,8 +365,8 @@ fn main() {
         }
         // MACLATOR_AOT_MAP does not reach a re-launched child (the guest's environment keeps no MACLATOR_ setting), so
         // the setting goes as the option.
-        if aot::map_wanted() {
-            fwd.push("--aot-map".into());
+        if let Some(opt) = aot::map_option_for_child() {
+            fwd.push(opt.into());
         }
         match gpu_enabled {
             Some(true) => {

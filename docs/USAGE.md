@@ -16,6 +16,7 @@ maclator [options] ./arm64-binary [args...]
   --interp           interpreter only (no JIT/AOT): slow, useful to rule out JIT bugs
   --no-aot           do not load or save the translation cache
   --aot-map          map saved translations from their files instead of copying them into memory
+  --no-aot-map       copy them (the default; overrides $MACLATOR_AOT_MAP)
   --trace            log syscalls / Mach messages / path redirections
   --dump-on-fault    on a crash write registers + disassembly to /tmp/maclator-fault-<pid>.log
 ```
