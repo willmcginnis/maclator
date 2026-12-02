@@ -588,6 +588,8 @@ pub(crate) enum NotMapped {
     Quarantined,
     /// Whether the file carries one could not be read (this errno).
     Attributes(i32),
+    /// The process's sandbox does not let it read the file's attributes (asked first, so they were not read).
+    AttributesForbidden,
     /// The file's volume (its statfs flags; None: they could not be read) is not local, is removable, noexec or quarantined.
     Volume(Option<u32>),
     /// The process's sandbox does not allow mapping the file executable.
@@ -607,6 +609,7 @@ impl std::fmt::Display for Loaded {
             Loaded::Copied(NotMapped::Signing(None)) => write!(f, "copied: the code-signing flags could not be read"),
             Loaded::Copied(NotMapped::Quarantined) => write!(f, "copied: the file carries a quarantine or provenance attribute"),
             Loaded::Copied(NotMapped::Attributes(e)) => write!(f, "copied: its attributes could not be read (errno {e})"),
+            Loaded::Copied(NotMapped::AttributesForbidden) => write!(f, "copied: the sandbox does not let it read the file's attributes"),
             Loaded::Copied(NotMapped::Volume(Some(fl))) => write!(f, "copied: its volume is not local, or is removable, noexec or quarantined (flags {fl:#x})"),
             Loaded::Copied(NotMapped::Volume(None)) => write!(f, "copied: its volume could not be read"),
             Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),
@@ -644,9 +647,9 @@ fn own_signing_flags() -> Option<u32> {
     (unsafe { csops(libc::getpid(), 0, &mut fl as *mut u32 as *mut libc::c_void, 4) } == 0).then_some(fl)
 }
 
-/// Whether the open file `fd` carries an attribute that can make macOS assess it when it is mapped executable; Err(errno)
-/// when that cannot be read (an error other than "no such attribute": a sandbox that refuses reading attributes, say).
-fn quarantined(fd: libc::c_int) -> Result<bool, i32> {
+/// Whether the open file `fd` carries an attribute that can make macOS assess it when it is mapped executable;
+/// Err(Attributes(errno)) when that cannot be read (an error other than "no such attribute").
+fn quarantined(fd: libc::c_int) -> Result<bool, NotMapped> {
     #[cfg(test)]
     map_tests::note_xattr_read();
     for name in [c"com.apple.quarantine", c"com.apple.provenance"] {
@@ -655,7 +658,7 @@ fn quarantined(fd: libc::c_int) -> Result<bool, i32> {
         }
         match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::ENOATTR) => {}
-            e => return Err(e.unwrap_or(0)),
+            e => return Err(NotMapped::Attributes(e.unwrap_or(0))),
         }
     }
     Ok(false)
@@ -683,16 +686,16 @@ fn volume_flags(fd: libc::c_int) -> Option<u32> {
     (unsafe { libc::fstatfs(fd, &mut st) } == 0).then_some(st.f_flags)
 }
 
-/// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined (or the
-/// errno that kept it from being read), its volume's flags, and (asked last, only when everything else allows it) whether
-/// the sandbox allows it; else why it is copied instead.
-fn decide(flags: Option<u32>, quarantined: Result<bool, i32>, volume: Option<u32>, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
+/// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined (or why
+/// that was not read), its volume's flags, and (asked last, only when everything else allows it) whether the sandbox
+/// allows it; else why it is copied instead.
+fn decide(flags: Option<u32>, quarantined: Result<bool, NotMapped>, volume: Option<u32>, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
     if signing_forbids(flags) {
         return Some(NotMapped::Signing(flags));
     }
     match quarantined {
         Ok(true) => return Some(NotMapped::Quarantined),
-        Err(e) => return Some(NotMapped::Attributes(e)),
+        Err(why) => return Some(why),
         Ok(false) => {}
     }
     if volume_forbids(volume) {
@@ -719,9 +722,9 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     #[cfg(not(test))]
     let ask = true;
     let fd = f.as_raw_fd();
-    // Asked first, so that a sandbox that does not let the process read the attributes logs no refusal: copied, with the
-    // errno the read would have met.
-    let attrs = if !ask || crate::sandboxcheck::may_read_xattr(path) { quarantined(fd) } else { Err(libc::EPERM) };
+    // Asked first, so that a sandbox that does not let the process read the attributes logs no refusal: copied, for that
+    // reason.
+    let attrs = if !ask || crate::sandboxcheck::may_read_xattr(path) { quarantined(fd) } else { Err(NotMapped::AttributesForbidden) };
     decide(own_signing_flags(), attrs, volume_flags(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
@@ -2375,7 +2378,8 @@ mod map_unit_tests {
         assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), Ok(false), Some(LOCAL), count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
         assert_eq!(decide(None, Ok(false), Some(LOCAL), count), Some(NotMapped::Signing(None)));
         assert_eq!(decide(Some(FSTYP), Ok(true), Some(LOCAL), count), Some(NotMapped::Quarantined));
-        assert_eq!(decide(Some(FSTYP), Err(libc::EPERM), Some(LOCAL), count), Some(NotMapped::Attributes(libc::EPERM)));
+        assert_eq!(decide(Some(FSTYP), Err(NotMapped::Attributes(libc::EPERM)), Some(LOCAL), count), Some(NotMapped::Attributes(libc::EPERM)));
+        assert_eq!(decide(Some(FSTYP), Err(NotMapped::AttributesForbidden), Some(LOCAL), count), Some(NotMapped::AttributesForbidden));
         assert_eq!(decide(Some(FSTYP), Ok(false), Some(LOCAL | MNT_REMOVABLE), count), Some(NotMapped::Volume(Some(LOCAL | MNT_REMOVABLE))));
         assert_eq!(decide(Some(FSTYP), Ok(false), None, count), Some(NotMapped::Volume(None)));
         assert_eq!(asked.get(), 0, "the sandbox is not asked when something else already refuses");
@@ -2400,7 +2404,7 @@ mod map_unit_tests {
             assert_eq!(unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), 0) }, 0, "remove {name:?}");
             assert_eq!(quarantined(f.as_raw_fd()), Ok(false), "control: {name:?} removed");
         }
-        assert_eq!(quarantined(-1), Err(libc::EBADF), "attributes that cannot be read are a reason to copy, with their errno");
+        assert_eq!(quarantined(-1), Err(NotMapped::Attributes(libc::EBADF)), "attributes that cannot be read are a reason to copy, with their errno");
         let _ = std::fs::remove_dir_all(&d);
     }
 

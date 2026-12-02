@@ -496,8 +496,8 @@ fn a_sandbox_that_forbids_mapping_is_asked_before_mapping() {
 }
 
 /// A sandbox that does not let the process read the file's attributes is asked first, so they are not read (and the
-/// sandbox logs no refusal): the translation is copied, the reason being the errno a read would have met (EPERM), and runs.
-/// The control: with the pre-asks off the attributes are read, the read is refused, and it copies for the same reason.
+/// sandbox logs no refusal): the translation is copied, for that reason, and runs. The control: with the pre-asks off the
+/// attributes are read, the read is refused (EPERM), and it copies, the reason being that errno.
 #[test]
 fn a_sandbox_that_forbids_reading_attributes_is_asked_before_reading_them() {
     child_or!();
@@ -505,13 +505,12 @@ fn a_sandbox_that_forbids_reading_attributes_is_asked_before_reading_them() {
     run.build(11, SMALL_AT, false);
     let store = std::fs::canonicalize(run.store()).unwrap();
     let deny = format!("(version 1)(allow default)(deny file-read-xattr (subpath \"{}\"))", store.display());
-    let why = "copied: its attributes could not be read (errno 1)";
     let raw = run.load(11, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny), ("MCL_TEST_NO_MAP_PRECHECK", "1")]);
     assert_eq!((num(&raw, "xattr_reads"), num(&raw, "attempts"), num(&raw, "x0")), (1, 0, 42), "control: read, refused, copied, runs: {raw:?}");
-    assert!(get(&raw, "stderr").contains(why), "control: {raw:?}");
+    assert!(get(&raw, "stderr").contains("copied: its attributes could not be read (errno 1)"), "control: {raw:?}");
     let r = run.load(11, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny)]);
     assert_eq!((num(&r, "xattr_reads"), num(&r, "attempts"), num(&r, "x0")), (0, 0, 42), "not read, not mapped, copied, runs: {r:?}");
-    assert!(get(&r, "stderr").contains(why), "{r:?}");
+    assert!(get(&r, "stderr").contains("copied: the sandbox does not let it read the file's attributes"), "{r:?}");
 }
 
 /// A translation that fails a check the store makes of every translation (a cut file, another format, an index entry
