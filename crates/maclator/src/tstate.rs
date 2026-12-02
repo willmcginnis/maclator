@@ -4,8 +4,8 @@
 //! thread_get_state(thread, ARM_THREAD_STATE64). A translated thread's arm64 registers exist only in its engine's
 //! memory, and the host kernel cannot give them, so the answer is made in user space, as Apple's tools do for the
 //! threads Rosetta 2 runs: each engine publishes the state of its guest threads in its own memory, and the engine of the
-//! asking program reads it, from its own table for a thread of its own process, or through the task port the
-//! program got the thread from (task_threads) for a thread of another engine process.
+//! asking program reads it, through the task port the program got the thread from (task_threads), for a thread of
+//! another engine process. A thread of the asking process itself is not answered (see `state_with`).
 //!
 //! The publisher: a table at a fixed address in every engine process (`TABLE_AT`), so another process can find it
 //! with nothing but the task port. A guest thread owns one slot, named by its host thread id (the id
@@ -470,15 +470,24 @@ fn thread_id_of(thread: u32) -> Option<u64> {
     Some(info[0] as u64 | (info[1] as u64) << 32)
 }
 
-/// The arm64 state of the thread named `thread` in this task's port space: from this process's own table, or from the
-/// table of the task task_threads gave the name for.
+/// The arm64 state of the thread named `thread` in this task's port space, read from the table of the task
+/// task_threads gave the name for.
 fn state_of(thread: u32) -> Option<Regs> {
+    state_with(BASE.load(Ordering::Relaxed), Some(unsafe { libc::getpid() } as u64), thread)
+}
+
+/// state_of with this process's table (`own`, 0 for none) and pid (`own_pid`) given, so a test can read this process as
+/// if it were another.
+///
+/// A thread of the asking process is not answered (KERN_FAILURE, as before): thread_suspend is a no-op in the engine
+/// (iokit.rs), so a caller that suspended a sibling in order to read it (a garbage collector scanning its stack) would act
+/// on a thread that is still running. Another process's threads are answered: a sampler stops that process with
+/// task_suspend2, which reaches the kernel. Rosetta answers a process's own threads too; that needs a real suspend here
+/// first.
+pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<Regs> {
     let tid = thread_id_of(thread)?;
-    let own = BASE.load(Ordering::Relaxed);
-    if own != 0 {
-        if let Some(i) = find_slot(&Local, own, tid, None) {
-            return read_state(&Local, own, i, tid);
-        }
+    if own != 0 && find_slot(&Local, own, tid, None).is_some() {
+        return None;
     }
     let (task, hint) = {
         let g = TASKS.lock().unwrap();
@@ -486,14 +495,17 @@ fn state_of(thread: u32) -> Option<Regs> {
         let task = *st.tasks.get(&thread)?;
         (task, st.slots.get(&(task, tid)).copied())
     };
+    let mut pid = 0i32;
+    let pid = (unsafe { pid_for_task(task, &mut pid) } == 0).then_some(pid as u64);
+    if pid.is_some() && pid == own_pid {
+        return None;
+    }
     let mem = Task(task);
     if let Some(i) = hint {
         if let Some(r) = read_state(&mem, TABLE_AT, i, tid) {
             return Some(r);
         }
     }
-    let mut pid = 0i32;
-    let pid = (unsafe { pid_for_task(task, &mut pid) } == 0).then_some(pid as u64);
     let i = find_slot(&mem, TABLE_AT, tid, pid)?;
     if let Some(st) = TASKS.lock().unwrap().as_mut() {
         if st.slots.len() >= MAX_NAMES {

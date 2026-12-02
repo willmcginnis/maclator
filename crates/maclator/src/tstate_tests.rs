@@ -370,7 +370,8 @@ fn a_task_threads_reply_names_its_threads_and_nothing_else_does() {
 }
 
 /// The whole reader path of another engine process, on this process: a table at TABLE_AT (where every engine maps
-/// it), a thread of this process in a "call", its port recorded as task_threads would, then state_of by thread port.
+/// it), a thread of this process in a "call", its port recorded as task_threads would, then state_with by thread port,
+/// first as another process's thread, then as this process's own (refused).
 #[test]
 fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     let p = unsafe {
@@ -378,7 +379,6 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     };
     assert_eq!(p as u64, TABLE_AT, "TABLE_AT is free in a fresh process");
     format(TABLE_AT, unsafe { libc::getpid() } as u64);
-    assert_eq!(BASE.load(Ordering::SeqCst), 0, "this process has no table of its own here: the task-port path is used");
     let (tx, rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let h = std::thread::spawn(move || {
@@ -394,15 +394,22 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
         thread_left(false);
     });
     let port = rx.recv().unwrap();
-    assert!(state_of(port).is_none(), "control: a port task_threads never returned");
+    // This process read as if it were another: no table of its own, no pid to refuse.
+    let other = |p| state_with(0, None, p);
+    assert!(other(port).is_none(), "control: a port task_threads never returned");
     let names = [port];
     let msg = reply(&names);
     unsafe { note_task_threads(me().0, msg.as_ptr() as u64) };
-    let r = state_of(port).expect("answered through the task port");
+    let r = other(port).expect("answered through the task port");
     assert_eq!((r[1], r[32]), (0x1234, 0x6_0000_8888));
-    assert_eq!(state_of(port).map(|r| r[32]), Some(0x6_0000_8888), "again, through the remembered slot");
+    assert_eq!(other(port).map(|r| r[32]), Some(0x6_0000_8888), "again, through the remembered slot");
+    // The same thread asked about as what it is, a thread of the asking process: not answered.
+    let pid = unsafe { libc::getpid() } as u64;
+    assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");
+    assert!(state_with(TABLE_AT, None, port).is_none(), "a thread of this process (in its own table)");
+    assert!(other(port).is_some(), "control: still answered as another process's");
     go_tx.send(()).unwrap();
     h.join().unwrap();
-    assert!(state_of(port).is_none(), "the thread left its call and ended");
+    assert!(other(port).is_none(), "the thread left its call and ended");
     unsafe { libc::munmap(TABLE_AT as *mut libc::c_void, TABLE_SIZE as usize) };
 }
