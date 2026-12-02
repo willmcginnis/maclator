@@ -307,28 +307,32 @@ fn with_passed(exec: &[String], live: &[(String, String)]) -> Vec<String> {
 }
 
 /// The names, sorted, of the variables whose first value differs between the kernel's list `exec` and the translator's
-/// environment `live`, or that only one of them holds, less MACLATOR_*: what the translator's own start-up changed. An
-/// entry with no '=' has no name to give (the translator's environment never lists one), so those are only counted.
+/// environment `live`, or that only one of them holds, less MACLATOR_*: what the translator's own start-up changed. Only a
+/// name is ever printed: an entry whose name is empty or absent (no '=', or a leading '=') is only counted, and a key of the
+/// translator's environment with '=' in it (Rust splits such an entry after its first byte) is not a name. Each list is
+/// indexed once, in a hash map, and the changed names are collected in sorted order.
 fn changed(exec: &[String], live: &[(String, String)]) -> String {
-    let first = |k: &str| exec.iter().filter(|e| e.contains('=')).find(|e| name_of(e) == k).map(|e| &e[k.len() + 1..]);
-    let mut names: Vec<&str> = Vec::new();
-    for e in exec.iter().filter(|e| e.contains('=')) {
-        let k = name_of(e);
-        if !k.starts_with("MACLATOR_") && live.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()) != first(k) {
-            names.push(k);
+    use std::collections::{BTreeSet, HashMap};
+    let mut kernel: HashMap<&str, &str> = HashMap::with_capacity(exec.len());
+    let mut unnamed = 0usize;
+    for e in exec {
+        match e.split_once('=') {
+            Some((k, v)) if !k.is_empty() => {
+                kernel.entry(k).or_insert(v);
+            }
+            _ => unnamed += 1,
         }
     }
-    for (k, _) in live {
-        if !k.starts_with("MACLATOR_") && first(k).is_none() {
-            names.push(k);
+    let mut mine: HashMap<&str, &str> = HashMap::with_capacity(live.len());
+    for (k, v) in live {
+        if !k.is_empty() && !k.contains('=') {
+            mine.entry(k.as_str()).or_insert(v.as_str());
         }
     }
-    names.sort_unstable();
-    names.dedup();
-    let mut out = if names.is_empty() { "none".to_string() } else { names.join(", ") };
-    let bare = exec.iter().filter(|e| !e.contains('=')).count();
-    if bare > 0 {
-        out.push_str(&format!(" (entries without '=': {bare})"));
+    let names: BTreeSet<&str> = kernel.keys().chain(mine.keys()).copied().filter(|k| !k.starts_with("MACLATOR_") && kernel.get(k) != mine.get(k)).collect();
+    let mut out = if names.is_empty() { "none".to_string() } else { names.into_iter().collect::<Vec<_>>().join(", ") };
+    if unnamed > 0 {
+        out.push_str(&format!(" (entries without a name: {unnamed})"));
     }
     out
 }
@@ -534,7 +538,15 @@ mod tests {
         assert_eq!(changed(&exec, &l), "ADDED, GONE, XPC_FLAGS");
         assert_eq!(changed(&strings(&["A=1"]), &live(&[("A", "1")])), "none");
         // an entry with no '=' (the translator's environment never lists one): counted, never printed
-        assert_eq!(changed(&strings(&["A=1", "BARE_ENTRY_TEXT"]), &live(&[("A", "1")])), "none (entries without '=': 1)");
+        assert_eq!(changed(&strings(&["A=1", "BARE_ENTRY_TEXT"]), &live(&[("A", "1")])), "none (entries without a name: 1)");
+        // an entry with an empty name: Rust's environment reads "=TOKEN==" as the key "=TOKEN"; neither side prints it
+        assert_eq!(changed(&strings(&["A=1", "=TOKEN_TEXT=="]), &live(&[("A", "1"), ("=TOKEN_TEXT", "=")])), "none (entries without a name: 1)");
+        // a long list: the names are the same as from a short one (each list is indexed once)
+        let mut long: Vec<String> = (0..20000).map(|i| format!("P{i}=x")).collect();
+        let mut long_live: Vec<(String, String)> = (0..20000).map(|i| (format!("P{i}"), "x".to_string())).collect();
+        long.push("XPC_FLAGS=0x1".into());
+        long_live.push(("XPC_FLAGS".into(), "0x0".into()));
+        assert_eq!(changed(&long, &long_live), "XPC_FLAGS");
     }
 
     /// An area not as the kernel lays it out is said without the trace (once per process, by main); a refusal only
