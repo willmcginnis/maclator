@@ -129,7 +129,7 @@ pub fn intercept(msg_addr: u64, options: u64) -> bool {
     // Host threads run guest code, so suspending one can deadlock the whole process and the
     // host register state is meaningless to the guest: make suspend/resume no-ops, and answer
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
-    // in a system call, of this or another engine process), a failure otherwise.
+    // of another engine process, in a system call), a failure otherwise.
     if msg_addr != 0 && options & 3 == 3 {
         let m = msg_addr as *mut u32;
         unsafe {
