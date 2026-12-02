@@ -414,14 +414,18 @@ fn main() {
     }
 
     // The environment the kernel delivered, not the one this process's own x86_64 start-up left (its libxpc rewrites
-    // XPC_FLAGS): exec_env.rs. A variable set above with set_var reaches the guest only if exec_env passes it on.
-    let mut envp = exec_env::guest_environment(&exec_environment);
+    // XPC_FLAGS): exec_env.rs. A variable set above with set_var reaches the guest only if exec_env passes it on. What
+    // it says is said below, once stderr is where it goes.
+    let (mut envp, env_said) = exec_env::guest_environment(&exec_environment);
 
     if gpu_active && !gpu::inject(&mut envp) {
         eprintln!("maclator: GPU bridge: libmclmetal.dylib not found (looked next to maclator, in ./gpu, ~/.maclator/gpu, $MACLATOR_GPU_DIR)");
     }
     if std::env::var_os("MACLATOR_TRACE_FILE").is_some() {
         trace_to_file(unsafe { libc::getpid() });
+    }
+    if let Some(line) = env_said {
+        eprintln!("{line}");
     }
     if syscalls::TRACE.load(Ordering::Relaxed) {
         eprintln!("[spawn] started by the kernel as the program: {}", if kernel_route { "yes" } else { "no" });

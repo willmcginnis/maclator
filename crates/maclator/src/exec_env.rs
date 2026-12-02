@@ -248,29 +248,26 @@ fn strlen(d: &[u8], s: usize) -> usize {
 /// The guest's environment: the one the kernel delivered (`exec`, exec_time's), less the translator's own MACLATOR_*
 /// variables but for the ones it passes on (PASSED), which come from the environment as the translator left it; and if
 /// the kernel's could not be read, the translator's environment, as before. The guest's own start-up then does to it
-/// what it does natively (its libxpc reads launchd's XPC_FLAGS and rewrites it itself). Under the trace: how many entries,
+/// what it does natively (its libxpc reads launchd's XPC_FLAGS and rewrites it itself). With it, the line to say, if one
+/// is said (main says it once stderr is where it goes, after --trace-file has moved it): under the trace, how many entries
 /// and the names of the variables the translator's own start-up changed (never values); why the kernel's was not read,
-/// said without the trace too where the area was not as the kernel lays it out. A variable the translator sets with
-/// set_var reaches the guest only through PASSED.
-pub(crate) fn guest_environment(exec: &Result<Vec<String>, NotRead>) -> Vec<String> {
+/// without the trace too where the area was not as the kernel lays it out. A variable the translator sets with set_var
+/// reaches the guest only through PASSED.
+pub(crate) fn guest_environment(exec: &Result<Vec<String>, NotRead>) -> (Vec<String>, Option<String>) {
     let trace = crate::syscalls::TRACE.load(std::sync::atomic::Ordering::Relaxed);
     match exec {
         Ok(list) => {
             let live: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
             let out = with_passed(list, &live);
-            if trace {
-                eprintln!("[env] guest environment from the exec: {} entries; the translator's own start-up changed: {}", out.len(), changed(list, &live));
-            }
-            out
+            let line = trace.then(|| format!("[env] guest environment from the exec: {} entries; the translator's own start-up changed: {}", out.len(), changed(list, &live)));
+            (out, line)
         }
         Err(e) => {
-            if let Some(line) = said(e, trace) {
-                eprintln!("{line}");
-            }
-            std::env::vars()
+            let out = std::env::vars()
                 .filter(|(k, _)| !k.starts_with("MACLATOR_") || PASSED.contains(&k.as_str()))
                 .map(|(k, v)| format!("{k}={v}"))
-                .collect()
+                .collect();
+            (out, said(e, trace))
         }
     }
 }
@@ -776,8 +773,11 @@ int main(int argc, char **argv, char **envp, char **apple) {
         let exec = exec_time();
         let exec = if mode == "live" { Err(NotRead::Refused("the control: the translator's environment, as before")) } else { exec };
         crate::syscalls::TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
-        let envp = guest_environment(&exec);
+        let (envp, line) = guest_environment(&exec);
         crate::syscalls::TRACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(l) = line {
+            eprintln!("{l}");
+        }
         crate::memlimit::init();
         crate::aot::set_enabled(false);
         let _cp = crate::commpage::CommPage::install();
@@ -869,6 +869,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
         assert_eq!(c1.status.code(), Some(0), "MUST-FAIL CONTROL: the guest did not run to its end: {}", say(&c1));
         assert_eq!(line_after(&c1, "XPROBE "), Some("out=0x0 rc=0 getenv=0x0 received=0x0".to_string()), "MUST-FAIL CONTROL: the translator's environment as before: {}", say(&c1));
         assert_ne!(line_after(&c1, "XPROBE "), line_after(&n1, "XPROBE "), "MUST-FAIL CONTROL: the old environment reads as native, so this test cannot see the defect");
+        assert_eq!(env_line(&c1), vec!["[env] exec-time environment unreadable (the control: the translator's environment, as before); using the translator's".to_string()], "the fallback's line");
 
         let n0 = native(None);
         let g0 = guest(None, "exec");
