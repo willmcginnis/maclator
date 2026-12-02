@@ -25,8 +25,9 @@ const NAMES: [&str; 2] = ["executable_cdhash", "executable_boothash"];
 /// Most argv or apple[] entries read (the kernel bounds argv by bytes, not entries; the runtime refuses more than 510).
 const MAX_ENTRIES: usize = 4096;
 
-/// Most environment entries walked past. The kernel bounds the whole exec area by bytes (ARG_MAX), not by entries, and an
-/// entry takes at least two bytes, so no real list comes near this; it only bounds a walk over memory that is not a list.
+/// Most environment entries walked past. The kernel bounds the exec area by bytes, not by entries: each entry costs its
+/// string (at least its NUL) and an 8-byte pointer against that bound, so a real list stays near 116 thousand entries at
+/// most and never comes near this; it only bounds a walk over memory that is not a list.
 const MAX_ENV: usize = 1 << 20;
 
 /// This process's own apple[] strings: the list after the environment's terminating NULL, on the stack the kernel (or
@@ -123,8 +124,8 @@ const CSSLOT_ALTERNATE_CODEDIRECTORY_LIMIT: u32 = 0x1005;
 /// lowercase hex digits; None where the kernel would refuse the signature or it cannot be read. As xnu's
 /// cs_validate_csblob and ubc_cs_blob_add (bsd/kern/ubc_subr.c): of the CodeDirectories in the primary slot and the
 /// alternate slots, the first of the best hash type (SHA-384, then SHA-256, then SHA-256 truncated, then SHA-1:
-/// hashPriorities), two of one rank refused; that CodeDirectory, its own length, hashed with its own hash type; the
-/// first 20 bytes.
+/// hashPriorities), and a later one of the same rank as the best so far refused; that CodeDirectory, its own length,
+/// hashed with its own hash type; the first 20 bytes.
 pub(crate) fn kernel_cdhash(sig: &[u8]) -> Option<String> {
     extern "C" {
         fn CC_SHA1(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
@@ -162,7 +163,7 @@ pub(crate) fn kernel_cdhash(sig: &[u8]) -> Option<String> {
         match best {
             None => best = Some((rank, off, cdlen, hash_type)),
             Some((r, ..)) if rank > r => best = Some((rank, off, cdlen, hash_type)),
-            Some((r, ..)) if rank == r => return None, // two CodeDirectories of one hash type: the kernel refuses it
+            Some((r, ..)) if rank == r => return None, // the rank of the best so far again: the kernel refuses the signature
             _ => {}
         }
     }
