@@ -37,7 +37,8 @@ pub fn sandboxed() -> bool {
 
 /// Whether this process may read the file at `path`: always, unsandboxed; sandboxed, only a file that exists and that
 /// its sandbox lets it read (the sandbox answers no for a path that does not exist, whatever its rules). The path is
-/// matched as given.
+/// passed as given and the sandbox resolves it itself, symbolic links included (/tmp and /private/tmp are one), as
+/// measured for `may_map_executable` on macOS 27.0.1.
 pub fn may_read(path: &std::path::Path) -> bool {
     if !sandboxed() {
         return true;
