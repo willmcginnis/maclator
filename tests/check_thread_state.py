@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""thread_get_state(ARM_THREAD_STATE64) about translated threads, as sampling tools ask it (guest/thread_state.c).
+
+Cases: "self" (threads of the asking process) and "inspect" (threads of a child, through its task port and
+task_threads). Every row of the guest must print PASS and the guest must exit 0, within a deadline per process group.
+An engine without published thread state answers KERN_FAILURE to every request: the "blocked", "count67" and
+"waiting" rows fail there.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+ALL = ["self", "inspect"]
+p = argparse.ArgumentParser()
+p.add_argument("--runtime", required=True)
+p.add_argument("--guest", required=True)
+p.add_argument("--sysroot", required=True)
+p.add_argument("--output", required=True)
+p.add_argument("--cases", nargs="+", default=ALL)
+p.add_argument("--interp", action="store_true")
+p.add_argument("--deadline", type=float, default=30)
+a = p.parse_args()
+output = Path(a.output)
+output.mkdir(parents=True, exist_ok=True)
+guest = str(Path(a.guest).resolve())
+results = []
+for case in a.cases:
+    command = [a.runtime, "--interp" if a.interp else "--no-aot", "--sysroot", a.sysroot, guest, case]
+    started = time.monotonic()
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    timed_out = False
+    try:
+        raw, _ = process.communicate(timeout=a.deadline)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(process.pid, signal.SIGKILL)
+        raw, _ = process.communicate(timeout=3)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)  # the inspect case's child, if it outlived its parent
+    except ProcessLookupError:
+        pass
+    text = raw.decode("utf-8", errors="replace")
+    rows = [line for line in text.splitlines() if line.startswith(("PASS ", "FAIL "))]
+    success = not timed_out and process.returncode == 0 and len(rows) > 0 and all(r.startswith("PASS ") for r in rows)
+    result = dict(case=case, command=command, returncode=process.returncode, timeout=timed_out,
+                  seconds=round(time.monotonic() - started, 2), rows=rows, success=success)
+    results.append(result)
+    (output / f"{case}.txt").write_text(text)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    if not success:
+        print(text[-2000:], flush=True)
+(output / "results.json").write_text(json.dumps(results, indent=2))
+raise SystemExit(0 if all(result["success"] for result in results) else 1)
