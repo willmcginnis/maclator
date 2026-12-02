@@ -233,6 +233,7 @@ mod tests {
     /// checks the paths against the files on disk.
     const SOURCES: &[(&str, &str, &str)] = &[
         ("aot", "maclator/src/aot.rs", include_str!("aot.rs")),
+        ("aot::map_tests", "maclator/src/aot_map_tests.rs", include_str!("aot_map_tests.rs")),
         ("aot::once_tests", "maclator/src/aot_once_tests.rs", include_str!("aot_once_tests.rs")),
         ("apple_strings", "maclator/src/apple_strings.rs", include_str!("apple_strings.rs")),
         ("appsandbox", "maclator/src/appsandbox.rs", include_str!("appsandbox.rs")),
