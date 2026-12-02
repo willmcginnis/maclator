@@ -256,7 +256,8 @@ mod tests {
     /// they must never reach the guest, whatever else is in the list.
     #[test]
     fn the_translators_own_strings_never_reach_the_guest() {
-        let own = v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}"), "stack_guard=0x1"]);
+        // the translator's own values differ from the ones handed on, so taking them would show
+        let own = v(&[&format!("executable_cdhash={}", CD.replace('b', "c")), &format!("executable_boothash={}", BH.replace('1', "9")), "stack_guard=0x1"]);
         assert!(for_guest(&own, true).is_err());
         assert!(for_guest(&own, false).is_err());
         let mut mixed = own.clone();
@@ -275,18 +276,17 @@ mod tests {
 
     #[test]
     fn a_value_not_in_the_kernels_form_gives_neither() {
-        for bad in [
-            &BH[..39],                                           // short
-            &format!("{BH}0")[..],                               // long
-            "0123456789ABCDEF0123456789abcdef01234567",          // upper case: the kernel writes %02x
-            "0123456789abcdef0123456789abcdef0123456g",          // not hex
-            "",
-        ] {
-            let own: Vec<String> = handed_on()
-                .into_iter()
-                .map(|s| if s.starts_with("maclator_guest_executable_boothash=") { format!("maclator_guest_executable_boothash={bad}") } else { s })
-                .collect();
-            assert_eq!(for_guest(&own, true), Err("a value not in the kernel's form"), "value {bad:?}");
+        for key in ["maclator_guest_executable_cdhash=", "maclator_guest_executable_boothash="] {
+            for bad in [
+                &BH[..39],                                           // short
+                &format!("{BH}0")[..],                               // long
+                "0123456789ABCDEF0123456789abcdef01234567",          // upper case: the kernel writes %02x
+                "0123456789abcdef0123456789abcdef0123456g",          // not hex
+                "",
+            ] {
+                let own: Vec<String> = handed_on().into_iter().map(|s| if s.starts_with(key) { format!("{key}{bad}") } else { s }).collect();
+                assert_eq!(for_guest(&own, true), Err("a value not in the kernel's form"), "{key} value {bad:?}");
+            }
         }
     }
 
@@ -302,7 +302,10 @@ mod tests {
     fn a_name_handed_on_twice_gives_neither() {
         let mut own = handed_on();
         own.push(format!("maclator_guest_executable_boothash={}", BH.replace('0', "1")));
-        assert_eq!(for_guest(&own, true), Err("a string handed on twice"));
+        assert_eq!(for_guest(&own, true), Err("a string handed on twice"), "executable_boothash twice");
+        let mut own = handed_on();
+        own.push(format!("maclator_guest_executable_cdhash={}", CD.replace('b', "c")));
+        assert_eq!(for_guest(&own, true), Err("a string handed on twice"), "executable_cdhash twice");
     }
 
     /// A thin or fat file's first slice of `cpu`: its offset in the file and its bytes.
@@ -406,6 +409,7 @@ mod tests {
             .collect();
         assert_eq!(cds.len(), 2, "CONTROL: the copy carries two CodeDirectories");
         let mut dup = good.clone();
+        dup[cds[1] + 36] = dup[cds[0] + 36]; // the hash size goes with the type
         dup[cds[1] + 37] = dup[cds[0] + 37];
         assert!(kernel_cdhash(&dup).is_none(), "two CodeDirectories of one hash type");
         let _ = std::fs::remove_dir_all(&d);
@@ -432,7 +436,7 @@ mod tests {
     /// Each hash type the kernel ranks is hashed with its own function when it wins (checked against shasum, an
     /// instrument independent of the parse), and the ranks are the kernel's whichever slot each CodeDirectory is in:
     /// SHA-384 over SHA-256 over SHA-256 truncated over SHA-1. The CodeDirectories are /usr/bin/true's (arm64e, the one
-    /// the kernel uses) with the hash-type byte set; they are only hashed, never run.
+    /// the kernel uses) with the hash-type byte and the hash size that goes with it set; they are only hashed, never run.
     #[test]
     fn every_hash_type_is_hashed_with_its_own_function_and_ranked_as_the_kernel_ranks_it() {
         let (_, slice) = slice_of("/usr/bin/true", crate::slices::CPU_TYPE_ARM64).expect("/usr/bin/true's arm64e slice");
@@ -449,6 +453,11 @@ mod tests {
         let cd = sig[at..at + be(&sig, at + 4)].to_vec();
         let with_type = |t: u8| {
             let mut c = cd.clone();
+            c[36] = match t {
+                1 | 3 => 20, // SHA-1 and SHA-256 truncated: 20-byte page hashes
+                2 => 32,
+                _ => 48, // SHA-384
+            };
             c[37] = t;
             c
         };
