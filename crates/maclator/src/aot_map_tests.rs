@@ -464,18 +464,23 @@ fn a_refused_mapping_falls_back_to_a_copy() {
 }
 
 /// A sandbox that does not allow mapping the file executable is asked first, so nothing is mapped (and the sandbox logs no
-/// refusal). The control: a sandbox that allows it maps.
+/// refusal). The store is reached through a symbolic link and the profile names its real path, so the sandbox must
+/// resolve the path it is asked with. The control: a sandbox that allows it maps.
 #[test]
 fn a_sandbox_that_forbids_mapping_is_asked_before_mapping() {
     child_or!();
     let run = MapRun::new("aot::map_tests::a_sandbox_that_forbids_mapping_is_asked_before_mapping", "precheck");
     run.build(6, SMALL_AT, false);
     let store = std::fs::canonicalize(run.store()).unwrap();
+    let link = run.dir.join("via-link");
+    std::os::unix::fs::symlink(&run.dir, &link).unwrap();
+    let via = link.join("cache");
+    let via = via.to_str().unwrap();
     let aot = real(&run.aot(6, SMALL_AT));
-    let allow = run.load(6, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", "(version 1)(allow default)")]);
+    let allow = run.load(6, SMALL_AT, false, &[MAP_ON, ("MACLATOR_CACHE", via), ("MCL_MAP_SANDBOX", "(version 1)(allow default)")]);
     assert_eq!(get(&allow, "region_file"), aot, "control: sandboxed, with mapping allowed, it maps: {allow:?}");
     let deny = format!("(version 1)(allow default)(deny file-map-executable (subpath \"{}\"))", store.display());
-    let r = run.load(6, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny)]);
+    let r = run.load(6, SMALL_AT, false, &[MAP_ON, ("MACLATOR_CACHE", via), ("MCL_MAP_SANDBOX", &deny)]);
     assert_eq!(num(&r, "attempts"), 0, "a mapping the sandbox forbids is not tried: {r:?}");
     assert!(num(&r, "registered") >= 1, "the translation is copied instead: {r:?}");
     assert_eq!(num(&r, "x0"), 42, "and runs: {r:?}");

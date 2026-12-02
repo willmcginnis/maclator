@@ -544,7 +544,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //    code-signing violation the process may be killed for, at the first page it runs, after the mapping has succeeded;
 //  * the file carries a quarantine or provenance attribute, which can make macOS assess the file when it is mapped
 //    executable (Gatekeeper's "could not verify" dialog);
-//  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are);
+//  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are; the sandbox
+//    resolves the path itself, so /tmp and /private/tmp are one);
 //  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process.
 // Every check of a copy is made first (validated: ownership, this format, sizes, the index), on the same descriptor the
 // code is mapped from. A file replaced in the store after it was mapped (a new build is published by rename, an old one
@@ -647,19 +648,6 @@ fn decide(wanted: bool, refused_before: bool, flags: Option<u32>, quarantined: b
     None
 }
 
-/// The path of the open file `f` as the kernel names it (F_GETPATH): what its checks of a mapping see, where the store's
-/// own path may go through a symbolic link (/tmp is /private/tmp).
-fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
-    let mut b = [0u8; libc::PATH_MAX as usize];
-    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, b.as_mut_ptr()) } == -1 {
-        return None;
-    }
-    let c = std::ffi::CStr::from_bytes_until_nul(&b).ok()?;
-    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes())))
-}
-
 /// None: the translation in `f` (opened at `path`) may be mapped; else why it is copied instead.
 fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     if !map_wanted() {
@@ -669,9 +657,7 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     let ask = std::env::var_os("MCL_TEST_NO_MAP_PRECHECK").is_none();
     #[cfg(not(test))]
     let ask = true;
-    decide(true, MAP_REFUSED.load(Ordering::Relaxed), own_signing_flags(), quarantined(f), || {
-        !ask || crate::sandboxcheck::may_map_executable(&opened_path(f).unwrap_or_else(|| path.to_path_buf()))
-    })
+    decide(true, MAP_REFUSED.load(Ordering::Relaxed), own_signing_flags(), quarantined(f), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.
@@ -2324,18 +2310,6 @@ mod map_unit_tests {
             assert_eq!(unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), 0) }, 0, "remove {name:?}");
             assert!(!quarantined(&f), "control: {name:?} removed");
         }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn the_open_file_is_named_by_its_real_path() {
-        let d = std::env::temp_dir().join(format!("mcl-map-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join("t.aot");
-        std::fs::write(&p, b"x").unwrap();
-        let got = opened_path(&std::fs::File::open(&p).unwrap()).expect("F_GETPATH");
-        assert_eq!(got, std::fs::canonicalize(&p).unwrap(), "the kernel's name for the open file");
         let _ = std::fs::remove_dir_all(&d);
     }
 
