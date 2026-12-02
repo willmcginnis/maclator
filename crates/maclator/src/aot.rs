@@ -186,8 +186,9 @@ fn identity_prefix(key: &str) -> Option<&str> {
 /// shows WHICH call site fired rather than only that retirement happened somewhere.
 ///
 /// A `.aot.<pid>.tmp` (build()'s temporary file since upstream #7; `.aot.tmp` before) is a write in flight and is never considered. Unlinking a file another process has open is safe
-/// on this platform, and `load_file` copies an AOT into the JIT code cache rather than mapping it, so a retired
-/// entry cannot be pulled out from under a running process.
+/// on this platform: a translation `load_file` copied is the process's own, and one it mapped (`--aot-map`) keeps the
+/// unlinked file alive under the mapping, so a retired entry cannot be pulled out from under a running process. (Its
+/// disk space is held until the last process mapping it exits.)
 fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize {
     let prefix = match identity_prefix(keep_key) {
         Some(p) => p,
@@ -547,8 +548,9 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //
 // The code needs nothing done to it in place: a translation is built position-independent (`StubKind::Plain`: its exits
 // go through `[r15 + JIT_EXIT]` and its helpers through r15, its own branches are relative, it reads and writes nothing
-// of its own pages), and nothing chains into it or patches it (`chain_slot` patches only the slots of JIT units). Its
-// guest addresses are those of the base the translation is keyed by, as for a copy.
+// of its own pages), and nothing writes into it: a JIT unit chained to one of its blocks keeps the block's absolute
+// address in the unit's own slot (`chain_slot` patches only the slots of JIT units). Its guest addresses are those of the
+// base the translation is keyed by, as for a copy.
 //
 // Mapping is off by default and turned on by `--aot-map` or MACLATOR_AOT_MAP=1. The code is copied as before when mapping
 // is off or not allowed, and whenever the kernel refuses the mapping:

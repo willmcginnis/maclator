@@ -723,7 +723,8 @@ fn interp_block(cpu: &mut Cpu) -> bool {
 
 /// Whether the JIT may be used, given the cache (or the absence of one). False only when the kernel
 /// refused the mapping; then the JIT and the AOT cache -- whose blocks are copied into that same
-/// mapping (aot.rs) -- are turned off for the life of this process, so every guest thread takes the
+/// mapping (aot.rs) unless mapped from their files, and in either case run only through the JIT's
+/// entry -- are turned off for the life of this process, so every guest thread takes the
 /// interpreter and nothing reaches `code_cache()`. Takes the cache as an argument so a test can
 /// drive the refusal arm without a refused mapping.
 fn cache_ready(cache: Option<&CodeCache>) -> bool {
