@@ -2,7 +2,9 @@
 """thread_get_state(ARM_THREAD_STATE64) about translated threads, as sampling tools ask it (guest/thread_state.c).
 
 Cases: "self" (threads of the asking process, run as "self engine": the engine's stated answer for those is
-KERN_FAILURE) and "inspect" (threads of a child, through its task port and task_threads). Every row of the guest must print PASS and the guest must exit 0, within a deadline per process group.
+KERN_FAILURE) and "inspect" (threads of a child, through its task port and task_threads). The guest must print exactly
+the rows its case has (EXPECT: a guest of another version is refused), each PASS, and exit 0, within a deadline per
+process group.
 An engine without published thread state answers KERN_FAILURE to every request: the "count67" rows of both cases and
 the "blocked", "readport" and "waiting" rows of "inspect" fail there. ("self engine"'s "blocked" and "selftask" rows pass
 there too: a thread of the asking process is not answered while the engine's thread_suspend is a no-op, before and
@@ -18,6 +20,11 @@ import time
 
 ALL = ["self", "inspect"]
 ARGS = {"self": ["self", "engine"], "inspect": ["inspect"]}
+EXPECT = {
+    "self": {"ready": 1, "blocked": 1, "count67": 2, "selftask": 1, "selflist": 1, "running": 1, "ids": 1},
+    "inspect": {"handoff": 1, "threads": 1, "ready": 1, "blocked": 1, "count67": 2, "running": 1, "waiting": 1,
+                "readport": 1, "readlist": 1},
+}
 p = argparse.ArgumentParser()
 p.add_argument("--runtime", required=True)
 p.add_argument("--guest", required=True)
@@ -48,9 +55,14 @@ for case in a.cases:
         pass
     text = raw.decode("utf-8", errors="replace")
     rows = [line for line in text.splitlines() if line.startswith(("PASS ", "FAIL "))]
-    success = not timed_out and process.returncode == 0 and len(rows) > 0 and all(r.startswith("PASS ") for r in rows)
+    names = {}
+    for r in rows:
+        name = r.split()[1]
+        names[name] = names.get(name, 0) + 1
+    complete = names == EXPECT[case]
+    success = not timed_out and process.returncode == 0 and complete and all(r.startswith("PASS ") for r in rows)
     result = dict(case=case, command=command, returncode=process.returncode, timeout=timed_out,
-                  seconds=round(time.monotonic() - started, 2), rows=rows, success=success)
+                  seconds=round(time.monotonic() - started, 2), rows=rows, rows_as_expected=complete, success=success)
     results.append(result)
     (output / f"{case}.txt").write_text(text)
     print(json.dumps(result, ensure_ascii=False), flush=True)
