@@ -435,8 +435,11 @@ mod tests {
     #[test]
     fn an_empty_argument_is_not_taken_for_the_paths_padding() {
         let env: [&[u8]; 2] = [b"A=1", b"B=2"];
+        // "executable_path=/bin/sh" and its NUL fill 24 bytes: no padding at all before the first argument
+        let (d, _, _) = kernel_area("/bin/sh", &[b""], &env, &APPLE);
+        assert_eq!((&d[..8], d[8]), (&b"/bin/sh\0"[..], 0), "CONTROL: an empty argument right after an unpadded path");
         for argv in [vec![&b""[..]], vec![&b""[..], &b""[..]], vec![&b"x"[..], &b""[..]]] {
-            for path in ["/p", "/bin/seven", "/usr/bin/fifteen"] {
+            for path in ["/p", "/bin/sh", "/bin/seven", "/usr/bin/fifteen"] {
                 let (d, offs, a1) = kernel_area(path, &argv, &env, &APPLE);
                 assert_eq!(parse(&d, argv.len(), &at_all(&offs), Some(a1)), Ok(strings(&["A=1", "B=2"])), "path {path} argv {argv:?}");
             }
