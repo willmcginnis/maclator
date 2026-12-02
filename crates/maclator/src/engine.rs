@@ -578,14 +578,43 @@ fn signal_name(sig: i32) -> &'static str {
     }
 }
 
+/// The path of the program this process runs, as it was asked to run it (main.rs), for the crash report.
+static PROGRAM_PATH: crate::forksync::FOnceLock<String> = crate::forksync::FOnceLock::new();
+
+/// Record the path of the program this process runs. The first path given is kept: an exec starts a new image. One rule
+/// for every spelling main hands it (absolute_program_path), so the spellings of one program are one program to the crash
+/// store, and one name run from two directories is two: `./name` and a name found on PATH come canonical already
+/// (main.rs resolve_path), but a bare name found only in the launch directory comes as that name, and a bundle's
+/// executable as a path inside the bundle, relative or not, maybe a link.
+pub(crate) fn set_program_path(path: &str) {
+    PROGRAM_PATH.get_or_init(|| absolute_program_path(path));
+}
+
+/// `path` made absolute (against this process's directory when it is relative) with its links resolved, as resolve_path
+/// resolves `./name`; made absolute only, when the links cannot be resolved.
+fn absolute_program_path(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(p),
+            Err(_) => return path.to_string(),
+        }
+    };
+    std::fs::canonicalize(&full).unwrap_or(full).to_string_lossy().into_owned()
+}
+
 /// The lines a report file starts with: nothing the translator did not already know or print, and no guest data
-/// beyond the text it prints on stderr.
+/// beyond the text it prints on stderr. The program's path is on a line of its own, as Apple's crash reports carry
+/// it: two programs of one name (helpers of two apps) are two programs to the store (`report_key`).
 fn report_header(why: &str, sig: i32) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let engine = crate::aot::own_uuid().map(|u| u.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| "unknown".into());
     format!(
-        "maclator crash report\nprogram: {}\npid: {}\ntime: {now}\nsignal: {} ({sig})\nreason: {why}\nengine: {engine}\n",
+        "maclator crash report\nprogram: {}\npath: {}\npid: {}\ntime: {now}\nsignal: {} ({sig})\nreason: {why}\nengine: {engine}\n",
         crate::symbols::main_name().unwrap_or_else(|| "unknown".into()),
+        PROGRAM_PATH.get().map_or_else(|| "unknown".into(), |p| p.replace('\n', "\\n")),
         unsafe { libc::getpid() },
         signal_name(sig)
     )
@@ -596,9 +625,15 @@ fn report_program(header: &str) -> &str {
     header.lines().find_map(|l| l.strip_prefix("program: ")).unwrap_or("")
 }
 
-/// The slot to write `program`'s report in: its own oldest once it holds CRASH_PER_PROGRAM, else the first one unused,
-/// else the one written longest ago.
-fn crash_slot(dir: &std::path::Path, program: &str) -> usize {
+/// What the store knows a report's program by: the header's "path: " line, or, in a report without one (an older
+/// engine's), its "program: " line.
+fn report_key(header: &str) -> &str {
+    header.lines().find_map(|l| l.strip_prefix("path: ")).unwrap_or_else(|| report_program(header))
+}
+
+/// The slot to write the report of the program known as `key` (`report_key`) in: its own oldest once it holds
+/// CRASH_PER_PROGRAM, else the first one unused, else the one written longest ago.
+fn crash_slot(dir: &std::path::Path, key: &str) -> usize {
     let mut oldest: Option<(std::time::SystemTime, usize)> = None;
     let mut mine: Vec<(std::time::SystemTime, usize)> = Vec::new();
     let mut unused = None;
@@ -613,10 +648,10 @@ fn crash_slot(dir: &std::path::Path, program: &str) -> usize {
                 if oldest.is_none_or(|(o, _)| t < o) {
                     oldest = Some((t, i));
                 }
-                // The header is in the first few hundred bytes.
-                let mut head = [0u8; 512];
+                // The header is in the first few kilobytes (a path is at most PATH_MAX, 1024 bytes).
+                let mut head = [0u8; 4096];
                 let n = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-                if report_program(&String::from_utf8_lossy(&head[..n])) == program {
+                if report_key(&String::from_utf8_lossy(&head[..n])) == key {
                     mine.push((t, i));
                 }
             }
@@ -629,8 +664,8 @@ fn crash_slot(dir: &std::path::Path, program: &str) -> usize {
 }
 
 /// Write `header` and `text` to a report file in `dir`, cut to CRASH_MAX_BYTES, in one of CRASH_KEEP slots (at most
-/// CRASH_PER_PROGRAM of them the header's program's), through a temporary file of this process renamed into place;
-/// temporary files a minute old (a writer that died) are removed.
+/// CRASH_PER_PROGRAM of them the header's program's, known by its path), through a temporary file of this process
+/// renamed into place; temporary files a minute old (a writer that died) are removed.
 /// Nothing is written in a sandboxed process (the translator's stores are left alone there) or in a directory that is
 /// not ours alone. The report's path, if one was written.
 pub(crate) fn write_crash_report(dir: &std::path::Path, header: &str, text: &str) -> Option<std::path::PathBuf> {
@@ -660,7 +695,7 @@ pub(crate) fn write_crash_report(dir: &std::path::Path, header: &str, text: &str
         report.truncate(cut);
         report.push_str(&note);
     }
-    let slot = crash_slot(dir, report_program(header));
+    let slot = crash_slot(dir, report_key(header));
     let path = dir.join(format!("crash-{slot:02}.log"));
     // Two threads of one process can crash at once: each writes a temporary file of its own.
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -806,6 +841,84 @@ mod crash_report_tests {
         assert_eq!(texts.len(), 2 * CRASH_PER_PROGRAM);
     }
 
+    /// Two programs of one name (the helpers of two apps) are two programs: each keeps its own share, told apart by
+    /// the path on their headers. A report without a path line (an older engine's) is known by its name, as before.
+    #[test]
+    fn two_programs_of_one_name_keep_a_share_each() {
+        let d = Dir::new("samename");
+        let w = |path: &str, i: usize| {
+            let header = format!("maclator crash report\nprogram: Helper\npath: {path}\n");
+            write_crash_report(&d.crash(), &header, &format!("report {path} {i}\n")).unwrap()
+        };
+        let (a, b) = ("/Applications/A.app/Contents/MacOS/Helper", "/Applications/B.app/Contents/MacOS/Helper");
+        w(a, 0);
+        for i in 0..CRASH_PER_PROGRAM {
+            w(b, i);
+        }
+        let texts: Vec<String> = d.names().iter().map(|n| std::fs::read_to_string(d.crash().join(n)).unwrap()).collect();
+        assert!(texts.iter().any(|t| t.ends_with(&format!("report {a} 0\n"))), "the other Helper's report was written over: {texts:?}");
+        assert_eq!(texts.len(), 1 + CRASH_PER_PROGRAM, "{texts:?}");
+        assert_eq!(report_key("maclator crash report\nprogram: Old\n"), "Old", "a header without a path is known by its name");
+    }
+
+    const BARE: &str = "engine::crash_report_tests::a_program_run_by_its_bare_name_is_known_by_its_full_path";
+
+    /// A program run by a bare name from the launch directory (the name not on PATH) is the same program as when run as
+    /// `./name` from there, and another program than one of that name run from another directory: its report's "path: "
+    /// line is the full path. So is a bundle whose executable is a link, run as `App.app` and as `./App.app`. Each
+    /// spelling is resolved as main resolves it (resolve_target, then set_program_path) in a run of this test binary of
+    /// its own, started in that directory.
+    #[test]
+    fn a_program_run_by_its_bare_name_is_known_by_its_full_path() {
+        if let (Some(dir), Some(name), Some(out)) = (std::env::var_os("MCL_BARE_DIR"), std::env::var("MCL_BARE_NAME").ok(), std::env::var_os("MCL_BARE_OUT")) {
+            std::env::set_current_dir(dir).unwrap();
+            let target = crate::resolve_target(&name).unwrap();
+            set_program_path(target.executable());
+            std::fs::write(out, report_key(&report_header("test", libc::SIGTRAP))).unwrap();
+            return;
+        }
+        let d = Dir::new("bare");
+        // Absolute, whatever TMPDIR says: the child runs in another directory and writes to `out`.
+        let root = std::fs::canonicalize(&d.0).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("Helper"), b"not run").unwrap();
+        }
+        // A bundle in `a` whose executable is a link to a file elsewhere in it.
+        let app = a.join("App.app/Contents");
+        std::fs::create_dir_all(app.join("MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Resources")).unwrap();
+        std::fs::write(app.join("Info.plist"), b"<plist></plist>").unwrap();
+        std::fs::write(app.join("Resources/real-helper"), b"not run").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(app.join("Resources/real-helper"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("../Resources/real-helper", app.join("MacOS/App")).unwrap();
+        let out = root.join("key");
+        let key = |dir: &std::path::Path, name: &str| {
+            let _ = std::fs::remove_file(&out);
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", BARE, "--test-threads=1"])
+                .env("MCL_BARE_DIR", dir)
+                .env("MCL_BARE_NAME", name)
+                .env("MCL_BARE_OUT", &out)
+                .env("PATH", root.join("no-such-directory"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "{name} in {dir:?}: {st}");
+            std::fs::read_to_string(&out).unwrap()
+        };
+        let full = |dir: &std::path::Path| std::fs::canonicalize(dir.join("Helper")).unwrap().to_string_lossy().into_owned();
+        assert_eq!(key(&a, "./Helper"), full(&a), "control: ./Helper is known by its full path");
+        assert_eq!(key(&a, "Helper"), full(&a), "Helper, run by its bare name, is known by its full path too");
+        assert_eq!(key(&b, "Helper"), full(&b), "and a Helper in another directory by its own");
+        let real = std::fs::canonicalize(app.join("Resources/real-helper")).unwrap().to_string_lossy().into_owned();
+        assert_eq!(key(&a, "./App.app"), real, "a bundle's linked executable, the bundle run as ./App.app");
+        assert_eq!(key(&a, "App.app"), real, "and run as App.app");
+    }
+
     #[test]
     fn a_report_is_cut_to_its_size() {
         let d = Dir::new("size");
@@ -855,7 +968,7 @@ mod crash_report_tests {
         let lines: Vec<&str> = h.lines().collect();
         assert_eq!(lines[0], "maclator crash report");
         let keys: Vec<&str> = lines[1..].iter().map(|l| l.split_once(": ").unwrap().0).collect();
-        assert_eq!(keys, ["program", "pid", "time", "signal", "reason", "engine"], "{h}");
+        assert_eq!(keys, ["program", "path", "pid", "time", "signal", "reason", "engine"], "{h}");
         assert!(h.contains("\nsignal: SIGTRAP (5)\n"), "{h}");
     }
 }

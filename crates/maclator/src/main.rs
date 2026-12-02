@@ -277,6 +277,8 @@ fn main() {
         }
     };
     let exe = target.executable().to_string();
+    // The program's path, for a crash report's header (engine.rs), as soon as it is known.
+    engine::set_program_path(&exe);
 
     // Explicit flags win over anything inherited through the environment (see design D5); the
     // environment only fills in what the command line left alone.
