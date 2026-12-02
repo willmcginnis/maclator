@@ -29,6 +29,7 @@ mod bundle;
 mod cache;
 mod commpage;
 mod engine;
+mod exec_env;
 mod forksafe;
 mod forksync;
 mod gpu;
