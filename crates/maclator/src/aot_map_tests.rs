@@ -507,15 +507,22 @@ fn a_refused_mapping_falls_back_to_a_copy() {
     assert_eq!((num(&r, "x0"), num(&r, "x0_2")), (42, 42), "both copied blocks run: {r:?}");
 }
 
-/// A mapping that fails for a reason other than policy (EINVAL, made by a test hook) is copied, and the next image's
-/// mapping is still tried; one refused by policy (EACCES, the same hook) is copied and stops later mappings.
+/// A mapping that fails for a reason other than policy (EINVAL or ENOMEM, made by a test hook) is copied, and the next
+/// image's mapping is still tried; one refused by policy (EPERM or EACCES, the same hook) is copied and stops later
+/// mappings.
 #[test]
 fn only_a_refusal_by_policy_stops_later_mappings() {
     child_or!();
     let run = MapRun::new("aot::map_tests::only_a_refusal_by_policy_stops_later_mappings", "transient");
     run.build(13, SMALL_AT, false);
     run.build(14, SMALL_AT_2, false);
-    for (errno, attempts, why) in [("22", 2, "copied: the mapping was refused (errno 22)"), ("13", 1, "copied: an earlier mapping was refused")] {
+    let later = "copied: an earlier mapping was refused";
+    for (errno, attempts, why) in [
+        ("22", 2, "copied: the mapping was refused (errno 22)"),
+        ("12", 2, "copied: the mapping was refused (errno 12)"),
+        ("13", 1, later),
+        ("1", 1, later),
+    ] {
         let r = run.load(13, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_TAG2", "14"), ("MCL_TEST_MMAP_ERRNO", errno)]);
         assert_eq!(num(&r, "attempts"), attempts, "errno {errno}: mappings tried: {r:?}");
         assert_eq!((num(&r, "x0"), num(&r, "x0_2")), (42, 42), "errno {errno}: both copied blocks run: {r:?}");
