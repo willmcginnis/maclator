@@ -33,15 +33,15 @@ pub(super) fn after_checks(path: &std::path::Path) {
     }
 }
 
-/// Called by `map_code` after its mmap: with MCL_TEST_MMAP_ERRNO=<n> the mapping is undone and map_code sees mmap fail
-/// with errno n, so a test can drive any errno through the code that reads it.
-pub(super) fn fail_mapping_for_tests(p: *mut libc::c_void, len: usize) -> *mut libc::c_void {
-    let Some(e) = std::env::var("MCL_TEST_MMAP_ERRNO").ok().and_then(|v| v.parse::<i32>().ok()) else { return p };
+/// Called by `map_code` after its mmap, with mmap's result and the errno it took: with MCL_TEST_MMAP_ERRNO=<n> the
+/// mapping is undone and map_code sees mmap fail with errno n, so a test can drive any errno through the code that reads
+/// it; otherwise both are handed back as they were.
+pub(super) fn fail_mapping_for_tests(p: *mut libc::c_void, e: i32, len: usize) -> (*mut libc::c_void, i32) {
+    let Some(forced) = std::env::var("MCL_TEST_MMAP_ERRNO").ok().and_then(|v| v.parse::<i32>().ok()) else { return (p, e) };
     if p != libc::MAP_FAILED {
         unsafe { libc::munmap(p, len) };
     }
-    unsafe { *libc::__error() = e };
-    libc::MAP_FAILED
+    (libc::MAP_FAILED, forced)
 }
 
 /// Reads of a file's attributes by `quarantined` in this process (a load counts its own and reports them).
