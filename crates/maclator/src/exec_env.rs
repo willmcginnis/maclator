@@ -873,6 +873,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
         let env_line = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.starts_with("[env]")).map(str::to_string).collect::<Vec<_>>();
 
         let n1 = native(Some("0x1"));
+        assert_eq!(n1.status.code(), Some(0), "CONTROL: the native reference did not run to its end: {}", say(&n1));
         assert_eq!(line_after(&n1, "XPROBE "), Some("out=0x1 rc=0 getenv=0x0 received=0x1".to_string()), "CONTROL: the native reference: {}", say(&n1));
 
         let g1 = guest(Some("0x1"), "exec");
@@ -890,6 +891,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
 
         let n0 = native(None);
         let g0 = guest(None, "exec");
+        assert_eq!(n0.status.code(), Some(0), "CONTROL: the native reference without XPC_FLAGS did not run to its end: {}", say(&n0));
+        assert_eq!(g0.status.code(), Some(0), "the guest without XPC_FLAGS did not run to its end: {}", say(&g0));
         assert_eq!(line_after(&n0, "XPROBE "), Some("out=0x0 rc=0 getenv=(unset) received=(none)".to_string()), "CONTROL: the native reference without XPC_FLAGS: {}", say(&n0));
         assert_eq!(line_after(&g0, "XPROBE "), line_after(&n0, "XPROBE "), "without XPC_FLAGS: {}", say(&g0));
         assert_eq!(env_of(&g0), env_of(&n0), "without XPC_FLAGS, the environment at main");
