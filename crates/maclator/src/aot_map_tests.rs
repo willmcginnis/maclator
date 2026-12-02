@@ -492,6 +492,7 @@ fn a_sandbox_that_forbids_mapping_is_asked_before_mapping() {
     let r = run.load(6, SMALL_AT, false, &[MAP_ON, ("MACLATOR_CACHE", via), ("MCL_MAP_SANDBOX", &deny)]);
     assert_eq!(num(&r, "attempts"), 0, "a mapping the sandbox forbids is not tried: {r:?}");
     assert!(num(&r, "registered") >= 1, "the translation is copied instead: {r:?}");
+    assert!(get(&r, "stderr").contains("copied: the sandbox did not say it may map it executable"), "for that reason: {r:?}");
     assert_eq!(num(&r, "x0"), 42, "and runs: {r:?}");
 }
 

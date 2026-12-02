@@ -593,7 +593,7 @@ pub(crate) enum NotMapped {
     AttributesForbidden,
     /// The file's volume (its statfs flags; None: they could not be read) is not local, is removable, noexec or quarantined.
     Volume(Option<u32>),
-    /// The process's sandbox does not allow mapping the file executable.
+    /// The process's sandbox, asked first, did not say it may map the file executable (a no, or no answer).
     Sandbox,
     /// mmap failed with this errno.
     Refused(i32),
@@ -613,7 +613,7 @@ impl std::fmt::Display for Loaded {
             Loaded::Copied(NotMapped::AttributesForbidden) => write!(f, "copied: the sandbox did not say it may read the file's attributes"),
             Loaded::Copied(NotMapped::Volume(Some(fl))) => write!(f, "copied: its volume is not local, or is removable, noexec or quarantined (flags {fl:#x})"),
             Loaded::Copied(NotMapped::Volume(None)) => write!(f, "copied: its volume could not be read"),
-            Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),
+            Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox did not say it may map it executable"),
             Loaded::Copied(NotMapped::Refused(e)) => write!(f, "copied: the mapping was refused (errno {e})"),
             Loaded::Copied(NotMapped::RefusedEarlier) => write!(f, "copied: an earlier mapping was refused"),
         }
