@@ -588,7 +588,8 @@ pub(crate) enum NotMapped {
     Quarantined,
     /// Whether the file carries one could not be read (this errno).
     Attributes(i32),
-    /// The process's sandbox does not let it read the file's attributes (asked first, so they were not read).
+    /// The process's sandbox, asked first, did not say it may read the file's attributes (a no, or no answer), so they
+    /// were not read.
     AttributesForbidden,
     /// The file's volume (its statfs flags; None: they could not be read) is not local, is removable, noexec or quarantined.
     Volume(Option<u32>),
@@ -609,7 +610,7 @@ impl std::fmt::Display for Loaded {
             Loaded::Copied(NotMapped::Signing(None)) => write!(f, "copied: the code-signing flags could not be read"),
             Loaded::Copied(NotMapped::Quarantined) => write!(f, "copied: the file carries a quarantine or provenance attribute"),
             Loaded::Copied(NotMapped::Attributes(e)) => write!(f, "copied: its attributes could not be read (errno {e})"),
-            Loaded::Copied(NotMapped::AttributesForbidden) => write!(f, "copied: the sandbox does not let it read the file's attributes"),
+            Loaded::Copied(NotMapped::AttributesForbidden) => write!(f, "copied: the sandbox did not say it may read the file's attributes"),
             Loaded::Copied(NotMapped::Volume(Some(fl))) => write!(f, "copied: its volume is not local, or is removable, noexec or quarantined (flags {fl:#x})"),
             Loaded::Copied(NotMapped::Volume(None)) => write!(f, "copied: its volume could not be read"),
             Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),

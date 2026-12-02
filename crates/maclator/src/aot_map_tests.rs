@@ -510,7 +510,7 @@ fn a_sandbox_that_forbids_reading_attributes_is_asked_before_reading_them() {
     assert!(get(&raw, "stderr").contains("copied: its attributes could not be read (errno 1)"), "control: {raw:?}");
     let r = run.load(11, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_SANDBOX", &deny)]);
     assert_eq!((num(&r, "xattr_reads"), num(&r, "attempts"), num(&r, "x0")), (0, 0, 42), "not read, not mapped, copied, runs: {r:?}");
-    assert!(get(&r, "stderr").contains("copied: the sandbox does not let it read the file's attributes"), "{r:?}");
+    assert!(get(&r, "stderr").contains("copied: the sandbox did not say it may read the file's attributes"), "{r:?}");
 }
 
 /// A translation that fails a check the store makes of every translation (a cut file, another format, an index entry
