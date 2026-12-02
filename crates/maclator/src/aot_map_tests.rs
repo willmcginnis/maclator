@@ -232,10 +232,12 @@ fn load_in_child() {
         while !std::path::Path::new(&hold).exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Whether the parent let it go on, or the wait ran out: a rerun before the parent acted proves nothing.
+        let released = std::path::Path::new(&hold).exists() as u8;
         if std::env::var_os("MCL_MAP_RERUN").is_some() {
             if let Some(h) = host {
                 let (x0, pc) = run_block(start, h);
-                write_report(&report.with_extension("after"), &format!("x0_after={x0}\npc_after={pc:#x}\n"));
+                write_report(&report.with_extension("after"), &format!("x0_after={x0}\npc_after={pc:#x}\nreleased={released}\n"));
             }
         }
     }
@@ -580,6 +582,7 @@ fn a_mapped_translation_runs_on_after_its_file_is_replaced() {
     std::fs::rename(&tmp, &p).unwrap();
     release(child, &hold);
     let after = parse(&std::fs::read_to_string(rp.with_extension("after")).unwrap());
+    assert_eq!(num(&after, "released"), 1, "the block ran again only after the file was replaced: {after:?}");
     assert_eq!((num(&after, "x0_after"), get(&after, "pc_after")), (42, "0x55550000"), "the block runs on from the file as mapped: {after:?}");
     // Retired: another image's translation, unlinked (as the store retires one) under a process that has it mapped.
     run.build(10, SMALL_AT_2, false);
@@ -589,6 +592,7 @@ fn a_mapped_translation_runs_on_after_its_file_is_replaced() {
     std::fs::remove_file(&q).unwrap();
     release(child, &hold);
     let after = parse(&std::fs::read_to_string(rp.with_extension("after")).unwrap());
+    assert_eq!(num(&after, "released"), 1, "the block ran again only after the file was unlinked: {after:?}");
     assert_eq!(num(&after, "x0_after"), 42, "the block runs on from the unlinked file: {after:?}");
 }
 
