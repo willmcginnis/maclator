@@ -307,11 +307,12 @@ fn with_passed(exec: &[String], live: &[(String, String)]) -> Vec<String> {
 }
 
 /// The names, sorted, of the variables whose first value differs between the kernel's list `exec` and the translator's
-/// environment `live`, or that only one of them holds, less MACLATOR_*: what the translator's own start-up changed.
+/// environment `live`, or that only one of them holds, less MACLATOR_*: what the translator's own start-up changed. An
+/// entry with no '=' has no name to give (the translator's environment never lists one), so those are only counted.
 fn changed(exec: &[String], live: &[(String, String)]) -> String {
-    let first = |k: &str| exec.iter().find(|e| name_of(e) == k).map(|e| e.get(k.len() + 1..).unwrap_or(""));
+    let first = |k: &str| exec.iter().filter(|e| e.contains('=')).find(|e| name_of(e) == k).map(|e| &e[k.len() + 1..]);
     let mut names: Vec<&str> = Vec::new();
-    for e in exec {
+    for e in exec.iter().filter(|e| e.contains('=')) {
         let k = name_of(e);
         if !k.starts_with("MACLATOR_") && live.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()) != first(k) {
             names.push(k);
@@ -324,11 +325,12 @@ fn changed(exec: &[String], live: &[(String, String)]) -> String {
     }
     names.sort_unstable();
     names.dedup();
-    if names.is_empty() {
-        "none".to_string()
-    } else {
-        names.join(", ")
+    let mut out = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+    let bare = exec.iter().filter(|e| !e.contains('=')).count();
+    if bare > 0 {
+        out.push_str(&format!(" (entries without '=': {bare})"));
     }
+    out
 }
 
 /// The line that says why the kernel's environment was not read, if one is said: always where the area was not as the
@@ -528,6 +530,8 @@ mod tests {
         let l = live(&[("A", "1"), ("XPC_FLAGS", "0x0"), ("MACLATOR_TRACE", "2"), ("ADDED", "y")]);
         assert_eq!(changed(&exec, &l), "ADDED, GONE, XPC_FLAGS");
         assert_eq!(changed(&strings(&["A=1"]), &live(&[("A", "1")])), "none");
+        // an entry with no '=' (the translator's environment never lists one): counted, never printed
+        assert_eq!(changed(&strings(&["A=1", "BARE_ENTRY_TEXT"]), &live(&[("A", "1")])), "none (entries without '=': 1)");
     }
 
     /// An area not as the kernel lays it out is said without the trace (once per process, by main); a refusal only
