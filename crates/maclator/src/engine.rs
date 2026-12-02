@@ -630,13 +630,21 @@ const CRASH_STDERR_MS: u64 = 2000;
 /// pipe no one reads, or one another writer filled after it looked free) then blocks only that thread, which ends with
 /// the process. Not by making the descriptor non-blocking: that flag belongs to the open file, which other processes
 /// share. SIGPIPE is ignored first, so a reader that has gone ends the write, not the process by the wrong signal. The
-/// wait is a flag polled with sleeps, not a channel: in a fork child a channel's wait would park on the parent's
-/// semaphore, which the child does not have.
+/// writer blocks SIGTTOU on its own thread: a background job writing to its terminal with `stty tostop` would otherwise be
+/// stopped, every thread with it, and the deadline would never run out; with SIGTTOU blocked the write goes through, as
+/// POSIX has it. The wait is a flag polled with sleeps, not a channel: in a fork child a channel's wait would park on the
+/// parent's semaphore, which the child does not have.
 fn write_stderr_bounded(fd: i32, bytes: Vec<u8>) {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let told = done.clone();
     let writer = Box::new(move || {
+        unsafe {
+            let mut ttou: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut ttou);
+            libc::sigaddset(&mut ttou, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, std::ptr::null_mut());
+        }
         let mut rest = &bytes[..];
         while !rest.is_empty() {
             let k = unsafe { libc::write(fd, rest.as_ptr() as *const libc::c_void, rest.len()) };

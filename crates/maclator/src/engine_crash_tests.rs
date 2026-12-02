@@ -536,3 +536,128 @@ fn a_child_start_once_the_crash_is_under_way_saves_nothing() {
     // Both asked (their marks; else the case passed without its threads reaching the arms), and neither saved nor forked.
     assert_eq!((profiles, marks), (0, vec!["asking-execve".to_string(), "asking-fork".to_string()]), "a fork or execve asked for during the crash saved a profile, or forked");
 }
+
+const TOSTOP: &str = "engine::crash_tests::a_guest_fault_in_a_background_job_reports_to_its_terminal_and_ends_by_its_signal";
+
+/// _IO('t', 97): make the terminal the caller's session's own.
+const TIOCSCTTY: libc::c_ulong = 0x2000_7461;
+
+/// In the child, a session of its own on the terminal `tty` with tostop set: fault in a background job of that terminal
+/// (a process group of its own, whose parent, this process, keeps the group from being orphaned), wait for it, and write
+/// how it ended to `out`: "signal <n>", "stopped <n>" (then it is killed), "exit <n>" or "timeout".
+fn background_job_in_child(tty: &str, out: &str) {
+    let how = unsafe {
+        assert!(libc::setsid() > 0, "a session of its own");
+        let path = std::ffi::CString::new(tty).unwrap();
+        let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+        assert!(fd >= 0, "the terminal opens");
+        assert_eq!(libc::ioctl(fd, TIOCSCTTY, 0), 0, "the terminal is the session's");
+        let mut t: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd, &mut t), 0);
+        t.c_lflag |= libc::TOSTOP;
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &t), 0, "tostop set");
+        let pid = crate::forksafe::fork();
+        if pid == 0 {
+            libc::setpgid(0, 0);
+            libc::dup2(fd, 2);
+            // SIGTTOU at its default and unblocked, whatever the runner of this test left it at: what keeps the job from
+            // being stopped must be the fix, not an inherited ignore or mask.
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+            let mut ttou: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut ttou);
+            libc::sigaddset(&mut ttou, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &ttou, std::ptr::null_mut());
+            let mut cpu = Cpu::new();
+            handle_exit(&mut cpu, Exit::Brk(1));
+            libc::_exit(3);
+        }
+        assert!(pid > 0, "the job was forked");
+        libc::setpgid(pid, pid);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut st = 0;
+        let how = loop {
+            if libc::waitpid(pid, &mut st, libc::WNOHANG | libc::WUNTRACED) == pid {
+                break if libc::WIFSTOPPED(st) {
+                    format!("stopped {}", libc::WSTOPSIG(st))
+                } else if libc::WIFSIGNALED(st) {
+                    format!("signal {}", libc::WTERMSIG(st))
+                } else {
+                    format!("exit {}", libc::WEXITSTATUS(st))
+                };
+            }
+            if std::time::Instant::now() >= end {
+                break "timeout".to_string();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        if how.starts_with("stopped") || how == "timeout" {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut st, 0);
+        }
+        how
+    };
+    std::fs::write(out, how).unwrap();
+    std::process::exit(0);
+}
+
+/// A background job whose terminal has `stty tostop` set is stopped by SIGTTOU when it writes there. The crash report's
+/// write to stderr must not stop the faulting process (every thread, the deadline's included): the report reaches the
+/// terminal and the process ends by its signal.
+#[test]
+fn a_guest_fault_in_a_background_job_reports_to_its_terminal_and_ends_by_its_signal() {
+    if let (Ok(tty), Ok(out)) = (std::env::var("MCL_TOSTOP_TTY"), std::env::var("MCL_TOSTOP_OUT")) {
+        background_job_in_child(&tty, &out);
+        return;
+    }
+    let (m, tty) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(m >= 0 && libc::grantpt(m) == 0 && libc::unlockpt(m) == 0, "a pseudo-terminal");
+        (m, std::ffi::CStr::from_ptr(libc::ptsname(m)).to_string_lossy().into_owned())
+    };
+    let d = std::env::temp_dir().join(format!("mcl-crash-tostop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let store = d.join("cache");
+    std::fs::create_dir_all(&store).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _guard = Store(d.clone());
+    let out = d.join("how");
+    // Read the terminal while the job runs: what it holds is dropped when the last of its users closes it.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = done.clone();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            let mut p = libc::pollfd { fd: m, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 100) } > 0 {
+                let k = unsafe { libc::read(m, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+                if k <= 0 {
+                    break;
+                }
+                text.extend_from_slice(&b[..k as usize]);
+            } else if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+        }
+        text
+    });
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TOSTOP, "--test-threads=1", "--nocapture"])
+        .env("MCL_TOSTOP_TTY", &tty)
+        .env("MCL_TOSTOP_OUT", &out)
+        .env("MACLATOR_CACHE", &store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let text = reader.join().unwrap();
+    unsafe { libc::close(m) };
+    let text = String::from_utf8_lossy(&text);
+    let how = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(st.success(), "the session's leader: {st}");
+    assert_eq!(how, format!("signal {}", libc::SIGTRAP), "the background job (SIGTTOU is {}): what reached the terminal: {text:?}", libc::SIGTTOU);
+    assert!(text.contains("maclator: guest executed BRK #0x1 (trap)"), "the report did not reach the terminal: {text:?}");
+}
