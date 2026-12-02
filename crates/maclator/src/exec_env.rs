@@ -309,19 +309,25 @@ fn name_of(e: &str) -> &str {
 }
 
 /// `exec` in its order, less MACLATOR_* entries, with each PASSED variable the translator's environment `live` holds:
-/// each entry of the kernel's list that names one takes the next entry of that name in `live` (so a variable given twice
-/// is passed twice, as before), and the ones the kernel's list did not name (the translator set them itself) follow the rest.
+/// each entry of the kernel's list that assigns one takes the next entry of that name in `live` (so a variable given twice
+/// is passed twice, as before; one cursor a name, so each entry of `live` is looked at once a name), and the ones the
+/// kernel's list did not name (the translator set them itself) follow the rest. An entry with no '=' is no variable: the
+/// translator's environment never lists one, so it takes nothing.
 fn with_passed(exec: &[String], live: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::with_capacity(exec.len() + PASSED.len());
     let mut taken = vec![false; live.len()];
+    let mut cursor = [0usize; PASSED.len()];
     for e in exec {
         let n = name_of(e);
         if !n.starts_with("MACLATOR_") {
             out.push(e.clone());
-        } else if PASSED.contains(&n) {
-            if let Some(i) = (0..live.len()).find(|&i| !taken[i] && live[i].0 == n) {
+        } else if let Some(p) = PASSED.iter().position(|&k| k == n).filter(|_| e.contains('=')) {
+            if let Some(i) = (cursor[p]..live.len()).find(|&i| live[i].0 == n) {
+                cursor[p] = i + 1;
                 taken[i] = true;
                 out.push(format!("{n}={}", live[i].1));
+            } else {
+                cursor[p] = live.len();
             }
         }
     }
@@ -564,6 +570,9 @@ mod tests {
         assert_eq!(with_passed(&exec, &live(&[("MACLATOR_STATS", "1"), ("B", "2")])), strings(&["MACLATOR_STATS=1", "B=2"]));
         // given twice and still twice in the translator's environment: passed twice, in order, as the old environment did
         assert_eq!(with_passed(&exec, &live(&[("MACLATOR_STATS", "1"), ("B", "2"), ("MACLATOR_STATS", "3")])), strings(&["MACLATOR_STATS=1", "B=2", "MACLATOR_STATS=3"]));
+        // an entry with no '=' is no variable: it takes no value, and the one assignment stays where the kernel put it
+        let bare = strings(&["MACLATOR_STATS", "A=1", "MACLATOR_STATS=2"]);
+        assert_eq!(with_passed(&bare, &live(&[("A", "1"), ("MACLATOR_STATS", "2")])), strings(&["A=1", "MACLATOR_STATS=2"]));
     }
 
     #[test]
