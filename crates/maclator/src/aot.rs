@@ -519,6 +519,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
     // Every check below is made on the file as opened here, and the code is mapped from this same descriptor, so what is
     // mapped is the file that was checked.
     let Some((mut f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
+    #[cfg(test)]
+    map_tests::after_checks(path);
     let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     let (base, how) = match why_not_map(&f, path).map_or_else(|| map_code(&f, code_off, code_len), Err) {
         Ok(base) => (base, Loaded::Mapped),

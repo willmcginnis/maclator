@@ -22,6 +22,17 @@ pub(super) fn note_map_attempt() {
     MAP_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Called by `load_file` after a translation passed its checks and before its code is mapped or copied: with
+/// MCL_MAP_SWAP_AFTER_CHECKS set, rename that file over the translation's path (once), as a new build is published.
+pub(super) fn after_checks(path: &std::path::Path) {
+    if let Some(swap) = std::env::var_os("MCL_MAP_SWAP_AFTER_CHECKS") {
+        let swap = std::path::PathBuf::from(swap);
+        if swap.exists() {
+            std::fs::rename(&swap, path).unwrap();
+        }
+    }
+}
+
 /// Reads of a file's attributes by `quarantined` in this process (a load counts its own and reports them).
 static XATTR_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -282,7 +293,7 @@ impl MapRun {
             "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD", "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MACLATOR_AOT_MAP",
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
-            "MCL_ONCE_ROLE",
+            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS",
         ] {
             c.env_remove(k);
         }
@@ -579,6 +590,37 @@ fn a_mapped_translation_runs_on_after_its_file_is_replaced() {
     release(child, &hold);
     let after = parse(&std::fs::read_to_string(rp.with_extension("after")).unwrap());
     assert_eq!(num(&after, "x0_after"), 42, "the block runs on from the unlinked file: {after:?}");
+}
+
+/// A translation published again (by rename) between its checks and its mapping: what is mapped is the file that was
+/// checked, through the descriptor the checks read, not whatever the path names by then. The new file's code is all int3,
+/// so a process that mapped or copied it would trap. The control: the same replacement with mapping off (the copy reads
+/// the same descriptor).
+#[test]
+fn a_translation_is_mapped_from_the_descriptor_its_checks_read() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_is_mapped_from_the_descriptor_its_checks_read", "descriptor");
+    run.build(12, SMALL_AT, false);
+    let p = run.aot(12, SMALL_AT);
+    let sound = std::fs::read(&p).unwrap();
+    let (n, _, code_off, _) = file_layout(&p);
+    assert!(n >= 1, "control: the file has blocks");
+    let mut traps = sound.clone();
+    traps[code_off..].fill(0xcc);
+    let swap = p.with_extension("aot.swap.tmp");
+    for (what, env) in [("copied", vec![]), ("mapped", vec![MAP_ON])] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&swap, &traps).unwrap();
+        std::fs::set_permissions(&swap, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut e: Vec<(&str, &str)> = env;
+        let s = swap.to_str().unwrap().to_string();
+        e.push(("MCL_MAP_SWAP_AFTER_CHECKS", &s));
+        let r = run.load(12, SMALL_AT, false, &e);
+        assert!(!swap.exists(), "{what}: the replacement was published between the checks and the load: {r:?}");
+        assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "{what}: the checked translation runs, not the replacement: {r:?}");
+        assert_eq!(num(&r, "attempts"), if what == "mapped" { 1 } else { 0 }, "{what}: {r:?}");
+        std::fs::write(&p, &sound).unwrap();
+    }
 }
 
 /// A process whose code-signing flags enforce code signing copies (a translation is unsigned, and an unsigned page run
