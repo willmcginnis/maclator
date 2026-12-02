@@ -785,6 +785,21 @@ fn a_live_copy_of_a_library_is_built_though_a_stale_one_came_first() {
     assert!(!r.cache().join(format!("{}.aot", key(LIB_AT))).exists(), "and the stale one was not");
 }
 
+/// (1) A library unloaded and loaded again elsewhere, and built there: at a later exit its stale first registration,
+/// which comes before the live copy, retires nothing, so the live copy's translation stays.
+#[test]
+fn a_stale_registration_retires_no_live_copys_translation() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_stale_registration_retires_no_live_copys_translation", "staleret");
+    let key = |at: u64| format!("lib-{}-{:x}", hex(&[42u8; 16]), at);
+    let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_LIB", "42"), ("MCL_ONCE_REPLACE", "1"), ("MCL_ONCE_LIB_AGAIN", "1")];
+    r.exit(0, 0, &env);
+    let live = r.cache().join(format!("{}.aot", key(LIB_AT_AGAIN)));
+    assert!(live.exists(), "control: the live copy was built: {:?}", r.builds());
+    r.exit(0, 0, &env);
+    assert!(live.exists(), "the live copy's translation was retired by the stale registration: {:?}", r.builds());
+}
+
 /// (3) A dead builder's temporary file may be what leaves the store without room, and only a builder used to sweep: the
 /// exit sweeps it, finds room, and builds.
 #[test]

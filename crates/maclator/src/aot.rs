@@ -845,7 +845,15 @@ pub fn save_profile() {
         return;
     }
     let mut rebuild = Vec::new();
+    // A library unmapped (and perhaps replaced) since it was registered writes no profile and retires nothing: the
+    // entries its key would retire may be a live copy's of the same library, loaded elsewhere (they share the
+    // identity), and blocks recorded at its addresses since may be another library's. A library only unmapped loses
+    // this run's blocks for its next build, a cost in speed only.
+    let read = crate::jit::guest_reader();
     for (i, img) in imgs.iter().enumerate() {
+        if !still_there(img, &read) {
+            continue;
+        }
         let path = file_for(img, "profile");
         let mut prof = read_profile(&path);
         let before = prof.len();
@@ -883,7 +891,8 @@ pub fn save_profile() {
         return;
     }
     // A library unmapped and replaced since it was registered is not this run's to build (nor to defer: the identity's
-    // record is shared with a copy of it mapped elsewhere, which may be live).
+    // record is shared with a copy of it mapped elsewhere, which may be live). Asked again here, with a reader of its
+    // own (a reader keeps the last page it found readable): the guest's other threads run on while this one saves.
     let read = crate::jit::guest_reader();
     rebuild.retain(|(img, _)| still_there(img, &read));
     rebuild.retain(|(img, _)| wants_build(&dir, img, &me));
