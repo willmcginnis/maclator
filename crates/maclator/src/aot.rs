@@ -2346,16 +2346,28 @@ mod map_unit_tests {
         assert!(signing_forbids(None), "flags that cannot be read");
     }
 
-    /// The reader itself, on a process whose flags are known: launchd is a valid platform binary. A reader that read
-    /// nothing, or the wrong thing, would give flags without those bits (and the tests that give flags through
-    /// MCL_TEST_CS_FLAGS never reach it).
+    /// The reader itself, on a process whose flags are known: launchd is a valid platform binary; and it gives the value
+    /// whole, as a plain call gets it, for launchd and for this process. A reader that read nothing, or the wrong thing,
+    /// or kept only some bits, would fail (and the tests that give flags through MCL_TEST_CS_FLAGS never reach it).
     #[test]
     fn the_code_signing_flags_are_read_as_the_kernel_keeps_them() {
         const CS_VALID: u32 = 0x1;
         const CS_PLATFORM_BINARY: u32 = 0x400_0000;
         let fl = signing_flags_of(1);
         assert!(fl.is_some_and(|fl| fl & CS_VALID != 0 && fl & CS_PLATFORM_BINARY != 0), "launchd's flags: {fl:x?}");
-        assert!(signing_flags_of(unsafe { libc::getpid() }).is_some(), "this process's own flags can be read");
+        // The value whole, as the kernel gives it to a plain call: a reader that kept some bits and dropped others (the
+        // enforcement ones, say) would differ.
+        let raw = |pid: libc::pid_t| {
+            let mut v = [0u32; 2];
+            (unsafe { csops(pid, 0, v.as_mut_ptr() as *mut libc::c_void, 4) } == 0).then_some(v[0])
+        };
+        let me = unsafe { libc::getpid() };
+        assert_eq!(fl, raw(1), "launchd's flags, whole");
+        assert!(signing_flags_of(me).is_some(), "this process's own flags can be read");
+        assert_eq!(signing_flags_of(me), raw(me), "this process's flags, whole");
+        if std::env::var_os("MCL_TEST_CS_FLAGS").is_none() {
+            assert_eq!(own_signing_flags(), signing_flags_of(me), "the engine's own reading is the reader's");
+        }
     }
 
     #[test]
