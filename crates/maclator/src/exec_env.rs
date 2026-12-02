@@ -51,15 +51,40 @@ pub(crate) fn exec_time() -> Result<Vec<String>, NotRead> {
     let (env, apple0, apple1) = stack_slots().ok_or(NotRead::Unexpected("this process's stack arrays cannot be walked"))?;
     let area = area()?;
     let inside = |p: usize| p.checked_sub(area.base).filter(|&o| o < area.bytes.len());
-    let slots: Vec<Slot> = env
-        .iter()
-        .map(|&p| match inside(p) {
+    // A slot outside the area holds a string of this process's own (setenv's). Its name is read only where the
+    // environment as it is now still holds that very string: a slot left behind when the environment moved to the heap
+    // may hold a string freed since.
+    let live = live_strings();
+    let mut slots = Vec::with_capacity(env.len());
+    for &p in &env {
+        slots.push(match inside(p) {
             Some(o) => Slot::At(o),
-            // a string of this process's own (setenv's): its name, up to the '='
-            None => Slot::Moved(unsafe { std::ffi::CStr::from_ptr(p as *const libc::c_char) }.to_bytes().split(|&b| b == b'=').next().unwrap_or(&[]).to_vec()),
-        })
-        .collect();
+            None if live.contains(&p) => Slot::Moved(unsafe { std::ffi::CStr::from_ptr(p as *const libc::c_char) }.to_bytes().split(|&b| b == b'=').next().unwrap_or(&[]).to_vec()),
+            None => return Err(NotRead::Unexpected("an environment slot holds a string the process no longer has")),
+        });
+    }
     parse(&area.bytes, area.argc, &slots, apple0.and_then(inside), apple1.and_then(inside))
+}
+
+/// The addresses of the strings in the environment as it is now (*_NSGetEnviron(), which a setenv of a new name moves
+/// to the heap), at most MAX_SLOTS.
+fn live_strings() -> std::collections::HashSet<usize> {
+    extern "C" {
+        fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+    }
+    let mut out = std::collections::HashSet::new();
+    unsafe {
+        let e = _NSGetEnviron();
+        if e.is_null() || (*e).is_null() {
+            return out;
+        }
+        let mut p = *e;
+        while !(*p).is_null() && out.len() < MAX_SLOTS {
+            out.insert(*p as usize);
+            p = p.add(1);
+        }
+    }
+    out
 }
 
 /// Most NULL words skipped between envp's NULL and apple[0]: libc's unsetenv shifts the array it works on down in place,
@@ -712,6 +737,51 @@ mod tests {
             list.sort();
             assert_eq!(list, want, "{mode}: the exec-time environment is not what the child was started with");
         }
+    }
+
+    const STALE: &str = "exec_env::tests::a_slot_left_behind_with_a_freed_string_gives_none";
+
+    /// A start-up that sets a variable it was started with (its slot in the stack's array then holds a string of its own),
+    /// then a new one (the environment moves to the heap, the stack's array stays as it was), then the first again with a
+    /// longer value (libc reallocates the string through the new array, and frees the one the stack's slot still holds):
+    /// the slot's string is no longer the process's, so it is not read, and the old environment is used. CONTROL: the
+    /// environment did move and the stack's slot is not among its strings.
+    #[test]
+    fn a_slot_left_behind_with_a_freed_string_gives_none() {
+        if std::env::var_os("MCL_STALE_CHILD").is_some() {
+            extern "C" {
+                fn _NSGetArgc() -> *mut libc::c_int;
+                fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
+                fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+            }
+            let long = std::ffi::CString::new("y".repeat(4096)).unwrap();
+            unsafe {
+                let envp = (*_NSGetArgv()).add(*_NSGetArgc() as usize + 1);
+                libc::setenv(c"A".as_ptr(), c"2".as_ptr(), 1);
+                libc::setenv(c"MCL_NEW".as_ptr(), c"1".as_ptr(), 1);
+                libc::setenv(c"A".as_ptr(), long.as_ptr(), 1);
+                let moved = *_NSGetEnviron() != envp;
+                // A sorts before MCL_STALE_CHILD, so it is the first slot (its string is not read: it may be freed)
+                let slot_a = *envp as usize;
+                println!("MCL-STALE-CONTROL moved {moved} slot-live {}", live_strings().contains(&slot_a));
+            }
+            match exec_time() {
+                Ok(list) => println!("MCL-STALE-READ ok {}", list.len()),
+                Err(e) => println!("MCL-STALE-READ err {e:?}"),
+            }
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", STALE, "--test-threads=1", "--nocapture"])
+            .env_clear()
+            .env("A", "1")
+            .env("MCL_STALE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert_eq!(line_after(&out, "MCL-STALE-CONTROL "), Some("moved true slot-live false".into()), "CONTROL: the stack's slot was not left behind; status {:?}", out.status);
+        assert_eq!(line_after(&out, "MCL-STALE-READ "), Some(r#"err Unexpected("an environment slot holds a string the process no longer has")"#.into()));
     }
 
     const LIMIT: &str = "exec_env::tests::an_area_larger_than_one_read_returns_gives_none";
