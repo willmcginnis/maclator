@@ -23,7 +23,7 @@ use crate::jit::emit::{self, StubKind, Unit};
 use iced_x86::BlockEncoderOptions;
 use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::forksync::FMutex;
 
 const MAGIC: &[u8; 8] = b"MCLAOT04";
@@ -48,6 +48,39 @@ pub(crate) static IMAGES: FMutex<Vec<Image>> = FMutex::new(Vec::new());
 pub(crate) static SEEN: FMutex<Vec<HashSet<u64>>> = FMutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SAVED: AtomicBool = AtomicBool::new(false);
+/// How many images and blocks the last save had (`save_profile`), u64::MAX before the first.
+static SAVED_COUNTS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// An execve came back: it failed, and the process runs on, so what it runs from here belongs in its profile at its
+/// next save (the save before the exec spent the process's one save).
+pub fn exec_failed() {
+    SAVED.store(false, Ordering::SeqCst);
+}
+
+/// A save (save_profile) is under way on some thread of this process: one at a time. After a failed execve a thread
+/// may ask to save while another thread's save, and the build it may make in this process (MACLATOR_AOT_SYNC), is
+/// still under way, and an image's lock is this process's own (fcntl): it would not keep a second build of the image
+/// out.
+static SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The longest a save waits for another thread's to end before it leaves its request for the next save.
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Tests: how many times a save has looked again for another thread's to end.
+#[cfg(test)]
+static TEST_SAVE_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Ends a save: dropped on every way out of save_profile.
+struct SaveRunning;
+
+impl Drop for SaveRunning {
+    fn drop(&mut self) {
+        SAVE_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// In a fork child (forksafe.rs): a save another thread of the parent was making is not under way here.
+pub(crate) fn reset_in_child() {
+    SAVE_RUNNING.store(false, Ordering::SeqCst);
+}
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
@@ -772,13 +805,39 @@ pub fn save_profile() {
     if !ENABLED.load(Ordering::Relaxed) || SAVED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // What this thread ran is published first, for whichever thread's save writes it.
+    flush_pending();
+    // Another thread's save is under way: wait for it to end, then save what this thread ran (the execve or exit this
+    // save comes before may be the process's last chance). After SAVE_WAIT (a build in this process, MACLATOR_AOT_SYNC,
+    // can take longer) the request is left for the next save.
+    let until = std::time::Instant::now() + SAVE_WAIT;
+    while SAVE_RUNNING.swap(true, Ordering::SeqCst) {
+        if std::time::Instant::now() >= until {
+            SAVED.store(false, Ordering::SeqCst);
+            return;
+        }
+        #[cfg(test)]
+        {
+            TEST_SAVE_WAITS.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _running = SaveRunning;
     // A sandboxed process writes nothing to the store, and so reads no profile and builds nothing, as Rosetta's
     // translations are made by a service of their own and never by the sandboxed program.
     if crate::sandboxcheck::sandboxed() {
         crate::sandboxcheck::note_left_alone("not saving translations");
         return;
     }
-    flush_pending();
+    // Images only join the list and blocks only join their sets: the same counts as at the last save mean nothing new
+    // since (a save again after a failed execve, as in a PATH search), and nothing to write. Counted before anything is
+    // copied.
+    let n_imgs = IMAGES.lock().unwrap().len() as u64;
+    let n_blocks = SEEN.lock().unwrap().iter().map(|s| s.len() as u64).sum::<u64>();
+    let counts = (n_imgs << 40) | n_blocks.min((1 << 40) - 1);
+    if SAVED_COUNTS.swap(counts, Ordering::SeqCst) == counts {
+        return;
+    }
     let imgs = IMAGES.lock().unwrap().clone();
     let seen = SEEN.lock().unwrap().clone();
     let dir = cache_dir();

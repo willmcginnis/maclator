@@ -2499,6 +2499,10 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // crash waits only for the exec or spawn itself.
             let _start = crate::engine::child_start();
             let r = crate::spawn::exec_like(n, &args);
+            if n == SYS_EXECVE {
+                // An execve that comes back failed, and the program runs on.
+                crate::aot::exec_failed();
+            }
             set_res(cpu, r);
         }
         374 | 375 => {

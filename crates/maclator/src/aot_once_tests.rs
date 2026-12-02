@@ -39,6 +39,17 @@ pub(super) fn build_hook(img: &Image, what: &str) {
         if let Some(ms) = std::env::var("MCL_TEST_BUILD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
         }
+        // MCL_TEST_BUILD_HOLD_FILE: the first build this process starts waits until that file exists (at most 30 s);
+        // any later one goes ahead.
+        static HELD_ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(release) = std::env::var_os("MCL_TEST_BUILD_HOLD_FILE") {
+            if !HELD_ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let until = Instant::now() + Duration::from_secs(30);
+                while !std::path::Path::new(&release).exists() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 }
 
@@ -129,6 +140,104 @@ fn key_of(tag: u8) -> String {
 /// has, run block MCL_ONCE_BLOCK, save. With MCL_ONCE_HOLD, it first takes a flock on that file and keeps it open, as a
 /// daemon holds its single-instance lock.
 fn exit_in_child() {
+    // MCL_ONCE_EXEC_FAIL: three execve calls that fail, as the guest makes them (an SVC), with the program running on
+    // between them: a new block before the second, none before the third. Writes to the file it names the profile's
+    // blocks after the second, and whether the third, with nothing new, wrote a profile.
+    if let Ok(report) = std::env::var("MCL_ONCE_EXEC_FAIL") {
+        let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
+        let (start, end) = map_code(CODE_AT);
+        register_main(&path_of(tag), uuid(tag), start, end, vec![start]);
+        let profile = cache_dir().join(format!("{}.profile", key_of(tag)));
+        let missing = std::ffi::CString::new(cache_dir().join("no-such-program").to_str().unwrap()).unwrap();
+        let argv = [missing.as_ptr() as u64, 0u64];
+        let envp = [0u64];
+        let execve = || {
+            let mut cpu = maclator_core::cpu::Cpu::new();
+            cpu.x[16] = 59;
+            cpu.x[0] = missing.as_ptr() as u64;
+            cpu.x[1] = argv.as_ptr() as u64;
+            cpu.x[2] = envp.as_ptr() as u64;
+            crate::syscalls::handle_svc(&mut cpu);
+            assert!(cpu.cf != 0, "the execve failed");
+        };
+        note_translated(start);
+        execve();
+        note_translated(start + 4);
+        execve();
+        let second: Vec<u64> = read_profile(&profile).into_iter().collect();
+        std::fs::remove_file(&profile).unwrap();
+        execve();
+        std::fs::write(report, format!("blocks {second:x?} third-wrote {}", profile.exists())).unwrap();
+        return;
+    }
+    // MCL_ONCE_SAVE_RACE: a save on another thread that builds in this process (MACLATOR_AOT_SYNC), its build held until
+    // the file MCL_TEST_BUILD_HOLD_FILE names exists. Meanwhile, on this thread: a guest fork (this process's one save is
+    // spent, so the fork's own save returns at once) whose child, after a failed execve, runs a block of its own and saves
+    // into the store MCL_ONCE_CHILD_STORE names, and says whether its block reached that store's profile; then a failed
+    // execve, a new block, and the guest's exit, whose save meets the other thread's still under way. A thread here lets
+    // the held build go once a save has waited for it (or after 20 s) and says whether one did. The exit ends this
+    // process: what it saved is read from outside.
+    if std::env::var_os("MCL_ONCE_SAVE_RACE").is_some() {
+        let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
+        let (start, end) = map_code(CODE_AT);
+        register_main(&path_of(tag), uuid(tag), start, end, vec![start]);
+        let log = std::path::PathBuf::from(std::env::var_os("MCL_TEST_BUILD_LOG").unwrap());
+        let release = std::path::PathBuf::from(std::env::var_os("MCL_TEST_BUILD_HOLD_FILE").unwrap());
+        let child_store = std::path::PathBuf::from(std::env::var_os("MCL_ONCE_CHILD_STORE").unwrap());
+        let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.starts_with("start ")).count();
+        let missing = std::ffi::CString::new(cache_dir().join("no-such-program").to_str().unwrap()).unwrap();
+        let argv = [missing.as_ptr() as u64, 0u64];
+        let envp = [0u64];
+        let execve = || {
+            let mut cpu = maclator_core::cpu::Cpu::new();
+            cpu.x[16] = 59;
+            cpu.x[0] = missing.as_ptr() as u64;
+            cpu.x[1] = argv.as_ptr() as u64;
+            cpu.x[2] = envp.as_ptr() as u64;
+            crate::syscalls::handle_svc(&mut cpu);
+            assert!(cpu.cf != 0, "the execve failed");
+        };
+        note_translated(start);
+        let _saver = std::thread::spawn(save_profile);
+        let until = Instant::now() + Duration::from_secs(20);
+        while starts() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(starts(), 1, "the other thread's save began its build");
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 2; // SYS_FORK
+        crate::syscalls::handle_svc(&mut cpu);
+        if cpu.x[1] == 1 {
+            // The fork child has one thread: setting its environment races nothing.
+            std::env::set_var("MACLATOR_CACHE", &child_store);
+            std::env::set_var("MACLATOR_NO_AOT_BUILD", "1");
+            execve();
+            note_translated(start + 8);
+            save_profile();
+            let wrote = read_profile(&child_store.join(format!("{}.profile", key_of(tag)))).contains(&(start + 8));
+            let _ = std::fs::write(child_store.join("child-saved"), wrote.to_string());
+            unsafe { libc::_exit(0) };
+        }
+        assert!(cpu.cf == 0, "the fork");
+        let mut st = 0;
+        unsafe { libc::waitpid(cpu.x[0] as libc::pid_t, &mut st, 0) };
+        let waited_file = cache_dir().join("a-save-waited");
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while TEST_SAVE_WAITS.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = std::fs::write(&waited_file, (TEST_SAVE_WAITS.load(Ordering::SeqCst) > 0).to_string());
+            let _ = std::fs::write(&release, "");
+        });
+        execve();
+        note_translated(start + 4);
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 1; // SYS_EXIT
+        cpu.x[0] = 0;
+        crate::syscalls::handle_svc(&mut cpu);
+        panic!("the guest's exit came back");
+    }
     if let Ok(tag) = std::env::var("MCL_ONCE_LIB") {
         // A library: registered as dyld's mapping registers it, run, and (MCL_ONCE_REPLACE) another library mapped over
         // its addresses before the exit: its header now names that one.
@@ -768,4 +877,39 @@ fn a_build_in_the_exiting_process_holds_nothing_across_its_exec() {
     assert_eq!(by(&key_of(46)), vec![pid], "builds of the image built before the exec (and loaded after it): {:?}", r.builds());
     assert_eq!(by(&image_key("main", &uuid(47), &path_of(47), CODE_AT_SLID)), vec![pid], "builds of the exec'd program's own image: {:?}", r.builds());
     assert_eq!(r.count("forked"), 0, "nothing forked in-process builds");
+}
+
+/// An execve that fails, and the program runs on: what it runs afterwards still reaches the profile at its next save
+/// (the save before the exec spent the process's one save), and a save with nothing new since the last writes nothing
+/// (the failed tries of a PATH search).
+#[test]
+fn a_failed_exec_leaves_the_profile_to_the_next_save() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_failed_exec_leaves_the_profile_to_the_next_save", "execfail");
+    let report = r.dir.join("exec-fail.txt");
+    r.exit(48, 0, &[("MCL_ONCE_EXEC_FAIL", report.to_str().unwrap()), ("MACLATOR_NO_AOT_BUILD", "1")]);
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(text, format!("blocks {:x?} third-wrote false", vec![CODE_AT, CODE_AT + 4]), "after the second failed exec, and the third");
+}
+
+/// One save at a time: after a failed execve a thread may ask to save while another thread's save is still building in
+/// this process (MACLATOR_AOT_SYNC), where the image's lock, this process's own, would not keep a second build of the
+/// image out. That save waits for the other to end, then writes what its thread ran, before the guest's exit ends the
+/// process; and a fork child, where the parent's save is not under way, saves.
+#[test]
+fn a_save_asked_for_while_another_thread_saves_waits_for_the_next() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_save_asked_for_while_another_thread_saves_waits_for_the_next", "saverace");
+    let child_store = r.dir.join("child-store");
+    std::fs::create_dir_all(&child_store).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&child_store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let release = r.dir.join("release-build");
+    r.exit(49, 0, &[("MCL_ONCE_SAVE_RACE", "1"), ("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BUILD_HOLD_FILE", release.to_str().unwrap()), ("MCL_ONCE_CHILD_STORE", child_store.to_str().unwrap())]);
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_else(|_| "no-file".into());
+    assert_eq!(read(r.cache().join("a-save-waited")), "true", "control: the exit's save met the other thread's under way");
+    assert_eq!(r.count("start"), 1, "builds begun: {:?}", r.builds());
+    let blocks: Vec<u64> = read_profile(&r.cache().join(format!("{}.profile", key_of(49)))).into_iter().collect();
+    assert_eq!(blocks, vec![CODE_AT, CODE_AT + 4], "the profile after the exit: the block run after the failed execve");
+    assert_eq!(read(child_store.join("child-saved")), "true", "the fork child's save");
 }

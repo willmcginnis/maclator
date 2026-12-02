@@ -137,11 +137,12 @@ fn restore_signals(old: &libc::sigset_t) {
 
 /// In the fork child, with every lock fresh: drop state that names threads or kernel objects
 /// the child does not have (workq's idle workers, manager slot, workloops, kqueues and the forking
-/// thread's own bindings; the CPU registry; the dump thread; the live-thread count).
+/// thread's own bindings; the CPU registry; the dump thread; the live-thread count; a save another thread was making).
 fn reset_in_child() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     crate::workq::reset_in_child();
     crate::engine::reset_in_child();
+    crate::aot::reset_in_child();
     crate::threads::LIVE_THREADS.store(1, std::sync::atomic::Ordering::SeqCst);
 }
 
