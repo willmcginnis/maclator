@@ -417,21 +417,15 @@ fn main() {
         eprintln!("[maclator] commpage {} at {:#x}", if cp.in_place { "in place" } else { "redirected" }, cp.base);
     }
     // The kernel's executable_cdhash= and executable_boothash= for the program, when the kernel started this process
-    // as the file the guest runs and its runtime handed them on (apple_strings.rs); the loader gives them only to the
-    // slice whose signature has that CDHash. Otherwise none.
-    let code_signing = apple_strings::for_guest(&own_apple, spawn::kernel_started(kernel_route, &exe));
-    let (loaded, mut cpu) = match loader::load(&exe, &dyld, &args, &envp, code_signing.as_deref().unwrap_or(&[])) {
+    // as the file the guest runs and its runtime handed them on; the loader gives them only to the slice whose
+    // signature has that CDHash, and says what became of them (loader::load_program, apple_strings.rs). Otherwise none.
+    let (loaded, mut cpu) = match loader::load_program(&exe, &dyld, &args, &envp, &own_apple, spawn::kernel_started(kernel_route, &exe)) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("maclator: {e}");
             std::process::exit(1);
         }
     };
-    // Said under the trace, and without it when strings the runtime handed on were refused (apple_strings::outcome).
-    let (given, always) = apple_strings::outcome(&code_signing, &loaded.code_signing);
-    if always || syscalls::TRACE.load(Ordering::Relaxed) {
-        eprintln!("[maclator] the kernel's code-signing strings for the guest: {given}");
-    }
     let (lo, hi) = loaded.main.macho.vm_range();
     symbols::add_image(lo.wrapping_add(loaded.main.slide), hi.wrapping_add(loaded.main.slide), exe.rsplit('/').next().unwrap_or(&exe));
     let (lo, hi) = loaded.dyld.macho.vm_range();

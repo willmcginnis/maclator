@@ -204,6 +204,21 @@ fn file_ids(path: &str) -> (u64, u64) {
     (st.st_dev as u64, st.st_ino)
 }
 
+/// Load the program as main does: with the kernel's executable_cdhash= and executable_boothash= when this process's own
+/// apple list `own` holds them handed on by the kernel's runtime and `kernel_started_it` (the kernel started this process
+/// as `exe`): apple_strings::for_guest picks them, load gives them only to the image whose signature has that CDHash, and
+/// what became of them is said on stderr under the trace, and without it when strings handed on were refused
+/// (apple_strings::outcome).
+pub fn load_program(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], own: &[String], kernel_started_it: bool) -> std::io::Result<(Loaded, Box<Cpu>)> {
+    let asked = crate::apple_strings::for_guest(own, kernel_started_it);
+    let (loaded, cpu) = load(exe, dyld_path, argv, envp, asked.as_deref().unwrap_or(&[]))?;
+    let (given, always) = crate::apple_strings::outcome(&asked, &loaded.code_signing);
+    if always || crate::syscalls::TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[maclator] the kernel's code-signing strings for the guest: {given}");
+    }
+    Ok((loaded, cpu))
+}
+
 /// Map `exe` and `dyld_path` and build the guest's first stack: argv, envp and the apple[] strings. `code_signing` is
 /// the kernel's executable_cdhash= and executable_boothash= for the program when the translator has them, or nothing;
 /// they go where the kernel puts them, after dyld_file=, and only if the code signature of the main image as mapped has
@@ -481,22 +496,24 @@ mod code_signing_tests {
         crate::apple_strings::kernel_cdhash(&all[start..start + len as usize]).expect("the guest's signature parses")
     }
 
-    /// In a child of the test binary (MCL_APPLE_GUEST set): load the guest program as main does, with the two strings
-    /// for its own slice (MCL_APPLE_CASE "with"), none ("without"), or a CDHash that is not its slice's ("wrongcd"),
-    /// print the guest's apple[] names from the stack it starts on and what the loader decided, then run it to its end
-    /// (the guest's exit ends this process); "wrongcd" exits 0 before running it.
+    /// In a child of the test binary (MCL_APPLE_GUEST set): load the guest program as main does (load_program, as for a
+    /// process the kernel started as the program), with this process's apple list as the kernel's runtime would hand it
+    /// on: the two strings for the guest's own slice (MCL_APPLE_CASE "with"), none ("without"), or with a CDHash that is
+    /// not its slice's ("wrongcd"); print the guest's apple[] names from the stack it starts on and what the loader
+    /// decided, then run it to its end (the guest's exit ends this process); "wrongcd" exits 0 before running it.
     fn run_guest_in_child(guest: &str, case: &str) -> ! {
         crate::memlimit::init();
         crate::aot::set_enabled(false);
-        let strings = match case {
-            "with" => v(&[&format!("executable_cdhash={}", loaded_slice_cdhash(guest)), &format!("executable_boothash={BH}")]),
-            "wrongcd" => v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")]),
-            _ => Vec::new(),
+        let fwd = crate::apple_strings::FORWARDED;
+        let own = match case {
+            "with" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={}", loaded_slice_cdhash(guest)), &format!("{fwd}executable_boothash={BH}")]),
+            "wrongcd" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={CD}"), &format!("{fwd}executable_boothash={BH}")]),
+            _ => v(&["executable_path=/x/maclator"]),
         };
         let _cp = crate::commpage::CommPage::install();
         let argv = v(&[guest]);
         let envp: Vec<String> = Vec::new();
-        let (loaded, mut cpu) = crate::loader::load(guest, "/usr/lib/dyld", &argv, &envp, &strings).expect("load the guest");
+        let (loaded, mut cpu) = crate::loader::load_program(guest, "/usr/lib/dyld", &argv, &envp, &own, true).expect("load the guest");
         // The stack: mach header, argc, argv..., 0, envp..., 0, apple..., 0.
         let names: Vec<String> = unsafe {
             let mut p = loaded.sp as *const u64;
@@ -531,10 +548,11 @@ mod code_signing_tests {
     }
 
     /// End to end, as far as a host without a foreign-architecture exec allows: the program the guest runs is a copy of
-    /// /usr/bin/true under a name libmalloc counts as security critical (wifip2pd), and the translator is given the
-    /// strings the kernel's runtime would hand on, with the CDHash of the slice it runs. With them the guest's libmalloc
-    /// starts and true exits 0; with a CDHash that is not its slice's the loader gives it neither; a copy under another
-    /// name starts without them (the guest harness works). That the strings are NEEDED (the critical name without them:
+    /// /usr/bin/true under a name libmalloc counts as security critical (wifip2pd), and the translator's own apple list
+    /// holds the strings the kernel's runtime would hand on, with the CDHash of the slice it runs, read as main reads them
+    /// (load_program). With them the guest's libmalloc starts and true exits 0; with a CDHash that is not its slice's the
+    /// loader gives it neither and says so on stderr without the trace; a copy under another name starts without them
+    /// (the guest harness works), with the apple list as it was before the strings existed. That the strings are NEEDED (the critical name without them:
     /// libmalloc's trap, the process ending by SIGTRAP) is shown by the must-fail control, which runs only
     /// with MCL_APPLE_FAILING_CONTROL=1 since each run may leave a crash report on the host: this
     /// default run alone does not show it.
@@ -573,6 +591,10 @@ mod code_signing_tests {
         let plain_names = line(&plain, "MCL-APPLE ");
         assert!(plain_names.starts_with("executable_path "), "CONTROL: the child's apple[] line was not read: {plain_names:?}");
         assert!(!plain_names.contains("executable_boothash") && !plain_names.contains("executable_cdhash"), "a guest given nothing got a code-signing string: {plain_names}");
+        const BEFORE: &str = "executable_path ptr_munge main_stack executable_file dyld_file stack_guard malloc_entropy arm64e_abi th_port";
+        assert_eq!(plain_names, BEFORE, "a guest given nothing has another apple list than before the strings existed");
+        let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("the kernel's code-signing strings for the guest")).map(str::to_string).collect::<Vec<_>>();
+        assert!(said(&plain).is_empty(), "an ordinary none was said without the trace: {:?}", said(&plain));
 
         let with = run("wifip2pd", "with");
         let names = line(&with, "MCL-APPLE ");
@@ -582,6 +604,8 @@ mod code_signing_tests {
                 "the strings are not where the kernel puts them (after dyld_file=): {names}");
         assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={} executable_boothash={BH}", loaded_slice_cdhash(d.join("wifip2pd").to_str().unwrap())), "the values changed on the way");
         assert_eq!(line(&with, "MCL-APPLE-LOADER "), "Ok(())", "the loader's decision");
+        assert_eq!(names, BEFORE.replace("dyld_file", "dyld_file executable_cdhash executable_boothash"), "the apple list with the strings");
+        assert!(said(&with).is_empty(), "strings handed on were said without the trace: {:?}", said(&with));
 
         let wrong = run("wifip2pd", "wrongcd");
         assert_eq!(wrong.status.code(), Some(0), "wifip2pd with another CDHash: {}", say(&wrong));
@@ -589,6 +613,10 @@ mod code_signing_tests {
         assert!(wrong_names.starts_with("executable_path ") && !wrong_names.contains("executable_cdhash") && !wrong_names.contains("executable_boothash"),
                 "strings for another image reached the guest: {wrong_names:?}");
         assert!(line(&wrong, "MCL-APPLE-LOADER ").contains("not the one the kernel hashed"), "the loader's reason: {}", line(&wrong, "MCL-APPLE-LOADER "));
+        assert_eq!(wrong_names, BEFORE, "a guest refused the strings has another apple list than before the strings existed");
+        let refused = said(&wrong);
+        assert!(refused.len() == 1 && refused[0].contains("none (the image the guest runs is not the one the kernel hashed"),
+                "a refusal of strings handed on was not said, once, without the trace: {refused:?}");
 
         if std::env::var("MCL_APPLE_FAILING_CONTROL").as_deref() == Ok("1") {
             let without = run("wifip2pd", "without");
