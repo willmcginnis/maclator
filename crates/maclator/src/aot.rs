@@ -737,6 +737,8 @@ fn map_code(f: &std::fs::File, off: usize, len: usize) -> Result<u64, NotMapped>
     #[cfg(test)]
     map_tests::note_map_attempt();
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, f.as_raw_fd(), off as libc::off_t) };
+    #[cfg(test)]
+    let p = map_tests::fail_mapping_for_tests(p, len);
     if p == libc::MAP_FAILED {
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if e == libc::EPERM || e == libc::EACCES {

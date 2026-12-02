@@ -33,6 +33,17 @@ pub(super) fn after_checks(path: &std::path::Path) {
     }
 }
 
+/// Called by `map_code` after its mmap: with MCL_TEST_MMAP_ERRNO=<n> the mapping is undone and map_code sees mmap fail
+/// with errno n, so a test can drive any errno through the code that reads it.
+pub(super) fn fail_mapping_for_tests(p: *mut libc::c_void, len: usize) -> *mut libc::c_void {
+    let Some(e) = std::env::var("MCL_TEST_MMAP_ERRNO").ok().and_then(|v| v.parse::<i32>().ok()) else { return p };
+    if p != libc::MAP_FAILED {
+        unsafe { libc::munmap(p, len) };
+    }
+    unsafe { *libc::__error() = e };
+    libc::MAP_FAILED
+}
+
 /// Reads of a file's attributes by `quarantined` in this process (a load counts its own and reports them).
 static XATTR_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -297,7 +308,7 @@ impl MapRun {
             "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD", "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MACLATOR_AOT_MAP",
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
-            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS",
+            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO",
         ] {
             c.env_remove(k);
         }
@@ -491,6 +502,22 @@ fn a_refused_mapping_falls_back_to_a_copy() {
     assert!(num(&r, "registered") >= 1 && num(&r, "registered2") >= 1, "both translations are loaded: {r:?}");
     assert_ne!(get(&r, "region_file"), aot, "the refused translation is copied: {r:?}");
     assert_eq!((num(&r, "x0"), num(&r, "x0_2")), (42, 42), "both copied blocks run: {r:?}");
+}
+
+/// A mapping that fails for a reason other than policy (EINVAL, made by a test hook) is copied, and the next image's
+/// mapping is still tried; one refused by policy (EACCES, the same hook) is copied and stops later mappings.
+#[test]
+fn only_a_refusal_by_policy_stops_later_mappings() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::only_a_refusal_by_policy_stops_later_mappings", "transient");
+    run.build(13, SMALL_AT, false);
+    run.build(14, SMALL_AT_2, false);
+    for (errno, attempts, why) in [("22", 2, "copied: the mapping was refused (errno 22)"), ("13", 1, "copied: an earlier mapping was refused")] {
+        let r = run.load(13, SMALL_AT, false, &[MAP_ON, ("MCL_MAP_TAG2", "14"), ("MCL_TEST_MMAP_ERRNO", errno)]);
+        assert_eq!(num(&r, "attempts"), attempts, "errno {errno}: mappings tried: {r:?}");
+        assert_eq!((num(&r, "x0"), num(&r, "x0_2")), (42, 42), "errno {errno}: both copied blocks run: {r:?}");
+        assert!(get(&r, "stderr").contains(why), "errno {errno}: {r:?}");
+    }
 }
 
 /// A sandbox that does not allow mapping the file executable is asked first, so nothing is mapped (and the sandbox logs no
