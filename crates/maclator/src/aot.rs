@@ -543,7 +543,7 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
 //    CS_FORCED_LV), or cannot be read: a translation is not signed, and an unsigned page run under enforcement is a
 //    code-signing violation the process may be killed for, at the first page it runs, after the mapping has succeeded;
 //  * the file carries a quarantine or provenance attribute, which can make macOS assess the file when it is mapped
-//    executable (Gatekeeper's "could not verify" dialog);
+//    executable (Gatekeeper's "could not verify" dialog), or whether it carries one cannot be read;
 //  * its sandbox does not allow `file-map-executable` on the file (asked without a report, as reads are; the sandbox
 //    resolves the path itself, so /tmp and /private/tmp are one);
 //  * the mapping is refused (any error from mmap). A refusal by policy (EPERM, EACCES) is not tried again in this process,
@@ -568,6 +568,8 @@ pub(crate) enum NotMapped {
     Signing(Option<u32>),
     /// A quarantine or provenance attribute on the file.
     Quarantined,
+    /// Whether the file carries one could not be read (this errno).
+    Attributes(i32),
     /// The process's sandbox does not allow mapping the file executable.
     Sandbox,
     /// mmap failed with this errno.
@@ -584,6 +586,7 @@ impl std::fmt::Display for Loaded {
             Loaded::Copied(NotMapped::Signing(Some(fl))) => write!(f, "copied: code signing is enforced here (flags {fl:#x})"),
             Loaded::Copied(NotMapped::Signing(None)) => write!(f, "copied: the code-signing flags could not be read"),
             Loaded::Copied(NotMapped::Quarantined) => write!(f, "copied: the file carries a quarantine or provenance attribute"),
+            Loaded::Copied(NotMapped::Attributes(e)) => write!(f, "copied: its attributes could not be read (errno {e})"),
             Loaded::Copied(NotMapped::Sandbox) => write!(f, "copied: the sandbox does not allow mapping it executable"),
             Loaded::Copied(NotMapped::Refused(e)) => write!(f, "copied: the mapping was refused (errno {e})"),
             Loaded::Copied(NotMapped::RefusedEarlier) => write!(f, "copied: an earlier mapping was refused"),
@@ -619,22 +622,32 @@ fn own_signing_flags() -> Option<u32> {
     (unsafe { csops(libc::getpid(), 0, &mut fl as *mut u32 as *mut libc::c_void, 4) } == 0).then_some(fl)
 }
 
-/// Whether the open file `f` carries an attribute that can make macOS assess it when it is mapped executable.
-fn quarantined(f: &std::fs::File) -> bool {
-    use std::os::unix::io::AsRawFd;
-    [c"com.apple.quarantine", c"com.apple.provenance"]
-        .iter()
-        .any(|name| unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0)
+/// Whether the open file `fd` carries an attribute that can make macOS assess it when it is mapped executable; Err(errno)
+/// when that cannot be read (an error other than "no such attribute": a sandbox that refuses reading attributes, say).
+fn quarantined(fd: libc::c_int) -> Result<bool, i32> {
+    for name in [c"com.apple.quarantine", c"com.apple.provenance"] {
+        if (unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) }) >= 0 {
+            return Ok(true);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOATTR) => {}
+            e => return Err(e.unwrap_or(0)),
+        }
+    }
+    Ok(false)
 }
 
-/// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined, and
-/// (asked last, only when everything else allows it) whether the sandbox allows it; else why it is copied instead.
-fn decide(flags: Option<u32>, quarantined: bool, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
+/// None: a translation may be mapped, given this process's code-signing flags, whether the file is quarantined (or the
+/// errno that kept it from being read), and (asked last, only when everything else allows it) whether the sandbox allows
+/// it; else why it is copied instead.
+fn decide(flags: Option<u32>, quarantined: Result<bool, i32>, sandbox_allows: impl FnOnce() -> bool) -> Option<NotMapped> {
     if signing_forbids(flags) {
         return Some(NotMapped::Signing(flags));
     }
-    if quarantined {
-        return Some(NotMapped::Quarantined);
+    match quarantined {
+        Ok(true) => return Some(NotMapped::Quarantined),
+        Err(e) => return Some(NotMapped::Attributes(e)),
+        Ok(false) => {}
     }
     if !sandbox_allows() {
         return Some(NotMapped::Sandbox);
@@ -645,6 +658,7 @@ fn decide(flags: Option<u32>, quarantined: bool, sandbox_allows: impl FnOnce() -
 /// None: the translation in `f` (opened at `path`) may be mapped; else why it is copied instead. Mapping off, or a refusal
 /// by policy earlier in this process, answers before anything is asked.
 fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
+    use std::os::unix::io::AsRawFd;
     if !map_wanted() {
         return Some(NotMapped::Off);
     }
@@ -655,7 +669,8 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     let ask = std::env::var_os("MCL_TEST_NO_MAP_PRECHECK").is_none();
     #[cfg(not(test))]
     let ask = true;
-    decide(own_signing_flags(), quarantined(f), || !ask || crate::sandboxcheck::may_map_executable(path))
+    let fd = f.as_raw_fd();
+    decide(own_signing_flags(), quarantined(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.
@@ -2247,6 +2262,7 @@ mod map_tests;
 #[cfg(test)]
 mod map_unit_tests {
     use super::*;
+    use std::os::unix::io::AsRawFd;
 
     /// fstyp's code-signing flags as read for it running translated (VALID, RESTRICT, ENTITLEMENTS_VALIDATED, RUNTIME,
     /// NO_UNTRUSTED_HELPERS, PLATFORM_BINARY, SIGNED): no enforcement and no library validation.
@@ -2269,26 +2285,27 @@ mod map_unit_tests {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(Some(FSTYP), false, yes), None, "everything allows it");
+        assert_eq!(decide(Some(FSTYP), Ok(false), yes), None, "everything allows it");
         assert_eq!(asked.get(), 1, "the sandbox is asked when everything else allows it");
         let no = || {
             asked.set(asked.get() + 1);
             false
         };
-        assert_eq!(decide(Some(FSTYP), false, no), Some(NotMapped::Sandbox));
+        assert_eq!(decide(Some(FSTYP), Ok(false), no), Some(NotMapped::Sandbox));
         asked.set(0);
         let count = || {
             asked.set(asked.get() + 1);
             true
         };
-        assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), false, count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
-        assert_eq!(decide(None, false, count), Some(NotMapped::Signing(None)));
-        assert_eq!(decide(Some(FSTYP), true, count), Some(NotMapped::Quarantined));
+        assert_eq!(decide(Some(FSTYP | CS_ENFORCEMENT), Ok(false), count), Some(NotMapped::Signing(Some(FSTYP | CS_ENFORCEMENT))));
+        assert_eq!(decide(None, Ok(false), count), Some(NotMapped::Signing(None)));
+        assert_eq!(decide(Some(FSTYP), Ok(true), count), Some(NotMapped::Quarantined));
+        assert_eq!(decide(Some(FSTYP), Err(libc::EPERM), count), Some(NotMapped::Attributes(libc::EPERM)));
         assert_eq!(asked.get(), 0, "the sandbox is not asked when something else already refuses");
     }
 
-    /// Without mapping it: a file with a quarantine or a provenance attribute is found to carry it; the control, the same
-    /// file without, is not.
+    /// Without mapping it: a file with a quarantine or a provenance attribute is found to carry it, and attributes that
+    /// cannot be read give their errno; the control, the same file without, carries none.
     #[test]
     fn a_quarantine_or_provenance_attribute_is_found() {
         let d = std::env::temp_dir().join(format!("mcl-map-xattr-{}", std::process::id()));
@@ -2298,14 +2315,15 @@ mod map_unit_tests {
         std::fs::write(&p, b"not a translation").unwrap();
         let f = std::fs::File::open(&p).unwrap();
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
-        assert!(!quarantined(&f), "control: no attribute");
+        assert_eq!(quarantined(f.as_raw_fd()), Ok(false), "control: no attribute");
         for name in [c"com.apple.quarantine", c"com.apple.provenance"] {
             let v = b"0081;00000000;mcl-test;";
             assert_eq!(unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), v.as_ptr() as *const libc::c_void, v.len(), 0, 0) }, 0, "set {name:?}");
-            assert!(quarantined(&f), "{name:?} is found");
+            assert_eq!(quarantined(f.as_raw_fd()), Ok(true), "{name:?} is found");
             assert_eq!(unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), 0) }, 0, "remove {name:?}");
-            assert!(!quarantined(&f), "control: {name:?} removed");
+            assert_eq!(quarantined(f.as_raw_fd()), Ok(false), "control: {name:?} removed");
         }
+        assert_eq!(quarantined(-1), Err(libc::EBADF), "attributes that cannot be read are a reason to copy, with their errno");
         let _ = std::fs::remove_dir_all(&d);
     }
 
