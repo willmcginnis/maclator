@@ -658,6 +658,8 @@ fn a_translation_is_mapped_from_the_descriptor_its_checks_read() {
         assert!(!swap.exists(), "{what}: the replacement was published between the checks and the load: {r:?}");
         assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "{what}: the checked translation runs, not the replacement: {r:?}");
         assert_eq!(num(&r, "attempts"), if what == "mapped" { 1 } else { 0 }, "{what}: {r:?}");
+        // How it was loaded, as the load line says: a mapping that failed and fell back to the copy is no answer here.
+        assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: its load line: {r:?}");
         std::fs::write(&p, &sound).unwrap();
     }
 }
