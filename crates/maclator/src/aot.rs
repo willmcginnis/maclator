@@ -475,6 +475,12 @@ pub fn ensure_loaded() {
                     eprintln!("[maclator] aot: loaded {n} blocks for {} (file {}.aot) in {:.1} ms, {how}", img.name, img.key, begun.elapsed().as_secs_f64() * 1000.0);
                 }
             }
+            // A translation that could not be read is said, not passed over in silence (a missing one is the usual case).
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                if std::env::var_os("MACLATOR_TRACE").is_some() || std::env::var_os("MACLATOR_STATS").is_some() {
+                    eprintln!("[maclator] aot: could not load the translation for {} (file {}.aot): {e}", img.name, img.key);
+                }
+            }
             _ => {}
         }
     }
@@ -555,7 +561,7 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
     let own = crate::syscalls::own_descriptor_section();
     // Every check below is made on the file as opened here, and the code is mapped from this same descriptor, so what is
     // mapped is the file that was checked.
-    let Some((mut f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
+    let Some((f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
     #[cfg(test)]
     map_tests::after_checks(path);
     let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
@@ -563,13 +569,7 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
         Ok(base) => (base, Loaded::Mapped),
         Err(why) => {
             // Copy the code into the JIT code cache (with mapping off, and whenever it is not allowed or refused).
-            let cc = crate::jit::code_cache();
-            let base = cc.alloc(code_len as u64);
-            use std::io::Seek;
-            f.seek(std::io::SeekFrom::Start(code_off as u64))?;
-            let dst = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, code_len) };
-            f.read_exact(dst)?;
-            (base, Loaded::Copied(why))
+            (copy_code(&f, code_off, code_len)?, Loaded::Copied(why))
         }
     };
     drop(f);
@@ -774,6 +774,25 @@ fn why_not_map(f: &std::fs::File, path: &std::path::Path) -> Option<NotMapped> {
     // reason.
     let attrs = if !ask || crate::sandboxcheck::may_read_xattr(path) { quarantined(fd) } else { Err(NotMapped::AttributesForbidden) };
     decide(own_signing_flags(), attrs, volume_flags(fd), || !ask || crate::sandboxcheck::may_map_executable(path))
+}
+
+/// Copy `len` bytes of `f` at `off` into the JIT code cache: their address there. They are read into a buffer and stored
+/// from it, as the JIT stores the code it makes, never read(2) into the cache: under Rosetta 2, read(2) into a page of the
+/// cache whose code has run fails with EFAULT, and the cache's space is handed out contiguously, so a copy may begin in
+/// the page where code that has run ends.
+fn copy_code(f: &std::fs::File, off: usize, len: usize) -> std::io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    const CHUNK: usize = 1 << 20;
+    let base = crate::jit::code_cache().alloc(len as u64);
+    let mut buf = vec![0u8; len.min(CHUNK)];
+    let mut done = 0;
+    while done < len {
+        let k = (len - done).min(CHUNK);
+        f.read_exact_at(&mut buf[..k], (off + done) as u64)?;
+        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), (base + done as u64) as *mut u8, k) };
+        done += k;
+    }
+    Ok(base)
 }
 
 /// Map `len` bytes of `f` at `off` (a multiple of CODE_ALIGN) read and execute, private: the address, or why not.

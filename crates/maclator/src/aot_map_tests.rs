@@ -247,6 +247,14 @@ fn load_in_child() {
     }
     let file = cache_dir().join(format!("{}.aot", key_of(tag, at)));
     let (n, code_len, code_off, index) = file_layout(&file);
+    // MCL_MAP_RUN_IN_CACHE_FIRST: code run in the code cache before the load, at its start, so a copy made next begins
+    // in a page whose code has run.
+    if std::env::var_os("MCL_MAP_RUN_IN_CACHE_FIRST").is_some() {
+        let p = crate::jit::code_cache().alloc(1);
+        unsafe { (p as *mut u8).write(0xc3) }; // ret
+        let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
+        ret();
+    }
     let fp0 = footprint();
     ensure_loaded();
     let fp1 = footprint();
@@ -376,6 +384,7 @@ impl MapRun {
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
             "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
+            "MCL_MAP_RUN_IN_CACHE_FIRST",
         ] {
             c.env_remove(k);
         }
@@ -786,4 +795,22 @@ fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
         assert_eq!(num(&r, "fd_after_is_decoy"), 1, "{what}: the guest's file is at that number afterwards: {r:?}");
         assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: its load line: {r:?}");
     }
+}
+
+/// A translation copied into the code cache right after code that has run there (so its first page holds that code) loads
+/// and runs. Under Rosetta 2, read(2) into a page of the code cache whose code has run fails with EFAULT, where a store
+/// from user space succeeds; a copy made by read(2) loaded nothing then. The control: the same load with nothing run first.
+#[test]
+fn a_translation_copied_after_code_ran_in_the_code_cache_loads() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_copied_after_code_ran_in_the_code_cache_loads", "ranfirst");
+    run.build(16, SMALL_AT, false);
+    let plain = run.load(16, SMALL_AT, false, &[]);
+    assert_eq!(num(&plain, "registered"), num(&plain, "blocks"), "control: the copy loads: {plain:?}");
+    assert_eq!(num(&plain, "x0"), 42, "control: and runs: {plain:?}");
+    let r = run.load(16, SMALL_AT, false, &[("MCL_MAP_RUN_IN_CACHE_FIRST", "1")]);
+    assert!(num(&r, "blocks") >= 1, "control: the file has blocks: {r:?}");
+    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "every block of the copy is registered: {r:?}");
+    assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "the copied block runs: {r:?}");
+    assert!(get(&r, "stderr").contains("ms, copied"), "its load line: {r:?}");
 }
