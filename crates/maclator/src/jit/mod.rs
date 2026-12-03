@@ -191,7 +191,7 @@ fn forget_in_tables(pcs: &[u64]) {
         let t = t as *const [AtomicU64; 2];
         if pcs.len() > FORGET_ALL {
             for i in 0..IBTC_SIZE {
-                unsafe { (*t.add(i))[0].store(cleared_key(i), Ordering::SeqCst) };
+                unsafe { (*t.add(i))[0].store(cleared_key(i), Ordering::Release) };
             }
             continue;
         }
@@ -1072,7 +1072,13 @@ mod forget_tests {
         other.join().unwrap();
         assert!(pid > 0, "fork");
         let mut st = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        let waited = loop {
+            let w = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if w != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break w;
+            }
+        };
+        assert_eq!(waited, pid);
         assert!(theirs != 0 && before.contains(&mine) && before.contains(&theirs), "control: both tables before the fork: {before:?}");
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "the child kept a table other than the forking thread's (status {st:#x})");
     }

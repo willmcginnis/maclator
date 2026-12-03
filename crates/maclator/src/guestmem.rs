@@ -63,6 +63,18 @@ pub fn read_u64_or_why(addr: u64) -> Result<u64, Unread> {
     }
 }
 
+/// `read`, saying why it failed (as read_u64_or_why does for 8 bytes).
+pub fn read_or_why(addr: u64, buf: &mut [u8]) -> Result<(), Unread> {
+    let kr = read_kr(addr, buf);
+    if finish_read(kr, addr, buf.len()) {
+        Ok(())
+    } else if bad_address(kr) {
+        Err(Unread::BadAddress)
+    } else {
+        Err(Unread::Refused)
+    }
+}
+
 /// The kern_return_t values that mean the guest's address is bad: nothing readable is mapped there. Measured on macOS
 /// 27.0.1, both from an arm64 process and from an x86_64 one under Rosetta 2: NULL, an unmapped page, a PROT_NONE
 /// page, a read straddling into either, the top of user space, a non-canonical address, the kernel half and a range

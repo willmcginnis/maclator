@@ -2587,6 +2587,10 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
             // crash waits only for the exec or spawn itself.
             let _start = crate::engine::child_start();
+            // A spawn's file actions (a dup2 from a number, an open at one) are applied by the kernel in the child from
+            // this process's table: one that names a number free in the guest's own view must not find a store file of
+            // the engine's there, so a spawn waits while the engine has one open, as a guest dup2 or close does.
+            let _fds = (n == SYS_POSIX_SPAWN).then(|| GUEST_DESCRIPTOR_CHANGES.read().unwrap());
             let r = crate::spawn::exec_like(n, &args);
             if n == SYS_EXECVE {
                 // An execve that comes back failed, and the program runs on.
@@ -3225,7 +3229,12 @@ struct VmMessage {
     reply_id: u32,
     /// Where the request itself says the change is (protect; map and remap with a fixed address), if it says.
     at: Option<u64>,
+    /// How far the change reaches from the address the reply gives (`data_size`).
     size: u64,
+    /// How far it reaches from `at`, the address the request gives: for a map or remap, the page start its data is mapped
+    /// from, so the data's place in its page is added whatever VM_FLAGS_RETURN_DATA_ADDR says (that flag concerns only
+    /// the address the reply returns).
+    at_size: u64,
     /// Whether the reply carries the address (map and remap: their address argument is in and out).
     address_in_reply: bool,
 }
@@ -3250,7 +3259,8 @@ fn vm_message(id: u32, msg: &[u8]) -> Option<VmMessage> {
             if u32_at(48)? != 0 || u32_at(52)? & VM_PROT_EXECUTE == 0 {
                 return None;
             }
-            Some(VmMessage { reply_id: id + 100, at: Some(u64_at(32)?), size: u64_at(40)?, address_in_reply: false })
+            let size = u64_at(40)?;
+            Some(VmMessage { reply_id: id + 100, at: Some(u64_at(32)?), size, at_size: size, address_in_reply: false })
         }
         // One port descriptor (the memory object) @28, NDR@40, address@48, size@56, mask@64, flags@72, offset@76, copy@84,
         // cur_protection@88, max_protection@92, inheritance@96.
@@ -3258,16 +3268,16 @@ fn vm_message(id: u32, msg: &[u8]) -> Option<VmMessage> {
             if u32_at(88)? & VM_PROT_EXECUTE == 0 {
                 return None;
             }
-            let (flags, offset) = (u32_at(72)?, u64_at(76)?);
+            let (flags, offset, size) = (u32_at(72)?, u64_at(76)?, u64_at(56)?);
             let fixed = flags & VM_FLAGS_ANYWHERE == 0;
-            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(u64_at(56)?, offset, flags), address_in_reply: true })
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(size, offset, flags), at_size: data_size(size, offset, 0), address_in_reply: true })
         }
         // One port descriptor (the source task) @28, NDR@40, target_address@48, size@56, mask@64, flags@72, src_address@76,
         // copy@84, then the protections (remap_new) and inheritance.
         4813 | 4821 => {
-            let (flags, src) = (u32_at(72)?, u64_at(76)?);
+            let (flags, src, size) = (u32_at(72)?, u64_at(76)?, u64_at(56)?);
             let fixed = flags & VM_FLAGS_ANYWHERE == 0;
-            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(u64_at(56)?, src, flags), address_in_reply: true })
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(size, src, flags), at_size: data_size(size, src, 0), address_in_reply: true })
         }
         _ => None,
     }
@@ -3301,15 +3311,23 @@ fn vm_message_changed(m: &VmMessage, sent: bool, reply: &[u8]) -> Option<(u64, u
             return Some((u64_at(36)?, m.size));
         }
     }
-    m.at.map(|a| (a, m.size))
+    m.at.map(|a| (a, m.at_size))
 }
 
-/// `n` bytes of the guest's message buffer at `addr`, read directly: the kernel reads (and, receiving, writes) this same
-/// buffer in the same call, and the header's fields are read the same way.
-fn message_bytes(addr: u64, n: usize) -> Vec<u8> {
+/// `n` bytes of the guest's message buffer at `addr`; None when they are not all readable (a request whose buffer is
+/// shorter than its send size: the kernel refuses its send too, MACH_SEND_INVALID_DATA, and nothing changes). Read with
+/// guestmem::read, which a bad address cannot fault; where a policy refuses that call (mach_vm_read_overwrite), read
+/// directly, as the header's fields are: the kernel reads (and, receiving, writes) this same buffer in this call.
+fn message_bytes(addr: u64, n: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; n];
-    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, b.as_mut_ptr(), n) };
-    b
+    match crate::guestmem::read_or_why(addr, &mut b) {
+        Ok(()) => Some(b),
+        Err(crate::guestmem::Unread::BadAddress) => None,
+        Err(crate::guestmem::Unread::Refused) => {
+            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, b.as_mut_ptr(), n) };
+            Some(b)
+        }
+    }
 }
 
 /// Whether a mach_msg2 call's answer says its send was done: MACH_MSG_SUCCESS, or a receive error (MACH_RCV_*, 0x10004000
@@ -3370,7 +3388,11 @@ mod vm_message_tests {
             let m = vm_message(id, &req(0x4000)).expect("a change");
             assert_eq!(m.size, 0x4000 + 0x1234, "{id}: the page offset of the source is added");
             let d = vm_message(id, &req(0x4000 | 0x0010_0000)).expect("a change");
-            assert_eq!(d.size, 0x4000, "{id}: not with VM_FLAGS_RETURN_DATA_ADDR");
+            assert_eq!(d.size, 0x4000, "{id}: not to the data address the reply gives with VM_FLAGS_RETURN_DATA_ADDR");
+            // With no reply in the call, the request's own (page-start) address: the offset is added either way.
+            let (no_reply, rda_no_reply) = (vm_message_changed(&m, true, &[]), vm_message_changed(&d, true, &[]));
+            assert_eq!(no_reply, Some((0x2000_0000, 0x4000 + 0x1234)), "{id}: from the request's address");
+            assert_eq!(rda_no_reply, Some((0x2000_0000, 0x4000 + 0x1234)), "{id}: from the request's address, VM_FLAGS_RETURN_DATA_ADDR too");
         }
     }
 
@@ -3501,9 +3523,8 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // ...and the port it was sent to (for task_threads, the task its thread ports belong to).
     let req_port = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 8) as *const u32) } } else { 0 };
     // A VM request to this task sent as a message (not vector mode: then x0 is not the message), its id and port read
-    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it. Read
-    // directly, as the lines above read its header: the kernel reads these bytes in this call, and a policy that refuses
-    // mach_vm_read_overwrite (guestmem::read) would otherwise hide the request.
+    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it
+    // (message_bytes).
     const MACH_SEND_MSG: u64 = 1;
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
     let msg_id = (args[4] >> 32) as u32;
@@ -3514,7 +3535,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         && args[1] & MACH64_MSG_VECTOR == 0
         && args[3] as u32 == crate::guestmem::task()
     {
-        vm_message(msg_id, &message_bytes(args[0], ((args[2] >> 32) as usize).min(100)))
+        message_bytes(args[0], ((args[2] >> 32) as usize).min(100)).and_then(|b| vm_message(msg_id, &b))
     } else {
         None
     };
@@ -3542,8 +3563,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
     // that are no longer its code's, as for the traps below.
     if let Some(m) = vm_msg {
+        // A reply is read only when one was delivered (MACH_MSG_SUCCESS): after a receive error the buffer may hold a
+        // header the kernel wrote without its body.
         let sent = msg2_sent(r.rax);
-        let reply = if sent { message_bytes(args[0], (args[6] as u32 as usize).min(52)) } else { Vec::new() };
+        let reply = if r.rax == 0 { message_bytes(args[0], (args[6] as u32 as usize).min(52)).unwrap_or_default() } else { Vec::new() };
         if let Some((at, len)) = vm_message_changed(&m, sent, &reply) {
             if trace {
                 eprintln!("[mach] msg2 to this task changed code at {at:#x}+{len:#x} (reply id {}): its translations are dropped", m.reply_id);

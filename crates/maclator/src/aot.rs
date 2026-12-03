@@ -478,6 +478,13 @@ pub fn ensure_loaded() {
             continue;
         }
         img.loaded = true;
+        // Marked changed before its load (take_translated_overlapping: an invalidation over its range, from another thread,
+        // between its registration and this; IMAGES was let go in between): what is mapped there is not the file's code any
+        // more, so its translation is not loaded. From here IMAGES is held to the end of the load, so a later invalidation
+        // finds it loaded (`cached`) and drops its blocks.
+        if img.changed {
+            continue;
+        }
         let begun = std::time::Instant::now();
         match load_file(&file_for(img, "aot"), img.start, img.end) {
             Ok((n, how)) if n > 0 => {

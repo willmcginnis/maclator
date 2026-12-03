@@ -318,6 +318,11 @@ fn load_in_child() {
     if let Some((t, s, e, en)) = &second {
         register_main(&path_of(*t), [*t; 16], *s, *e, en.clone());
     }
+    // MCL_MAP_CHANGE_BEFORE_LOAD: the image's code changed between its registration and its load (an invalidation over its
+    // range, as another thread's mapping or instruction-cache invalidation makes while this one registers a library).
+    if std::env::var_os("MCL_MAP_CHANGE_BEFORE_LOAD").is_some() {
+        crate::jit::invalidate_range(start, end - start);
+    }
     let file = cache_dir().join(format!("{}.aot", key_of(tag, at)));
     let (n, code_len, code_off, index) = file_layout(&file);
     // MCL_MAP_RUN_IN_CACHE_FIRST: code run in the code cache before the load, at its start, so a copy made next begins
@@ -765,6 +770,29 @@ fn isb_in_child() {
     write_report(&report, &format!("turns_before={turns}\ntranslated={}\ndropped={}\nended={}\nx0={answer}\n", translated as u8, dropped as u8, ended as u8));
 }
 
+/// The badtail role: a mach_vm_remap request (4813) to this task whose 24-byte header is readable and whose body runs into
+/// an unmapped page, sent through the guest's trap -47 with its full send size. Natively the kernel refuses the send
+/// (MACH_SEND_INVALID_DATA) and the program goes on; the engine must too, not fault reading the body. Its answer.
+fn badtail_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), 0x8000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert!(p != libc::MAP_FAILED, "two pages");
+    let page2 = p as u64 + 0x4000;
+    assert_eq!(unsafe { libc::munmap(page2 as *mut _, 0x4000) }, 0, "the second page unmapped");
+    let msg = page2 - 40;
+    let task = crate::guestmem::task();
+    let (bits, size, id): (u32, u32, u32) = (19 | 0x8000_0000, 92, 4813);
+    for (o, v) in [(0u64, bits), (4, size), (8, task), (12, 0), (16, 0), (20, id), (24, 1), (28, task)] {
+        unsafe { ((msg + o) as *mut u32).write_unaligned(v) };
+    }
+    let mut probe = [0u8; 92];
+    let readable = crate::guestmem::read(msg, &mut probe[..40]) && !crate::guestmem::read(msg, &mut probe);
+    // MACH_SEND_MSG | MACH64_SEND_KOBJECT_CALL; no receive.
+    let args = [msg, 1 | (1u64 << 33), bits as u64 | ((size as u64) << 32), task as u64, (id as u64) << 32, 1, 0, 0];
+    let r = guest_call((-47i64) as u64, &args);
+    write_report(&report, &format!("answer={r:#x}\nheader_readable_body_not={}\n", readable as u8));
+}
+
 type Report = HashMap<String, String>;
 
 fn parse(text: &str) -> Report {
@@ -916,6 +944,10 @@ macro_rules! child_or {
             }
             Ok("isb") => {
                 isb_in_child();
+                return;
+            }
+            Ok("badtail") => {
+                badtail_in_child();
                 return;
             }
             _ => {}
@@ -1475,6 +1507,72 @@ fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
         assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{how}: the new code runs: {r:?}");
         assert_eq!(num(&r, "chained_to_old"), 1, "{how}: control: the unit's slot was chained into the old block: {r:?}");
         assert_eq!((num(&r, "x0_chain_after"), get(&r, "pc_chain_after")), (0, "0x7e1000000000"), "{how}: the unit goes to the dispatcher: {r:?}");
+    }
+}
+
+/// A guest posix_spawn made while the engine has store files open (its descriptor section) waits until they are closed:
+/// the kernel applies the spawn's file actions (a dup2 from a number, an open at one) in the child from this process's
+/// table, where a number free in the guest's own view could hold the engine's store file. The spawn: /usr/bin/true, no
+/// attributes, as the guest's posix_spawn makes it. The control: the spawn ran (a child, which exits 0).
+#[test]
+fn a_guest_posix_spawn_waits_while_the_engine_has_store_files_open() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let holder = std::thread::spawn(|| {
+        let own = crate::syscalls::own_descriptor_section();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !STARTED.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        drop(own);
+    });
+    while crate::syscalls::GUEST_DESCRIPTOR_CHANGES.try_write().is_ok() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let path = std::ffi::CString::new("/usr/bin/true").unwrap();
+    let argv = [path.as_ptr(), std::ptr::null()];
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    let mut pid: libc::pid_t = 0;
+    STARTED.store(true, Ordering::SeqCst);
+    let t0 = Instant::now();
+    let r = guest_call(244, &[&mut pid as *mut libc::pid_t as u64, path.as_ptr() as u64, 0, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+    let waited = t0.elapsed();
+    holder.join().unwrap();
+    assert_eq!(r, 0, "the guest's posix_spawn");
+    let mut st = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid, "control: a child was spawned");
+    assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "control: it ran (status {st:#x})");
+    assert!(waited >= Duration::from_millis(300), "the spawn waited for the engine's store files ({waited:?})");
+}
+
+/// A request to this task whose header is readable and whose body is not (a buffer shorter than its send size) is refused
+/// by the kernel, MACH_SEND_INVALID_DATA, as natively; reading it to decode a VM change does not fault the process. The
+/// control: the header is readable and the whole of it is not.
+#[test]
+fn a_vm_request_whose_body_is_unreadable_is_refused_not_faulted() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_vm_request_whose_body_is_unreadable_is_refused_not_faulted", "badtail");
+    let r = run.run_role("badtail", 34, SMALL_AT, false, &[]);
+    assert_eq!(num(&r, "header_readable_body_not"), 1, "control: {r:?}");
+    let a = u64::from_str_radix(get(&r, "answer").trim_start_matches("0x"), 16).unwrap();
+    assert_eq!(a & 0xffff_c000, 0x1000_0000, "the kernel refused the send (a MACH_SEND_ error), and the process ran on: {r:?}");
+}
+
+/// An image whose code changed between its registration and its load (an invalidation over its range, from another thread)
+/// gets none of its translation's blocks: they are the file's old code. In both modes. The control: the same load without
+/// the change registers them.
+#[test]
+fn a_translation_is_not_loaded_for_an_image_changed_before_its_load() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_is_not_loaded_for_an_image_changed_before_its_load", "changedfirst");
+    run.build(35, SMALL_AT, false);
+    for (what, mut env) in [("copied", vec![]), ("mapped", vec![MAP_ON])] {
+        let c = run.load(35, SMALL_AT, false, &env);
+        assert!(num(&c, "registered") >= 1 && get(&c, "host") != "none", "{what}: control: unchanged, it loads: {c:?}");
+        env.push(("MCL_MAP_CHANGE_BEFORE_LOAD", "1"));
+        let r = run.load(35, SMALL_AT, false, &env);
+        assert_eq!((num(&r, "registered"), get(&r, "host")), (0, "none"), "{what}: no block of the old file: {r:?}");
+        assert!(!get(&r, "stderr").contains("aot: loaded"), "{what}: no load line: {r:?}");
     }
 }
 
