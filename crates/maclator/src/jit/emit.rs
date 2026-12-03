@@ -2030,7 +2030,11 @@ impl<'a> E<'a> {
                     }
                     return true;
                 }
-                6 | 7 => return true, // ISB, SB
+                6 => {
+                    self.isb();
+                    return true;
+                }
+                7 => return true, // SB
                 _ => return false,
             }
         }
@@ -2070,6 +2074,21 @@ impl<'a> E<'a> {
         self.goto(taken);
         self.u.a.set_label(&mut l_nt).unwrap();
         self.goto(not_taken);
+    }
+
+    /// ISB: where Arm requires a thread to fetch instructions another thread has changed (after that thread's IC IVAU and
+    /// the ordering that told this one so; Arm ARM, "Concurrent modification and execution of instructions"). If
+    /// translations were dropped since this thread's dispatcher last looked (the epoch moved), leave to the dispatcher at
+    /// the next instruction, so what runs from there is looked up again: not the old translation of the rest of this
+    /// block, or of a block it jumps to directly (inside a unit, or inside a translation file's code).
+    fn isb(&mut self) {
+        let mut same = self.new_label();
+        a!(self, mov(rax, qword_ptr(r15 + off::EPOCH)));
+        a!(self, mov(rax, qword_ptr(rax)));
+        a!(self, cmp(rax, qword_ptr(r15 + off::EPOCH_SEEN)));
+        a!(self, je(same));
+        self.st_pc_and_exit(self.pc + 4);
+        self.u.a.set_label(&mut same).unwrap();
     }
 
     /// Indirect branch to the guest address in rax via the per-thread

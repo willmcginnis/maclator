@@ -44,7 +44,11 @@ pub struct Cpu {
     pub thread: u64,
     /// Instruction budget used to bound time spent in chained code.
     pub budget: u64,
-    pub _pad1: [u64; 2],
+    /// Host pointer to the translator's invalidation epoch, a u64 that moves each time translations are dropped.
+    pub epoch: u64,
+    /// The epoch at which this thread's indirect-branch table was last emptied. While the two differ, generated code leaves
+    /// to the dispatcher at an indirect branch, instead of taking the table's entry, and at an ISB.
+    pub epoch_seen: u64,
     /// Host function pointers called by generated code.
     pub helpers: [u64; HELPER_SLOTS],
 }
@@ -71,6 +75,8 @@ pub mod off {
     pub const JIT_EXIT: usize = offset_of!(Cpu, jit_exit);
     pub const IBTC: usize = offset_of!(Cpu, ibtc);
     pub const BUDGET: usize = offset_of!(Cpu, budget);
+    pub const EPOCH: usize = offset_of!(Cpu, epoch);
+    pub const EPOCH_SEEN: usize = offset_of!(Cpu, epoch_seen);
     pub const HELPERS: usize = offset_of!(Cpu, helpers);
     pub const fn xreg(n: usize) -> usize {
         X + n * 8

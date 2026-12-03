@@ -143,6 +143,59 @@ pub(crate) struct JitIndex {
 }
 
 pub(crate) static INDEX: FMutex<Option<JitIndex>> = FMutex::new(None);
+
+/// One thread's indirect-branch table, guest pc -> host code: read by that thread's generated code (emit.rs, `indirect`),
+/// filled by its dispatcher, and emptied of dropped blocks by whichever thread drops them (`forget_in_tables`). So its
+/// words are atomics here; generated code reads them as plain words.
+struct Ibtc(Box<[[AtomicU64; 2]]>);
+
+/// Every live thread's indirect-branch table, by address (`forget_in_tables`). A fork's child keeps the entries of its
+/// parent's other threads, whose tables it keeps too (never freed there): clearing their keys does nothing.
+pub(crate) static TABLES: FMutex<Vec<usize>> = FMutex::new(Vec::new());
+
+impl Ibtc {
+    fn new() -> Self {
+        let t: Box<[[AtomicU64; 2]]> = (0..IBTC_SIZE).map(|_| [AtomicU64::new(1), AtomicU64::new(0)]).collect();
+        TABLES.lock().unwrap().push(t.as_ptr() as usize);
+        Ibtc(t)
+    }
+}
+
+impl Drop for Ibtc {
+    fn drop(&mut self) {
+        let me = self.0.as_ptr() as usize;
+        if let Ok(mut tables) = TABLES.lock() {
+            tables.retain(|&t| t != me);
+        }
+    }
+}
+
+/// Take the dropped blocks at `pcs` out of every thread's indirect-branch table, as QEMU and FEX-Emu clear every vCPU's or
+/// thread's lookup cache of what they drop: no thread's next indirect branch to one of them runs the old code, however long
+/// it stays in generated code. Only the key is cleared (a pc is never 1), and the host word is left as it was, so a
+/// thread that has just matched the key still jumps to code that exists (translated code is never freed): that one
+/// branch is the window every translator leaves. Called once the blocks have left BLOCKS (under its write lock), so an
+/// entry a dispatcher puts in its table under the read lock (`lookup_for_dispatch`) is for a block still there, or is
+/// cleared here.
+fn forget_in_tables(pcs: &[u64]) {
+    if pcs.is_empty() {
+        return;
+    }
+    let tables = TABLES.lock().unwrap();
+    for &t in tables.iter() {
+        let t = t as *const [AtomicU64; 2];
+        if pcs.len() >= IBTC_SIZE {
+            for i in 0..IBTC_SIZE {
+                unsafe { (*t.add(i))[0].store(1, Ordering::SeqCst) };
+            }
+            continue;
+        }
+        for &pc in pcs {
+            let key = unsafe { &(*t.add(((pc >> 2) as usize) & (IBTC_SIZE - 1)))[0] };
+            let _ = key.compare_exchange(pc, 1, Ordering::SeqCst, Ordering::Relaxed);
+        }
+    }
+}
 static STATS_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static STATS_INSNS: AtomicU64 = AtomicU64::new(0);
 static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +213,7 @@ fn hot_threshold() -> u32 {
 thread_local! {
     static HOT: RefCell<FastMap<u64, u32>> = RefCell::new(FastMap::default());
     static PENDING: Cell<Option<Exit>> = const { Cell::new(None) };
-    static IBTC: RefCell<Option<Box<[[u64; 2]]>>> = const { RefCell::new(None) };
+    static IBTC: RefCell<Option<Ibtc>> = const { RefCell::new(None) };
     static MY_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Blocks whose code could not be read to translate them, with the calls to `translate` left before it tries to
     /// read them again: both the dispatcher's tiering and its chaining ask, and neither retries the read at
@@ -474,7 +527,8 @@ fn lookup_or_translate(pc: u64) -> u64 {
 /// Drop the translations built from guest code in [addr, addr+len) (self-modifying code,
 /// JIT-generated code being rewritten). Chained jumps into dropped units are reset to
 /// return to the dispatcher; threads currently inside old code leave it through their
-/// exit slots.
+/// exit slots, at their next indirect branch (the dropped blocks are taken out of every thread's
+/// indirect-branch table: `forget_in_tables`) and at their next ISB (the epoch has moved: emit.rs, `isb`).
 pub fn invalidate_range(addr: u64, len: u64) {
     let _g = TRANSLATE.lock().unwrap();
     let mut ix_guard = INDEX.lock().unwrap();
@@ -509,12 +563,14 @@ pub fn invalidate_range(addr: u64, len: u64) {
         eprintln!("[maclator] invalidating {} units ({:#x}+{:#x})", victims.len(), addr, len);
     }
     let mut blocks = BLOCKS.write().unwrap();
+    let mut pcs = Vec::with_capacity(victims.len());
     for id in victims {
         let (entry, host) = {
             let u = &mut ix.units[id as usize];
             u.alive = false;
             (u.entry, u.host)
         };
+        pcs.push(entry);
         if let Some(m) = blocks.as_mut() {
             if m.get(&entry) == Some(&host) {
                 m.remove(&entry);
@@ -529,6 +585,7 @@ pub fn invalidate_range(addr: u64, len: u64) {
         }
     }
     drop(blocks);
+    forget_in_tables(&pcs);
     // Stale pages entries (dead units) are dropped lazily.
     for p in p0..=p1.min(p0 + 64) {
         if let Some(v) = ix.pages.get_mut(&p) {
@@ -548,15 +605,18 @@ fn drop_translation_files_in(ix: Option<&mut JitIndex>, addr: u64, end: u64) {
         return;
     }
     let mut gone = Vec::new();
+    let mut pcs = Vec::new();
     if let Some(m) = BLOCKS.write().unwrap().as_mut() {
         m.retain(|&pc, &mut host| {
             let stale = images.iter().any(|&(s, e)| pc >= s && pc < e);
             if stale {
                 gone.push(host);
+                pcs.push(pc);
             }
             !stale
         });
     }
+    forget_in_tables(&pcs);
     if let Some(ix) = ix {
         for host in gone {
             if let Some(slots) = ix.incoming.remove(&host) {
@@ -633,10 +693,24 @@ fn setup_cpu(cpu: &mut Cpu) {
     IBTC.with(|t| {
         let mut t = t.borrow_mut();
         if t.is_none() {
-            *t = Some(vec![[1, 0]; IBTC_SIZE].into_boxed_slice());
+            *t = Some(Ibtc::new());
         }
-        cpu.ibtc = t.as_mut().unwrap().as_mut_ptr() as u64;
+        cpu.ibtc = t.as_ref().unwrap().0.as_ptr() as u64;
     });
+    cpu.epoch = &EPOCH as *const AtomicU64 as u64;
+    sync_epoch(cpu);
+}
+
+/// Empty this thread's indirect-branch table if translations were dropped since it was last emptied, and tell its generated
+/// code at which epoch that was (Cpu::epoch_seen; an ISB leaves to the dispatcher once the epoch has moved past it: emit.rs,
+/// `isb`). Acquire, so the removals the epoch's increment follows are seen by the lookups made after this.
+fn sync_epoch(cpu: &mut Cpu) {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    if MY_EPOCH.with(|e| e.get()) != epoch {
+        ibtc_clear();
+        MY_EPOCH.with(|e| e.set(epoch));
+    }
+    cpu.epoch_seen = MY_EPOCH.with(|e| e.get());
 }
 
 /// A long chained loop must return regularly to deliver signals and observe
@@ -645,20 +719,35 @@ const JIT_BUDGET: u64 = 65_536;
 
 fn ibtc_insert(pc: u64, host: u64) {
     IBTC.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut() {
-            t[((pc >> 2) as usize) & (IBTC_SIZE - 1)] = [pc, host];
+        if let Some(t) = t.borrow().as_ref() {
+            let e = &t.0[((pc >> 2) as usize) & (IBTC_SIZE - 1)];
+            e[1].store(host, Ordering::Relaxed);
+            e[0].store(pc, Ordering::Release);
         }
     });
 }
 
 fn ibtc_clear() {
     IBTC.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut() {
-            for e in t.iter_mut() {
-                *e = [1, 0];
+        if let Some(t) = t.borrow().as_ref() {
+            for e in t.0.iter() {
+                e[0].store(1, Ordering::Relaxed);
+                e[1].store(0, Ordering::Relaxed);
             }
         }
     });
+}
+
+/// The host code for `pc` and, unless verifying, its entry put in this thread's indirect-branch table, both under BLOCKS'
+/// read lock. An invalidation takes a block out of BLOCKS under the write lock and only then out of every table
+/// (`forget_in_tables`), so the entry put here is for a block still there, or is taken out by it.
+fn lookup_for_dispatch(pc: u64) -> Option<u64> {
+    let g = BLOCKS.read().unwrap();
+    let host = g.as_ref().and_then(|m| m.get(&pc).copied())?;
+    if !verify_mode() {
+        ibtc_insert(pc, host);
+    }
+    Some(host)
 }
 
 fn cpu_clone(c: &Cpu) -> Box<Cpu> {
@@ -828,13 +917,9 @@ pub fn run(cpu: &mut Cpu) {
             last_pc = cpu.pc;
             repeats = 0;
         }
-        let epoch = EPOCH.load(Ordering::Relaxed);
-        if MY_EPOCH.with(|e| e.get()) != epoch {
-            ibtc_clear();
-            MY_EPOCH.with(|e| e.set(epoch));
-        }
+        sync_epoch(cpu);
         let pc = cpu.pc;
-        let host = match lookup(pc) {
+        let host = match lookup_for_dispatch(pc) {
             Some(h) => h,
             None => {
                 // Tiering: interpret cold blocks, compile hot ones.
@@ -848,8 +933,10 @@ pub fn run(cpu: &mut Cpu) {
                 if n == 1 {
                     crate::aot::note_translated(pc);
                 }
-                // None from translate: its code could not be read to translate it, so it is interpreted too.
-                let host = if n < hot_threshold() { None } else { translate(pc) };
+                // None from translate: its code could not be read to translate it, so it is interpreted too. A unit
+                // translated now goes in the table as one found would, unless an invalidation took it out of BLOCKS
+                // already: then it runs this once, not from the table.
+                let host = if n < hot_threshold() { None } else { translate(pc).map(|h| lookup_for_dispatch(pc).unwrap_or(h)) };
                 match host {
                     Some(h) => h,
                     None => {
@@ -867,7 +954,6 @@ pub fn run(cpu: &mut Cpu) {
         if verify_mode() {
             verify_block(cpu, host);
         } else {
-            ibtc_insert(pc, host);
             unsafe { maclator_jit_enter(cpu, host) };
         }
         match cpu.exit_reason {

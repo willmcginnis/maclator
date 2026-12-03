@@ -19,8 +19,9 @@ Open problems, the bug list (so you recognise symptoms), and a short history.
    for a long time in one run (renderer for the initial page slow to start) — investigate.
 5. GPU: done for Chromium via the Metal bridge (see "GPU passthrough"); apps that present through
    `CAMetalLayer`/`MTKView` directly still need that bridged.
-6. Robustness: stale-IBTC hazard if a thread only ever hits IBTC entries after invalidation
-   (accepted risk); AOT profile saving only on graceful exit; each image is built once per format, one
+6. Robustness: a thread already inside a dropped block (one that loops on itself, or an AOT image, whose blocks
+   jump to each other directly) runs on in it until its next exit, indirect branch, ISB or budget expiry (65,536
+   instructions); AOT profile saving only on graceful exit; each image is built once per format, one
    builder at a time per store (see ARCHITECTURE.md); `MACLATOR_SPIN_DEBUG` for infinite-dispatch bugs.
 7. Overcast / iOS-on-Mac apps: would need the iOS-on-Mac runtime and unencrypted binaries;
    FairPlay-encrypted App Store binaries are not runnable off Apple Silicon and circumventing DRM

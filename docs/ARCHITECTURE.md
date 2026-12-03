@@ -24,7 +24,10 @@ Workspace: `crates/core` (CPU state, interpreter, softfloat, mem), `crates/macla
   (`AppleDiagnosticDataAccessReadOnly`), and thread suspend/resume/get_state neutralisation.
 - `maclator/jit/{mod,emit,selftest}.rs` — x86-64 JIT (iced-x86), tiering (interpret cold
   blocks, translate after `MACLATOR_JIT_THRESHOLD`, default 24), block chaining via patchable
-  slots, per-thread IBTC (32768 entries), per-unit precise invalidation (`INDEX`).
+  slots, per-thread IBTC (32768 entries), per-unit precise invalidation (`INDEX`). An invalidation takes the dropped
+  blocks out of every thread's IBTC (as QEMU and FEX-Emu do) and moves a global epoch, and a thread leaves its block at an
+  ISB once the epoch has moved, so another thread's change reaches it at its next indirect branch or ISB, not only when it
+  next returns to the dispatcher.
 - `maclator/aot.rs` — persistent translation cache (`MCLAOT04`); see below.
 - `maclator/engine.rs` — run loop, fault/USR1/USR2 dump handlers. `signals.rs`, `threads.rs`.
 
@@ -51,7 +54,7 @@ process), and every file in a process whose code signing or library validation i
 is a violation), whose sandbox, asked first, does not say it may read the file's attributes or map it executable
 (`file-map-executable`), or whose mapping was refused. Because a mapped
 file is read for the life of the process, replace a store file only as the engine does (a new file renamed over it,
-or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **26**) whenever codegen
+or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **27**) whenever codegen
 changes. Every
 version bump invalidates the *whole* cache (files are shared between binaries: two builds with different versions on
 the same machine build each image once each, and the last one's file stays, so A/B-test translators with `--no-aot`).

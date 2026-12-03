@@ -18,7 +18,8 @@
 //!
 //! One fixed order, outermost first. An edge A -> B is a place that takes B while holding A:
 //!   jit::TRANSLATE -> jit::BLOCKS (read), jit::INDEX; jit::INDEX -> aot::IMAGES, aot::SEEN,
-//!   jit::BLOCKS; aot::IMAGES -> aot::SEEN, syscalls::GUEST_DESCRIPTOR_CHANGES, jit::BLOCKS; symbols::CACHE_IMAGES_LOADED ->
+//!   jit::BLOCKS, jit::TABLES (taken after BLOCKS is let go); aot::IMAGES -> aot::SEEN,
+//!   syscalls::GUEST_DESCRIPTOR_CHANGES, jit::BLOCKS; symbols::CACHE_IMAGES_LOADED ->
 //!   cache::CACHE -> symbols::IMAGES; workq::WL -> workq::IDLE, workq::WLOG, workq::WL_MON_START.
 //! The others are leaves. forksync::LAZY_GATE is taken last, and then the fork waits until no
 //! FOnceLock initialiser is in flight (an initialiser takes no translator lock). The caller must
@@ -86,6 +87,7 @@ pub(crate) fn hold_all() -> Held {
     take(&mut v, &crate::aot::SEEN);
     v.push(Box::new(crate::syscalls::GUEST_DESCRIPTOR_CHANGES.write().unwrap()));
     v.push(Box::new(crate::jit::BLOCKS.write().unwrap()));
+    take(&mut v, &crate::jit::TABLES);
     take(&mut v, &crate::symbols::CACHE_IMAGES_LOADED);
     take(&mut v, &crate::cache::CACHE);
     take(&mut v, &crate::symbols::IMAGES);
@@ -196,6 +198,7 @@ mod tests {
             ("jit::TRANSLATE", || crate::jit::TRANSLATE.try_lock().is_ok()),
             ("jit::INDEX", || crate::jit::INDEX.try_lock().is_ok()),
             ("jit::BLOCKS", || crate::jit::BLOCKS.try_write().is_ok()),
+            ("jit::TABLES", || crate::jit::TABLES.try_lock().is_ok()),
             ("jit::HIST", || crate::jit::HIST.try_lock().is_ok()),
             ("aot::IMAGES", || crate::aot::IMAGES.try_lock().is_ok()),
             ("aot::SEEN", || crate::aot::SEEN.try_lock().is_ok()),
@@ -226,8 +229,8 @@ mod tests {
 
     /// hold_all's order (the module comment's), outermost first.
     const HOLD_ORDER: &[&str] = &[
-        "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "syscalls::GUEST_DESCRIPTOR_CHANGES", "jit::BLOCKS", "symbols::CACHE_IMAGES_LOADED",
-        "cache::CACHE", "symbols::IMAGES", "workq::WL", "workq::MANAGER", "workq::IDLE", "workq::ANON_QOS",
+        "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "syscalls::GUEST_DESCRIPTOR_CHANGES", "jit::BLOCKS", "jit::TABLES",
+        "symbols::CACHE_IMAGES_LOADED", "cache::CACHE", "symbols::IMAGES", "workq::WL", "workq::MANAGER", "workq::IDLE", "workq::ANON_QOS",
         "workq::WLOG", "workq::ANON_START", "workq::WL_MON_START", "syscalls::FD_VPATHS", "syscalls::CWD_VPATHS", "syscalls::SYNTHETIC_OIDS", "paths::CACHE_DIR",
         "paths::OVERLAY_ROOT", "signals::ACTIONS", "iokit::FAKE_PORTS", "spawn::FORWARD", "tstate::TASKS", "jit::HIST",
         "engine::CPUS", "forksync::LAZY_GATE",

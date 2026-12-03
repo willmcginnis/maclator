@@ -500,6 +500,160 @@ fn replace_in_child() {
     );
 }
 
+/// `xpaclri`, which the JIT leaves to the interpreter (a helper call each time). Sixteen in every turn of the loops below
+/// make a turn slow, so a loop comes back to its dispatcher (when its budget, 65,536 instructions, runs out) far less often:
+/// without them, one of those returns fell between another thread's change and its flag about three times in four on the
+/// reproduction run, and before the fix such a return is what ended a stale run, so the test could not tell.
+const SLOW: [u32; 16] = [0xd503_20ff; 16];
+
+/// The loop a guest thread runs in the ibtc role (encodings from clang, `otool -t`), x9 the block it calls, x10 three words
+/// (a flag, its answer, its count of turns): `ldar x3, [x10]` / `blr x9` / SLOW / `cmp x3, #0` / `cinc x5, x5, ne` / `add x6,
+/// x6, #1` / `str x6, [x10, #16]` / `ccmp x0, #7, #0, ne` / `b.ne` to the start: it reads the flag, then calls the block,
+/// counts in x5 the calls it made after reading the flag set, and loops until a call made after it read the flag set returns
+/// 7. Then `str x5, [x10, #8]` and the thread's own end: bsdthread_terminate (x16 = 361) with every argument 0.
+fn ibtc_loop() -> Vec<u32> {
+    [
+        &[0xc8df_fd43, 0xd63f_0120][..],
+        &SLOW[..],
+        &[0xf100_007f, 0x9a85_04a5, 0x9100_04c6, 0xf900_0946, 0xfa47_1800, 0x54ff_fd21, 0xf900_0545, 0xd280_2d30, 0xd280_0000, 0xd280_0001, 0xd280_0002, 0xd280_0003, 0xd400_1001][..],
+    ]
+    .concat()
+}
+
+/// The loop a guest thread runs in the isb role (encodings from clang, `otool -t`), x10 three words (a flag, its answer, its
+/// count of turns): SLOW / `ldar x3, [x10]` / `isb` / `movz x0, #1` / `add x6, x6, #1` / `str x6, [x10, #16]` / `cbz x3` to
+/// the start: one block that branches back to itself while the flag is clear, so it loops inside its translation. Then
+/// `str x0, [x10, #8]` and the thread's own end (as ibtc_loop's). `ISB_NEW` is `movz x0, #2`, which the role writes over the
+/// `movz x0, #1`, the loop's word ISB_NEW_AT.
+fn isb_loop() -> Vec<u32> {
+    [
+        &SLOW[..],
+        &[0xc8df_fd43, 0xd503_3fdf, 0xd280_0020, 0x9100_04c6, 0xf900_0946, 0xb4ff_fd63, 0xf900_0540, 0xd280_2d30, 0xd280_0000, 0xd280_0001, 0xd280_0002, 0xd280_0003, 0xd400_1001][..],
+    ]
+    .concat()
+}
+const ISB_NEW: u32 = 0xd280_0040;
+const ISB_NEW_AT: u64 = 4 * 18;
+
+/// A guest thread of its own that runs from `pc` through the dispatcher (jit::run), as a guest thread runs, with x9 = `target`
+/// and x10 = `cell`, until it ends itself (bsdthread_terminate).
+fn spawn_guest_loop(pc: u64, target: u64, cell: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.pc = pc;
+        cpu.x[9] = target;
+        cpu.x[10] = cell;
+        crate::jit::run(&mut cpu);
+    })
+}
+
+/// Three words a guest loop reads and writes (a flag, its answer, its count of turns), for the life of the process.
+fn loop_cell() -> &'static [std::sync::atomic::AtomicU64; 3] {
+    Box::leak(Box::new([std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)]))
+}
+
+/// Wait (at most 60 s) until the loop has turned `n` times; the count it reached.
+fn wait_turns(cell: &[std::sync::atomic::AtomicU64; 3], n: u64) -> u64 {
+    let until = Instant::now() + Duration::from_secs(60);
+    while cell[2].load(Ordering::SeqCst) < n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cell[2].load(Ordering::SeqCst)
+}
+
+/// Wait (at most 60 s) until the loop has written its answer and ended; whether it did, and the answer.
+fn wait_answer(cell: &[std::sync::atomic::AtomicU64; 3], t: std::thread::JoinHandle<()>) -> (bool, u64) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while cell[1].load(Ordering::SeqCst) == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let answer = cell[1].load(Ordering::SeqCst);
+    if answer != 0 {
+        t.join().unwrap();
+    }
+    (answer != 0, answer)
+}
+
+/// The ibtc role: a guest thread loops calling a block by `blr`, so through its indirect-branch table (ibtc_loop), until it
+/// has turned at least 20,000 times, long translated and chained, its table filled. The block: an image's first block, its
+/// translation loaded (ensure_loaded); or, in the ibtc-jit role, `movz x0, #42` / `ret` of its own, which the JIT translates.
+/// Then this thread puts other code there as the guest does, and only after that sets the loop's flag: for the image, its
+/// mmap of a file over the image (as the replace role: `movz x0, #7` / `ret`); for the JIT's block, `movz x0, #7` written over
+/// its first instruction and the instruction cache invalidated over it (the guest's IC IVAU, taken in handle_exit). The
+/// loop's answer is how many calls it made after it had read the flag, the last being the first that ran the new code: 1
+/// when its first call after the flag ran it.
+fn ibtc_in_child(jit: bool) {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
+    let at = u64::from_str_radix(&std::env::var("MCL_MAP_AT").unwrap(), 16).unwrap();
+    let p = unsafe { libc::mmap(SMALL_AT_2 as *mut _, 0x4000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_eq!(p as u64, SMALL_AT_2, "the loop could not be mapped at its address");
+    let words = ibtc_loop();
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), SMALL_AT_2 as *mut u32, words.len()) };
+    let target = if jit {
+        let t = SMALL_AT_2 + 0x1000;
+        unsafe {
+            (t as *mut u32).write(0xd280_0540); // movz x0, #42
+            ((t + 4) as *mut u32).write(0xd65f_03c0); // ret
+        }
+        t
+    } else {
+        let (start, end, entries) = map_image(at, false);
+        register_main(&path_of(tag), [tag; 16], start, end, entries);
+        ensure_loaded();
+        start
+    };
+    let before = if jit { None } else { Some(crate::jit::lookup(target).expect("the translation was loaded")) };
+    let cell = loop_cell();
+    let t = spawn_guest_loop(SMALL_AT_2, target, cell.as_ptr() as u64);
+    let turns = wait_turns(cell, 20_000);
+    let before = before.or_else(|| crate::jit::lookup(target));
+    if jit {
+        unsafe { (target as *mut u32).write_volatile(0xd280_00e0) }; // movz x0, #7
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        assert!(crate::engine::handle_exit(&mut cpu, maclator_core::interp::Exit::IcInvalidate(target)), "the IC IVAU");
+    } else {
+        let code = report.with_extension("code");
+        let mut bytes = vec![0u8; 0x4000];
+        bytes[..4].copy_from_slice(&0xd280_00e0u32.to_le_bytes()[..]); // movz x0, #7
+        bytes[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()[..]); // ret
+        std::fs::write(&code, &bytes).unwrap();
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(&code).unwrap();
+        let r = guest_call(197, &[target, 0x4000, (libc::PROT_READ | libc::PROT_EXEC) as u64, (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64, f.as_raw_fd() as u64, 0]);
+        assert_eq!(r, target as i64, "the guest's mmap");
+    }
+    let dropped = before.is_some() && crate::jit::lookup(target) != before;
+    cell[0].store(1, Ordering::SeqCst);
+    let (ended, answer) = wait_answer(cell, t);
+    write_report(&report, &format!("turns_before={turns}\ndropped={}\nended={}\ncalls_after_flag={answer}\n", dropped as u8, ended as u8));
+}
+
+/// The isb role: a guest thread loops in one translated block that branches back to itself (isb_loop) until it has turned at
+/// least 20,000 times. Then this thread writes a new instruction over the loop's `movz x0, #1` and invalidates the instruction
+/// cache over it, as a guest thread does (its IC IVAU, which the engine takes in handle_exit), and only after that sets the
+/// loop's flag. The loop's answer is x0 as the iteration that read the flag set left it: after its ISB, Arm requires the new
+/// instruction (2), not the old (1).
+fn isb_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let p = unsafe { libc::mmap(SMALL_AT_2 as *mut _, 0x4000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_eq!(p as u64, SMALL_AT_2, "the loop could not be mapped at its address");
+    let words = isb_loop();
+    assert_eq!(words[ISB_NEW_AT as usize / 4], 0xd280_0020, "control: the word the role changes is the loop's movz x0, #1");
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), SMALL_AT_2 as *mut u32, words.len()) };
+    let cell = loop_cell();
+    let t = spawn_guest_loop(SMALL_AT_2, 0, cell.as_ptr() as u64);
+    let turns = wait_turns(cell, 20_000);
+    let translated = crate::jit::lookup(SMALL_AT_2).is_some();
+    unsafe { ((SMALL_AT_2 + ISB_NEW_AT) as *mut u32).write_volatile(ISB_NEW) };
+    let mut cpu = maclator_core::cpu::Cpu::new();
+    assert!(crate::engine::handle_exit(&mut cpu, maclator_core::interp::Exit::IcInvalidate(SMALL_AT_2 + ISB_NEW_AT)), "the IC IVAU");
+    let dropped = crate::jit::lookup(SMALL_AT_2).is_none();
+    cell[0].store(1, Ordering::SeqCst);
+    let (ended, answer) = wait_answer(cell, t);
+    write_report(&report, &format!("turns_before={turns}\ntranslated={}\ndropped={}\nended={}\nx0={answer}\n", translated as u8, dropped as u8, ended as u8));
+}
+
 type Report = HashMap<String, String>;
 
 fn parse(text: &str) -> Report {
@@ -639,6 +793,18 @@ macro_rules! child_or {
             }
             Ok("replace") => {
                 replace_in_child();
+                return;
+            }
+            Ok("ibtc") => {
+                ibtc_in_child(false);
+                return;
+            }
+            Ok("ibtc-jit") => {
+                ibtc_in_child(true);
+                return;
+            }
+            Ok("isb") => {
+                isb_in_child();
                 return;
             }
             _ => {}
@@ -1129,6 +1295,51 @@ fn code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_co
             assert_eq!(num(&r, "chained_to_old"), 1, "{how} {what}: control: the unit's slot was chained into the old block: {r:?}");
             assert_eq!((num(&r, "x0_chain_after"), get(&r, "pc_chain_after")), (0, "0x7e1000000000"), "{how} {what}: the unit goes to the dispatcher: {r:?}");
         }
+    }
+}
+
+/// A thread that keeps calling a translated block through its indirect-branch table runs the new code at its first call
+/// after another thread has put other code there and then told it so through memory: the entry its table kept for the
+/// dropped block is not used again. Before, such a thread ran the dropped block until it next came back to the dispatcher
+/// (up to 65,536 instructions later). The block: an image's, with other code mapped over the image (the guest's mmap of a
+/// file), in both modes, twice each; and the JIT's own, with a new instruction written over it and the instruction cache
+/// invalidated (the guest's IC IVAU), twice. The controls: the loop turned at least 20,000 times first (translated,
+/// chained, its table filled), and the block's translation was dropped before the flag was set.
+#[test]
+fn a_call_through_the_branch_table_after_another_thread_changed_its_target_runs_the_new_code() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_call_through_the_branch_table_after_another_thread_changed_its_target_runs_the_new_code", "ibtc");
+    run.build(31, SMALL_AT, false);
+    for (role, what, env) in [("ibtc", "copied", vec![]), ("ibtc", "mapped", vec![MAP_ON]), ("ibtc-jit", "jit", vec![])] {
+        for round in 1..=2 {
+            let r = run.run_role(role, 31, SMALL_AT, false, &env);
+            if role == "ibtc" {
+                assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what} {round}: control: its load line: {r:?}");
+            }
+            assert!(num(&r, "turns_before") >= 20_000, "{what} {round}: control: the loop ran long before the change: {r:?}");
+            assert_eq!(num(&r, "dropped"), 1, "{what} {round}: control: the block's translation was dropped: {r:?}");
+            assert_eq!(num(&r, "ended"), 1, "{what} {round}: the loop saw the new code and ended: {r:?}");
+            assert_eq!(num(&r, "calls_after_flag"), 1, "{what} {round}: the first call after the flag ran the new code: {r:?}");
+        }
+    }
+}
+
+/// A thread looping inside one translated block, which reads a flag that another thread set after it wrote a new instruction
+/// into that loop and invalidated the instruction cache over it (the guest's IC IVAU), and then executes an ISB, runs the new
+/// instruction, not its old translation: the ISB is where Arm requires a thread to see code another thread changed (the Arm
+/// ARM's rule for concurrent modification and execution of instructions). Three times. The controls: the loop turned at
+/// least 20,000 times in its translation first, and the invalidation dropped it.
+#[test]
+fn an_isb_after_another_thread_changed_the_code_runs_the_new_instruction() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::an_isb_after_another_thread_changed_the_code_runs_the_new_instruction", "isb");
+    for round in 1..=3 {
+        let r = run.run_role("isb", 32, SMALL_AT, false, &[]);
+        assert!(num(&r, "turns_before") >= 20_000, "{round}: control: the loop ran long before the change: {r:?}");
+        assert_eq!(num(&r, "translated"), 1, "{round}: control: the loop ran in its translation: {r:?}");
+        assert_eq!(num(&r, "dropped"), 1, "{round}: control: the invalidation dropped the loop's translation: {r:?}");
+        assert_eq!(num(&r, "ended"), 1, "{round}: the loop ended: {r:?}");
+        assert_eq!(num(&r, "x0"), 2, "{round}: after its ISB the loop ran the new instruction (1 is the old one's): {r:?}");
     }
 }
 

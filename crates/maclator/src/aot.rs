@@ -28,7 +28,7 @@ use crate::forksync::FMutex;
 
 const MAGIC: &[u8; 8] = b"MCLAOT04";
 /// Bump when the translator's output changes.
-const TRANSLATOR_VERSION: u32 = 26;
+const TRANSLATOR_VERSION: u32 = 27;
 
 #[derive(Clone)]
 pub(crate) struct Image {
