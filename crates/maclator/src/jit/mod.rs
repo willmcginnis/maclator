@@ -164,19 +164,24 @@ impl Ibtc {
 impl Drop for Ibtc {
     fn drop(&mut self) {
         let me = self.0.as_ptr() as usize;
-        if let Ok(mut tables) = TABLES.lock() {
-            tables.retain(|&t| t != me);
-        }
+        TABLES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&t| t != me);
     }
+}
+
+/// A key no branch can match in slot `i` of a table: a pc that equal to it would be looked up in slot `i ^ 1`. What an
+/// invalidation leaves in a slot it clears, with the slot's host word as it was (`forget_in_tables`).
+fn cleared_key(i: usize) -> u64 {
+    ((i ^ 1) as u64) << 2
 }
 
 /// Take the dropped blocks at `pcs` out of every thread's indirect-branch table, as QEMU and FEX-Emu clear every vCPU's or
 /// thread's lookup cache of what they drop: no thread's next indirect branch to one of them runs the old code, however long
-/// it stays in generated code. Only the key is cleared (a pc is never 1), and the host word is left as it was, so a
-/// thread that has just matched the key still jumps to code that exists (translated code is never freed): that one
-/// branch is the window every translator leaves. Called once the blocks have left BLOCKS (under its write lock), so an
-/// entry a dispatcher puts in its table under the read lock (`lookup_for_dispatch`) is for a block still there, or is
-/// cleared here.
+/// it stays in generated code. Only the key is changed, to one no branch can match there (`cleared_key`), and the host
+/// word is left as it was, so a thread that has just matched the key still jumps to code that exists (translated code is
+/// never freed): that one branch is the window every translator leaves. Called once the blocks have left BLOCKS (under its
+/// write lock), so an entry a dispatcher puts in its table under the read lock (`lookup_for_dispatch`) is for a block
+/// still there, or is cleared here. Past FORGET_ALL blocks, every key of every table is cleared instead: one store per
+/// slot, not a compare-and-swap per block per table, while TRANSLATE and INDEX are held.
 fn forget_in_tables(pcs: &[u64]) {
     if pcs.is_empty() {
         return;
@@ -184,18 +189,22 @@ fn forget_in_tables(pcs: &[u64]) {
     let tables = TABLES.lock().unwrap();
     for &t in tables.iter() {
         let t = t as *const [AtomicU64; 2];
-        if pcs.len() >= IBTC_SIZE {
+        if pcs.len() > FORGET_ALL {
             for i in 0..IBTC_SIZE {
-                unsafe { (*t.add(i))[0].store(1, Ordering::SeqCst) };
+                unsafe { (*t.add(i))[0].store(cleared_key(i), Ordering::SeqCst) };
             }
             continue;
         }
         for &pc in pcs {
-            let key = unsafe { &(*t.add(((pc >> 2) as usize) & (IBTC_SIZE - 1)))[0] };
-            let _ = key.compare_exchange(pc, 1, Ordering::SeqCst, Ordering::Relaxed);
+            let i = ((pc >> 2) as usize) & (IBTC_SIZE - 1);
+            let key = unsafe { &(*t.add(i))[0] };
+            let _ = key.compare_exchange(pc, cleared_key(i), Ordering::SeqCst, Ordering::Relaxed);
         }
     }
 }
+
+/// See forget_in_tables.
+const FORGET_ALL: usize = IBTC_SIZE / 8;
 static STATS_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static STATS_INSNS: AtomicU64 = AtomicU64::new(0);
 static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -983,6 +992,42 @@ pub fn run(cpu: &mut Cpu) {
         }
         cpu.exit_reason = EXIT_CONTINUE;
         cpu.exit_data = 0;
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::*;
+
+    /// A thread's table entry for a dropped block is cleared by another thread's invalidation, to a key no branch can match
+    /// in that slot, with its host word kept; one for a block not dropped is kept; and past FORGET_ALL blocks every key is
+    /// cleared the same way. The table is this thread's own (Ibtc::new registers it; dropping it at the end takes it out).
+    #[test]
+    fn a_dropped_blocks_entry_is_cleared_in_another_threads_table_to_a_key_no_branch_matches() {
+        let t = Ibtc::new();
+        // pc in slot 0, where the key the tables start with (1) is a pc a branch to address 1 would match.
+        let (pc, other) = (0x7e20_0002_0000u64, 0x7e20_0000_2000u64);
+        let (i, j) = (((pc >> 2) as usize) & (IBTC_SIZE - 1), ((other >> 2) as usize) & (IBTC_SIZE - 1));
+        assert_eq!(i, 0, "control: the dropped block's slot is 0");
+        assert_ne!(i, j, "control: two slots");
+        for (k, p, h) in [(i, pc, 0xdead_0000u64), (j, other, 0xbeef_0000)] {
+            t.0[k][1].store(h, Ordering::SeqCst);
+            t.0[k][0].store(p, Ordering::SeqCst);
+        }
+        assert!(TABLES.lock().unwrap().contains(&(t.0.as_ptr() as usize)), "control: the table is registered");
+        std::thread::spawn(move || forget_in_tables(&[pc])).join().unwrap();
+        let key = t.0[i][0].load(Ordering::SeqCst);
+        assert_ne!(key, pc, "the dropped block's key was cleared");
+        assert_ne!(((key >> 2) as usize) & (IBTC_SIZE - 1), i, "no branch can match the cleared key in its slot ({key:#x})");
+        assert_eq!(t.0[i][1].load(Ordering::SeqCst), 0xdead_0000, "its host word kept");
+        assert_eq!(t.0[j][0].load(Ordering::SeqCst), other, "another block's entry kept");
+        let many: Vec<u64> = (0..=FORGET_ALL as u64).map(|n| 0x7e30_0000_0000 + 4 * n).collect();
+        std::thread::spawn(move || forget_in_tables(&many)).join().unwrap();
+        assert!((0..IBTC_SIZE).all(|k| t.0[k][0].load(Ordering::SeqCst) == cleared_key(k)), "past FORGET_ALL every key is cleared");
+        assert!((0..IBTC_SIZE).all(|k| ((cleared_key(k) >> 2) as usize) & (IBTC_SIZE - 1) != k), "no cleared key matches in its slot");
+        let me = t.0.as_ptr() as usize;
+        drop(t);
+        assert!(!TABLES.lock().unwrap().contains(&me), "a table dropped is taken out of TABLES");
     }
 }
 

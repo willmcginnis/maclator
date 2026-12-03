@@ -46,8 +46,8 @@ pub struct Cpu {
     pub budget: u64,
     /// Host pointer to the translator's invalidation epoch, a u64 that moves each time translations are dropped.
     pub epoch: u64,
-    /// The epoch at which this thread's indirect-branch table was last emptied. While the two differ, generated code leaves
-    /// to the dispatcher at an indirect branch, instead of taking the table's entry, and at an ISB.
+    /// The epoch this thread's dispatcher last saw. While `*epoch` differs from it, a translated ISB leaves to the dispatcher
+    /// at the next instruction (translations were dropped since).
     pub epoch_seen: u64,
     /// Host function pointers called by generated code.
     pub helpers: [u64; HELPER_SLOTS],

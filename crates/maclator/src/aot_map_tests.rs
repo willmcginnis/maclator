@@ -59,8 +59,10 @@ fn guest_call(n: u64, args: &[u64]) -> i64 {
 /// A MIG request with id `id` and `body` (what follows the 24-byte header) sent to this task's own port through the
 /// guest's mach_msg2 trap (-47), as a 64-bit libsyscall's MIG stub sends one: options MACH_SEND_MSG | MACH_RCV_MSG |
 /// MACH64_SEND_KOBJECT_CALL, not vector mode, the header's fields in the registers as well as in the buffer, a reply port
-/// of this thread's (mig_get_reply_port), `descriptors` port descriptors (a complex message when not 0). The trap's answer,
-/// and the reply's RetCode (None: no reply with the request's id plus 100 came back).
+/// of this thread's (mig_get_reply_port), `descriptors` port descriptors (a complex message when not 0). The engine's own
+/// reads of guest memory (guestmem::read, mach_vm_read_overwrite) are refused over the buffer meanwhile, as a process whose
+/// policy refuses that call has them: the message route must not depend on them. The trap's answer, and the reply's
+/// RetCode (None: no reply with the request's id plus 100 came back).
 fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32) -> (i64, Option<i32>) {
     extern "C" {
         fn mig_get_reply_port() -> u32;
@@ -85,7 +87,11 @@ fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32) -> (i64, Option<i32>) {
         buf.len() as u64,
         0,
     ];
+    let (lo, hi) = (buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64);
+    crate::guestmem::REFUSE_READS_IN.with(|c| c.set((lo, hi)));
+    assert!(!crate::guestmem::read(lo, &mut [0u8; 8]), "control: the engine's reads of the buffer are refused");
     let r = guest_call((-47i64) as u64, &args);
+    crate::guestmem::REFUSE_READS_IN.with(|c| c.set((0, 0)));
     let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
     (r, (u32_at(20) == id + 100).then(|| u32_at(32) as i32))
 }
@@ -746,11 +752,14 @@ fn isb_in_child() {
     let cell = loop_cell();
     let t = spawn_guest_loop(SMALL_AT_2, 0, cell.as_ptr() as u64);
     let turns = wait_turns(cell, 20_000);
-    let translated = crate::jit::lookup(SMALL_AT_2).is_some();
+    // The loop's translation now; once dropped, the loop may well translate itself again (fixed, it leaves at its ISB and
+    // comes back to its start), so "dropped" is "not this translation", not "none".
+    let before = crate::jit::lookup(SMALL_AT_2);
+    let translated = before.is_some();
     unsafe { ((SMALL_AT_2 + ISB_NEW_AT) as *mut u32).write_volatile(ISB_NEW) };
     let mut cpu = maclator_core::cpu::Cpu::new();
     assert!(crate::engine::handle_exit(&mut cpu, maclator_core::interp::Exit::IcInvalidate(SMALL_AT_2 + ISB_NEW_AT)), "the IC IVAU");
-    let dropped = crate::jit::lookup(SMALL_AT_2).is_none();
+    let dropped = translated && crate::jit::lookup(SMALL_AT_2) != before;
     cell[0].store(1, Ordering::SeqCst);
     let (ended, answer) = wait_answer(cell, t);
     write_report(&report, &format!("turns_before={turns}\ntranslated={}\ndropped={}\nended={}\nx0={answer}\n", translated as u8, dropped as u8, ended as u8));

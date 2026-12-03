@@ -3258,17 +3258,28 @@ fn vm_message(id: u32, msg: &[u8]) -> Option<VmMessage> {
             if u32_at(88)? & VM_PROT_EXECUTE == 0 {
                 return None;
             }
-            let fixed = u32_at(72)? & VM_FLAGS_ANYWHERE == 0;
-            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: u64_at(56)?, address_in_reply: true })
+            let (flags, offset) = (u32_at(72)?, u64_at(76)?);
+            let fixed = flags & VM_FLAGS_ANYWHERE == 0;
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(u64_at(56)?, offset, flags), address_in_reply: true })
         }
         // One port descriptor (the source task) @28, NDR@40, target_address@48, size@56, mask@64, flags@72, src_address@76,
         // copy@84, then the protections (remap_new) and inheritance.
         4813 | 4821 => {
-            let fixed = u32_at(72)? & VM_FLAGS_ANYWHERE == 0;
-            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: u64_at(56)?, address_in_reply: true })
+            let (flags, src) = (u32_at(72)?, u64_at(76)?);
+            let fixed = flags & VM_FLAGS_ANYWHERE == 0;
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: data_size(u64_at(56)?, src, flags), address_in_reply: true })
         }
         _ => None,
     }
+}
+
+/// How far from the address it returns a map or remap's data can reach: `size`, and, unless VM_FLAGS_RETURN_DATA_ADDR asked
+/// for the data's own address, what the source or offset `from` lies past the start of its page (the kernel maps from that
+/// page's start and returns the mapping's: xnu's vm_map_remap and vm_map_enter_mem_object). A guest page (16 KiB) is the
+/// most that can be, whatever the host's page size.
+fn data_size(size: u64, from: u64, flags: u32) -> u64 {
+    const VM_FLAGS_RETURN_DATA_ADDR: u32 = 0x0010_0000;
+    if flags & VM_FLAGS_RETURN_DATA_ADDR != 0 { size } else { size.saturating_add(from & 0x3fff) }
 }
 
 /// The range a VM request (`m`) changed, given whether its send was done (`sent`) and the bytes now in its buffer (`reply`:
@@ -3291,6 +3302,14 @@ fn vm_message_changed(m: &VmMessage, sent: bool, reply: &[u8]) -> Option<(u64, u
         }
     }
     m.at.map(|a| (a, m.size))
+}
+
+/// `n` bytes of the guest's message buffer at `addr`, read directly: the kernel reads (and, receiving, writes) this same
+/// buffer in the same call, and the header's fields are read the same way.
+fn message_bytes(addr: u64, n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, b.as_mut_ptr(), n) };
+    b
 }
 
 /// Whether a mach_msg2 call's answer says its send was done: MACH_MSG_SUCCESS, or a receive error (MACH_RCV_*, 0x10004000
@@ -3334,6 +3353,24 @@ mod vm_message_tests {
             assert_eq!(vm_message_changed(&f, true, &reply(id + 100, 0, 0x2000_0000)), Some((0x2000_0000, 0x4000)), "{id}");
             assert_eq!(vm_message_changed(&f, true, &remap(id, 0x4000, 0x2000_0000)), Some((0x2000_0000, 0x4000)), "{id}: no reply");
             assert_eq!(vm_message_changed(&f, false, &reply(id + 100, 0, 0x2000_0000)), None, "{id}: not sent");
+        }
+    }
+
+    /// A map or remap whose source (or memory object's offset) is not at a page's start reaches past its size from the page
+    /// start it is mapped at, unless it asked for the data's own address (VM_FLAGS_RETURN_DATA_ADDR).
+    #[test]
+    fn a_map_or_remap_from_inside_a_page_reaches_past_its_size() {
+        for id in [4813, 4821, 4811] {
+            let req = |flags: u32| {
+                let mut b = remap(id, flags, 0x2000_0000);
+                b[76..84].copy_from_slice(&0x5000_1234u64.to_le_bytes()[..]);
+                b[88..92].copy_from_slice(&5u32.to_le_bytes()[..]);
+                b
+            };
+            let m = vm_message(id, &req(0x4000)).expect("a change");
+            assert_eq!(m.size, 0x4000 + 0x1234, "{id}: the page offset of the source is added");
+            let d = vm_message(id, &req(0x4000 | 0x0010_0000)).expect("a change");
+            assert_eq!(d.size, 0x4000, "{id}: not with VM_FLAGS_RETURN_DATA_ADDR");
         }
     }
 
@@ -3464,7 +3501,9 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // ...and the port it was sent to (for task_threads, the task its thread ports belong to).
     let req_port = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 8) as *const u32) } } else { 0 };
     // A VM request to this task sent as a message (not vector mode: then x0 is not the message), its id and port read
-    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it.
+    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it. Read
+    // directly, as the lines above read its header: the kernel reads these bytes in this call, and a policy that refuses
+    // mach_vm_read_overwrite (guestmem::read) would otherwise hide the request.
     const MACH_SEND_MSG: u64 = 1;
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
     let msg_id = (args[4] >> 32) as u32;
@@ -3475,8 +3514,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         && args[1] & MACH64_MSG_VECTOR == 0
         && args[3] as u32 == crate::guestmem::task()
     {
-        let mut b = vec![0u8; ((args[2] >> 32) as usize).min(128)];
-        if crate::guestmem::read(args[0], &mut b) { vm_message(msg_id, &b) } else { None }
+        vm_message(msg_id, &message_bytes(args[0], ((args[2] >> 32) as usize).min(100)))
     } else {
         None
     };
@@ -3504,11 +3542,9 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
     // that are no longer its code's, as for the traps below.
     if let Some(m) = vm_msg {
-        let mut reply = vec![0u8; (args[6] as u32 as usize).min(64)];
-        if !crate::guestmem::read(args[0], &mut reply) {
-            reply.clear();
-        }
-        if let Some((at, len)) = vm_message_changed(&m, msg2_sent(r.rax), &reply) {
+        let sent = msg2_sent(r.rax);
+        let reply = if sent { message_bytes(args[0], (args[6] as u32 as usize).min(52)) } else { Vec::new() };
+        if let Some((at, len)) = vm_message_changed(&m, sent, &reply) {
             if trace {
                 eprintln!("[mach] msg2 to this task changed code at {at:#x}+{len:#x} (reply id {}): its translations are dropped", m.reply_id);
             }
