@@ -64,6 +64,15 @@ pub fn exec_failed() {
 static SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// The longest a save waits for another thread's to end before it leaves its request for the next save.
 const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// SAVE_WAIT, or in tests the wait MCL_TEST_SAVE_WAIT_MS gives, so a test controls how long a save waits.
+fn save_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(ms) = std::env::var("MCL_TEST_SAVE_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return std::time::Duration::from_millis(ms);
+    }
+    SAVE_WAIT
+}
 /// Tests: how many times a save has looked again for another thread's to end.
 #[cfg(test)]
 static TEST_SAVE_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -850,7 +859,7 @@ pub fn save_profile() {
     // Another thread's save is under way: wait for it to end, then save what this thread ran (the execve or exit this
     // save comes before may be the process's last chance). After SAVE_WAIT (a build in this process, MACLATOR_AOT_SYNC,
     // can take longer) the request is left for the next save.
-    let until = std::time::Instant::now() + SAVE_WAIT;
+    let until = std::time::Instant::now() + save_wait();
     while SAVE_RUNNING.swap(true, Ordering::SeqCst) {
         if std::time::Instant::now() >= until {
             SAVED.store(false, Ordering::SeqCst);

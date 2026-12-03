@@ -238,6 +238,41 @@ fn exit_in_child() {
         crate::syscalls::handle_svc(&mut cpu);
         panic!("the guest's exit came back");
     }
+    // MCL_ONCE_SAVE_TIMEOUT (a report file): a save on another thread that builds in this process (MACLATOR_AOT_SYNC), its
+    // build held until the file MCL_TEST_BUILD_HOLD_FILE names exists. Meanwhile a third thread, after a failed execve (so it
+    // may save again), runs a block (left in its own batch: fewer than the 256 that publish one) and asks to save; that save
+    // waits MCL_TEST_SAVE_WAIT_MS for the other, gives up, and the thread ends. Then the build is let go, and once its save
+    // is over this thread saves. The report: whether the third thread's save gave up while the other was under way, and
+    // whether its block reached the profile.
+    if let Ok(report) = std::env::var("MCL_ONCE_SAVE_TIMEOUT") {
+        let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
+        let (start, end) = map_code(CODE_AT);
+        register_main(&path_of(tag), uuid(tag), start, end, vec![start]);
+        let log = std::path::PathBuf::from(std::env::var_os("MCL_TEST_BUILD_LOG").unwrap());
+        let release = std::path::PathBuf::from(std::env::var_os("MCL_TEST_BUILD_HOLD_FILE").unwrap());
+        let starts = || std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.starts_with("start ")).count();
+        note_translated(start);
+        let saver = std::thread::spawn(save_profile);
+        let until = Instant::now() + Duration::from_secs(20);
+        while starts() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(starts(), 1, "the other thread's save began its build");
+        let gave_up = std::thread::spawn(move || {
+            exec_failed();
+            note_translated(start + 8);
+            save_profile();
+            SAVE_RUNNING.load(Ordering::SeqCst)
+        })
+        .join()
+        .unwrap();
+        std::fs::write(&release, "").unwrap();
+        saver.join().unwrap();
+        save_profile();
+        let has = read_profile(&cache_dir().join(format!("{}.profile", key_of(tag)))).contains(&(start + 8));
+        std::fs::write(report, format!("gave-up {gave_up} has-block {has}")).unwrap();
+        return;
+    }
     if let Ok(tag) = std::env::var("MCL_ONCE_LIB") {
         // A library: registered as dyld's mapping registers it, run, and (MCL_ONCE_REPLACE) another library mapped over
         // its addresses before the exit: its header now names that one.
@@ -927,4 +962,28 @@ fn a_save_asked_for_while_another_thread_saves_waits_for_the_next() {
     let blocks: Vec<u64> = read_profile(&r.cache().join(format!("{}.profile", key_of(49)))).into_iter().collect();
     assert_eq!(blocks, vec![CODE_AT, CODE_AT + 4], "the profile after the exit: the block run after the failed execve");
     assert_eq!(read(child_store.join("child-saved")), "true", "the fork child's save");
+}
+
+/// A save that gives up waiting for another thread's (here after a test's short wait) has published what its thread ran
+/// first, so the next save writes it though that thread has ended. The control: that save did give up while the other was
+/// still under way.
+#[test]
+fn a_save_that_gives_up_waiting_leaves_its_threads_blocks_to_the_next_save() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_save_that_gives_up_waiting_leaves_its_threads_blocks_to_the_next_save", "savetimeout");
+    let report = r.dir.join("save-timeout.txt");
+    let release = r.dir.join("release-build");
+    r.exit(
+        50,
+        0,
+        &[
+            ("MCL_ONCE_SAVE_TIMEOUT", report.to_str().unwrap()),
+            ("MACLATOR_AOT_SYNC", "1"),
+            ("MCL_TEST_BUILD_HOLD_FILE", release.to_str().unwrap()),
+            ("MCL_TEST_SAVE_WAIT_MS", "300"),
+        ],
+    );
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(text.starts_with("gave-up true "), "control: the third thread's save gave up while the other was under way: {text}");
+    assert_eq!(text, "gave-up true has-block true", "its block reached the profile at the next save");
 }
