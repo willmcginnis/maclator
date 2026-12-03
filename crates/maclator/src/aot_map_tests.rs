@@ -44,6 +44,8 @@ pub(super) fn after_checks(path: &std::path::Path) {
 static DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 static DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 static DUP2_ANSWERED_BEFORE_LOAD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// Whether that dup2 had come to the engine's descriptor lock before the load went on (the test's control).
+static DUP2_CAME_TO_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// The guest's system call `n` with `args`, made now on this thread: its answer (x0, or minus the errno).
 fn guest_call(n: u64, args: &[u64]) -> i64 {
@@ -84,6 +86,7 @@ fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     while crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) == asking && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(1));
     }
+    DUP2_CAME_TO_LOCK.store(crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) != asking, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(500));
     DUP2_ANSWERED_BEFORE_LOAD.store((DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
 }
@@ -344,10 +347,11 @@ fn load_in_child() {
         let decoy = std::path::PathBuf::from(std::env::var_os("MCL_MAP_DUP2_AFTER_CHECKS").unwrap());
         let is_decoy = fd_identity(target as i32) == Some(path_identity(&decoy));
         r += &format!(
-            "dup2_target={target}\ndup2_answer={}\ndup2_answered_before_load={}\nfd_after_is_decoy={}\n",
+            "dup2_target={target}\ndup2_answer={}\ndup2_answered_before_load={}\nfd_after_is_decoy={}\ndup2_came_to_lock={}\n",
             DUP2_ANSWER.load(Ordering::SeqCst),
             DUP2_ANSWERED_BEFORE_LOAD.load(Ordering::SeqCst),
-            is_decoy as u8
+            is_decoy as u8,
+            DUP2_CAME_TO_LOCK.load(Ordering::SeqCst) as u8
         );
     }
     let host = crate::jit::lookup(start);
@@ -980,6 +984,7 @@ fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
         let r = run.load(15, SMALL_AT, false, &env);
         assert!(num(&r, "dup2_target") >= 3, "{what}: control: the descriptor the load read was found: {r:?}");
         assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "{what}: the checked translation runs, not the decoy: {r:?}");
+        assert_eq!(num(&r, "dup2_came_to_lock"), 1, "{what}: control: the guest's dup2 came to the lock before the load went on: {r:?}");
         assert_eq!(num(&r, "dup2_answered_before_load"), 0, "{what}: the guest's dup2 waited for the load: {r:?}");
         assert_eq!(get(&r, "dup2_answer"), get(&r, "dup2_target"), "{what}: and then succeeded, onto that number: {r:?}");
         assert_eq!(num(&r, "fd_after_is_decoy"), 1, "{what}: the guest's file is at that number afterwards: {r:?}");

@@ -67,8 +67,8 @@ pub(super) fn build_hook(img: &Image, what: &str) {
             std::thread::sleep(Duration::from_millis(ms));
         }
         // MCL_TEST_BUILD_HOLD_FILE: the first build this process starts waits until that file exists, which only the
-        // test makes; any later one goes ahead. A hold the test never ends goes on after 600 s and writes a "hold-timeout"
-        // line, which the test reads as a failure, so it neither hangs nor passes on a wait it did not control.
+        // test makes; any later one goes ahead. A hold the test never ends stops after 600 s: it writes a "hold-timeout"
+        // line and ends the process, so the test fails rather than hangs or passes on a wait it did not control.
         static HELD_ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if let Some(release) = release {
             if !HELD_ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -79,7 +79,8 @@ pub(super) fn build_hook(img: &Image, what: &str) {
                         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&log) {
                             let _ = f.write_all(format!("hold-timeout pid={} key={} t={ns}\n", std::process::id(), img.key).as_bytes());
                         }
-                        break;
+                        // The exit fails, whether or not the line could be written: the test reads it as a failure.
+                        std::process::abort();
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -94,6 +95,8 @@ pub(super) fn build_hook(img: &Image, what: &str) {
 static SAVE_DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 static SAVE_DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 static SAVE_DUP2_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether that dup2 had come to the engine's descriptor lock before the save went on (the test's control).
+static SAVE_DUP2_CAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SAVE_DUP2_AT_END: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
 /// Called by save_profile just before it lets its section go (before its fork): whether save_section_hook's dup2 has
@@ -130,6 +133,7 @@ pub(super) fn save_section_hook() {
     while crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) == asking && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(1));
     }
+    SAVE_DUP2_CAME.store(crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) != asking, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(300));
     SAVE_DUP2_BEFORE.store(SAVE_DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN, Ordering::SeqCst);
 }
@@ -442,11 +446,12 @@ fn exit_in_child() {
         std::fs::write(
             report,
             format!(
-                "target {target} answered-before {} answer {} null-at-target {} answered-at-end {}",
+                "target {target} answered-before {} answer {} null-at-target {} answered-at-end {} came-to-lock {}",
                 SAVE_DUP2_BEFORE.load(Ordering::SeqCst),
                 SAVE_DUP2_ANSWER.load(Ordering::SeqCst),
                 at_target.is_some() && at_target == null,
-                SAVE_DUP2_AT_END.load(Ordering::SeqCst)
+                SAVE_DUP2_AT_END.load(Ordering::SeqCst),
+                SAVE_DUP2_CAME.load(Ordering::SeqCst)
             ),
         )
         .unwrap();
@@ -1211,7 +1216,8 @@ fn a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open() {
     r.exit(51, 0, &[("MCL_ONCE_DUP2_DURING_SAVE", report.to_str().unwrap())]);
     let text = std::fs::read_to_string(&report).unwrap();
     let f: Vec<&str> = text.split(' ').collect();
-    assert!(f.len() == 10 && f[1].parse::<i64>().is_ok_and(|t| t >= 3), "control: the dup2 was aimed at a free number: {text}");
+    assert!(f.len() == 12 && f[1].parse::<i64>().is_ok_and(|t| t >= 3), "control: the dup2 was aimed at a free number: {text}");
+    assert_eq!(f[11], "true", "control: the guest's dup2 came to the lock before the save went on: {text}");
     assert_eq!(f[9], "0", "control and claim: the save reached its fork, the dup2 still waiting: {text}");
     assert_eq!(f[3], "false", "the guest's dup2 waited while the save had the store open: {text}");
     assert_eq!((f[5], f[7]), (f[1], "true"), "and then took effect, /dev/null at that number: {text}");
