@@ -444,7 +444,8 @@ impl Run {
         self.dir.join("builds.log")
     }
 
-    /// The command for one exit of image `tag` that ran block `block`, with `env` added.
+    /// The command for one exit of image `tag` that ran block `block`, with `env` added. Every other setting an exit can
+    /// read is cleared (`every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command`).
     fn exit_cmd(&self, tag: u8, block: u64, env: &[(&str, &str)]) -> std::process::Command {
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", self.test, "--test-threads=1", "--nocapture"])
@@ -453,27 +454,23 @@ impl Run {
             .env("MCL_ONCE_BLOCK", block.to_string())
             .env("MACLATOR_CACHE", self.cache())
             .env("MCL_TEST_BUILD_LOG", self.log())
-            .env_remove("MACLATOR_AOT_SYNC")
-            .env_remove("MACLATOR_NO_AOT_BUILD")
-            .env_remove("MACLATOR_AOT_DONE_FILE")
-            .env_remove("MCL_TEST_BUILD_DELAY_MS")
-            .env_remove("MCL_TEST_ENGINE_ID")
-            .env_remove("MCL_TEST_FREE_BYTES")
-            .env_remove("MCL_TEST_BOOT")
-            .env_remove("MCL_ONCE_SLID")
-            .env_remove("MCL_ONCE_HOLD")
-            .env_remove("MCL_ONCE_LIB")
-            .env_remove("MCL_ONCE_REPLACE")
-            .env_remove("MCL_ONCE_UNMAPPED")
-            .env_remove("MCL_ONCE_NOLOAD")
-            .env_remove("MCL_ONCE_LIB_AGAIN")
-            .env_remove("MCL_ONCE_TAG2")
-            .env_remove("MCL_TEST_NO_ROOM_IF")
-            .env_remove("MCL_ONCE_EXEC")
-            .env_remove("MCL_ONCE_EXEC_REPORT")
-            .env_remove("MCL_ONCE_EXEC_TAG2")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
+        for k in [
+            "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE",
+            "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT",
+            "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
+            "MCL_TEST_MMAP_ERRNO",
+            "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE", "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD",
+            "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT", "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL",
+            "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
+            "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
+            "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
+            "MCL_MAP_PUBLISH_LOG", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY", "MCL_MAP_WHY_OUT",
+            "MCL_AOT_DONE", "MCL_AOT_PROFILE", "MCL_AOT_SBX", "MCL_AOT_TMP_LEFT", "MCL_AOT_UMASK",
+        ] {
+            c.env_remove(k);
+        }
         for (k, v) in env {
             c.env(k, v);
         }
@@ -986,4 +983,30 @@ fn a_save_that_gives_up_waiting_leaves_its_threads_blocks_to_the_next_save() {
     let text = std::fs::read_to_string(&report).unwrap();
     assert!(text.starts_with("gave-up true "), "control: the third thread's save gave up while the other was under way: {text}");
     assert_eq!(text, "gave-up true has-block true", "its block reached the profile at the next save");
+}
+
+/// Every test setting an exit can read (an MCL_ name given to std::env::var or var_os in the store's code, these tests or
+/// the mapping tests, whose hooks run in an exit too) is set or cleared by exit_cmd, so an exit does only what its test
+/// asks, whatever the environment the tests were started in. The control: the scan finds settings it must.
+#[test]
+fn every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command() {
+    let mut names = std::collections::BTreeSet::new();
+    for text in [include_str!("aot.rs"), include_str!("aot_once_tests.rs"), include_str!("aot_map_tests.rs")] {
+        for call in ["var(\"", "var_os(\""] {
+            for (i, _) in text.match_indices(call) {
+                let name: String = text[i + call.len()..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+                if name.starts_with("MCL_") {
+                    names.insert(name);
+                }
+            }
+        }
+    }
+    for known in ["MCL_ONCE_TAG", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_HOLD_FILE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_CS_FLAGS"] {
+        assert!(names.contains(known), "control: the scan finds {known}: {names:?}");
+    }
+    let r = Run::new("aot::once_tests::every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command", "envscan");
+    let cmd = r.exit_cmd(1, 0, &[]);
+    let given: std::collections::BTreeSet<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    let missing: Vec<&String> = names.iter().filter(|n| !given.contains(*n)).collect();
+    assert!(missing.is_empty(), "settings an exit can read that its command neither sets nor clears: {missing:?}");
 }
