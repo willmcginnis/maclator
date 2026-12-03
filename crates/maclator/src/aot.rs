@@ -41,6 +41,9 @@ pub(crate) struct Image {
     loaded: bool,
     /// Whether a cache for this translator version was successfully loaded.
     cached: bool,
+    /// Its code changed in this process (code mapped or made executable over it, or written and its instruction cache
+    /// invalidated: jit::invalidate_range), so what this process holds there is no source for its build or its profile.
+    changed: bool,
 }
 
 pub(crate) static IMAGES: FMutex<Vec<Image>> = FMutex::new(Vec::new());
@@ -316,13 +319,13 @@ fn flags_word() -> u32 {
 /// Register the main executable (mapped at a fixed address).
 pub fn register_main(path: &str, uuid: [u8; 16], start: u64, end: u64, entries: Vec<u64>) {
     let key = image_key("main", &uuid, path, start);
-    add_image(Image { name: path.rsplit('/').next().unwrap_or(path).to_string(), key, start, end, entries, loaded: false, cached: false });
+    add_image(Image { name: path.rsplit('/').next().unwrap_or(path).to_string(), key, start, end, entries, loaded: false, cached: false, changed: false });
 }
 
 /// Register dyld (also mapped at a fixed address).
 pub fn register_dyld(path: &str, uuid: [u8; 16], start: u64, end: u64) {
     let key = image_key("dyld", &uuid, path, start);
-    add_image(Image { name: "dyld".into(), key, start, end, entries: vec![], loaded: false, cached: false });
+    add_image(Image { name: "dyld".into(), key, start, end, entries: vec![], loaded: false, cached: false, changed: false });
 }
 
 /// The AOT and profile identity of the shared cache: its UUID and the base it is mapped at. Like an image's
@@ -334,7 +337,7 @@ fn cache_key(uuid: &[u8; 16], start: u64) -> String {
 /// Register the shared cache once dyld has had us map it.
 pub fn register_cache(uuid: [u8; 16], start: u64, end: u64) {
     let key = cache_key(&uuid, start);
-    add_image(Image { name: "dyld_shared_cache".into(), key, start, end, entries: vec![], loaded: false, cached: false });
+    add_image(Image { name: "dyld_shared_cache".into(), key, start, end, entries: vec![], loaded: false, cached: false, changed: false });
     ensure_loaded();
 }
 
@@ -395,7 +398,7 @@ pub fn register_image_at(addr: u64) {
     if std::env::var_os("MACLATOR_STATS").is_some() {
         eprintln!("[maclator] aot: registered image {key} [{start:#x}, {end:#x})");
     }
-    add_image(Image { name: format!("lib-{}", &hex(&uuid)[..8]), key, start, end, entries: vec![], loaded: false, cached: false });
+    add_image(Image { name: format!("lib-{}", &hex(&uuid)[..8]), key, start, end, entries: vec![], loaded: false, cached: false, changed: false });
     ensure_loaded();
 }
 
@@ -495,19 +498,21 @@ pub fn ensure_loaded() {
     }
 }
 
-/// The ranges of the images whose translation was loaded and that overlap [addr, end): new code was mapped there, or code
-/// there changed, so their translations are not this process's to run any more (jit::invalidate_range drops their blocks).
-/// Each is marked as running from no translation (`cached`), so it is named once, and its next save treats it as an image
-/// this run did not load a translation for. Its translation is not loaded again in this process, even when the same image
-/// is mapped back at its address (its key is registered already, and `loaded` stays set): another image may share the
-/// range by then, and a reload could put the old code over it. That costs speed only.
+/// New code was mapped over [addr, end), or code there changed (jit::invalidate_range). Every image that overlaps it is
+/// marked `changed`: this process's copy of its code is not the image's any more, so its save neither builds it nor writes
+/// its profile (a build reads the code from this process's memory, and would publish the changed code under the image's
+/// key for every later run). Returned: the ranges of those whose translation was loaded, which are not this process's to
+/// run any more (jit::invalidate_range drops their blocks); each is marked as running from no translation (`cached`), so
+/// it is named once. Its translation is not loaded again in this process, even when the same image is mapped back at its
+/// address (its key is registered already, and `loaded` stays set): another image may share the range by then, and a
+/// reload could put the old code over it. That costs speed only.
 pub(crate) fn take_translated_overlapping(addr: u64, end: u64) -> Vec<(u64, u64)> {
     let mut imgs = IMAGES.lock().unwrap();
     imgs.iter_mut()
-        .filter(|i| i.cached && i.start < end && addr < i.end)
-        .map(|i| {
-            i.cached = false;
-            (i.start, i.end)
+        .filter(|i| i.start < end && addr < i.end)
+        .filter_map(|i| {
+            i.changed = true;
+            std::mem::replace(&mut i.cached, false).then_some((i.start, i.end))
         })
         .collect()
 }
@@ -910,6 +915,11 @@ pub fn save_profile() {
     let read = crate::jit::guest_reader();
     for (i, img) in imgs.iter().enumerate() {
         if !still_there(img, &read) {
+            continue;
+        }
+        // Its code changed in this process (take_translated_overlapping): what this process holds there is not the image.
+        if img.changed {
+            trace_build(format_args!("{}: not saving (its code changed in this process)", img.name));
             continue;
         }
         let path = file_for(img, "profile");
@@ -1794,21 +1804,37 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
 }
 
 /// Flush the temporary file `tmp`, open as `f`, to the disk: fcntl F_FULLFSYNC, the call fsync(2) names for data that must
-/// reach permanent storage, or, where the file system does not take it, fsync, as SQLite does on Apple's systems.
+/// reach permanent storage; where the file system does not take it (ENOTSUP: an SMB volume), fsync, as Go's os.File.Sync
+/// does on Apple's systems. Any other error (EIO) is the file's, and it is not published. Interrupted calls are made again.
 fn synced(f: &std::fs::File, tmp: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();
-    // Tests: MCL_TEST_NO_FULLFSYNC makes F_FULLFSYNC fail, as a file system that does not take it would.
+    let again = |call: &dyn Fn() -> i32| loop {
+        if call() == 0 {
+            return 0;
+        }
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        if e != libc::EINTR {
+            return e;
+        }
+    };
+    // Tests: MCL_TEST_FULLFSYNC_ERRNO=<n> makes F_FULLFSYNC fail with errno n.
     #[cfg(test)]
-    let refused = std::env::var_os("MCL_TEST_NO_FULLFSYNC").is_some();
+    let forced = std::env::var("MCL_TEST_FULLFSYNC_ERRNO").ok().and_then(|v| v.parse::<i32>().ok());
     #[cfg(not(test))]
-    let refused = false;
-    let how = if !refused && unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
-        "F_FULLFSYNC"
-    } else if unsafe { libc::fsync(fd) } == 0 {
-        "fsync"
-    } else {
-        return Err(std::io::Error::last_os_error());
+    let forced: Option<i32> = None;
+    let full = forced.unwrap_or_else(|| again(&|| unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }));
+    let how = match full {
+        0 => "F_FULLFSYNC",
+        libc::ENOTSUP => match again(&|| unsafe { libc::fsync(fd) }) {
+            0 => "fsync",
+            e => return Err(std::io::Error::from_raw_os_error(e)),
+        },
+        e => {
+            #[cfg(test)]
+            map_tests::publish_hook(&format!("sync-failed {e}"), tmp);
+            return Err(std::io::Error::from_raw_os_error(e));
+        }
     };
     #[cfg(test)]
     map_tests::publish_hook(&format!("synced {how}"), tmp);
@@ -1880,7 +1906,7 @@ pub fn build_standalone(path: &str) -> std::io::Result<usize> {
     let img_start = lo.wrapping_add(slide);
     let img_end = hi.wrapping_add(slide);
     let key = image_key("main", &m.uuid, path, img_start);
-    let img = Image { name: path.to_string(), key, start: img_start, end: img_end, entries, loaded: false, cached: false };
+    let img = Image { name: path.to_string(), key, start: img_start, end: img_end, entries, loaded: false, cached: false, changed: false };
     if !owned_dir(&cache_dir(), unsafe { libc::geteuid() }) {
         return Err(std::io::Error::other("the cache directory is not ours alone"));
     }
@@ -1958,7 +1984,7 @@ mod tests {
     #[test]
     fn a_build_with_nothing_to_translate_reports_nothing_published() {
         // Low guest addresses are never mapped in this process, so no block there can be read.
-        let img = Image { name: "x".into(), key: format!("skip-{}", std::process::id()), start: 0x1000, end: 0x2000, entries: vec![], loaded: false, cached: false };
+        let img = Image { name: "x".into(), key: format!("skip-{}", std::process::id()), start: 0x1000, end: 0x2000, entries: vec![], loaded: false, cached: false, changed: false };
         assert_eq!(build(&img, &BTreeSet::from([0x1000u64])).unwrap(), false, "nothing could be read, so nothing was published");
         assert!(!file_for(&img, "aot").exists(), "and no file was written");
     }
@@ -2072,7 +2098,7 @@ mod owner_tests {
             assert_eq!(mode(&plain), 0o664, "control: the umask applies to a plain create");
             let code = rets();
             let (start, end) = (code.as_ptr() as u64, code.as_ptr() as u64 + 4 * code.len() as u64);
-            let img = Image { name: "t".into(), key: "umask-test".into(), start, end, entries: vec![], loaded: false, cached: false };
+            let img = Image { name: "t".into(), key: "umask-test".into(), start, end, entries: vec![], loaded: false, cached: false, changed: false };
             assert!(build(&img, &BTreeSet::from([start])).unwrap(), "build published a file");
             let p = file_for(&img, "aot");
             assert_eq!(mode(&p), 0o600, "the published file is ours alone");
@@ -2113,7 +2139,7 @@ mod owner_tests {
         if let Some(marker) = std::env::var_os("MCL_AOT_TMP_LEFT") {
             let code = rets();
             let (start, end) = (code.as_ptr() as u64, code.as_ptr() as u64 + 4 * code.len() as u64);
-            let img = Image { name: "t".into(), key: "tmp-left".into(), start, end, entries: vec![], loaded: false, cached: false };
+            let img = Image { name: "t".into(), key: "tmp-left".into(), start, end, entries: vec![], loaded: false, cached: false, changed: false };
             let d = cache_dir();
             // The published file's name is taken by a directory, so the rename that would publish it fails.
             std::fs::create_dir_all(d.join("tmp-left.aot").join("x")).unwrap();

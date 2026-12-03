@@ -22,7 +22,7 @@ extern "C" {
 /// access would depend on that copyout succeeding and naming the control port. A process has been seen where it
 /// did not: every read through the function's answer failed with MACH_SEND_INVALID_DEST while reads through this
 /// name, in the same process at the same moment, succeeded.
-fn task() -> u32 {
+pub(crate) fn task() -> u32 {
     unsafe { std::ptr::addr_of!(mach_task_self_).read_volatile() }
 }
 

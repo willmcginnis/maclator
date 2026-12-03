@@ -198,22 +198,57 @@ fn bsd_svc(cpu: &mut Cpu, num: i32) {
 /// cache and optional Xcode component overlay without changing the host files.
 pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::HashMap<i32, String>>> = crate::forksync::FMutex::new(None);
 
-/// The guest's close, close_nocancel and dup2, the calls that can close the file open at a number or put another file
-/// there, take this to read; the engine takes it to write while it has the AOT store's files open in the table it shares
-/// with the guest (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest
-/// thread's call on a number that is not open then waits until the engine has closed its own, so the engine's open cannot
-/// land on that number in between and lose its file to the guest's call; a call on a number that is open goes on at once
-/// (it is not a store file of the engine's: those are open only within the section). Every other call that makes a
-/// descriptor takes a free number. Natively the engine's descriptors are not there at all; the guest sees no other
-/// difference than the wait.
+/// The guest's calls that close the file open at a number, put another file there, or copy the file open at one (close,
+/// close_nocancel, dup2, dup, fcntl's F_DUPFD and F_DUPFD_CLOEXEC) take this to read (`guest_descriptor_call`); the engine
+/// takes it to write while it has the AOT store's files open in the table it shares with the guest
+/// (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest call that names a
+/// number not open then waits until the engine has closed its own, so the engine's open cannot land on that number in
+/// between: a close or dup2 would lose the engine its file, and a dup2 or dup from it would hand the guest a store file
+/// where natively it gets EBADF. A call whose numbers are all open goes on at once (none is a store file of the engine's:
+/// those are open only within the section). Natively the engine's descriptors are not there at all. Besides the wait, the
+/// guest can still see them in one way, as before this lock (the table is shared): a descriptor the guest makes while a
+/// store file is open gets another number than it would natively, or EMFILE at the table's limit. Other calls on a number
+/// not open (read, write, fstat) are not held either.
 pub(crate) static GUEST_DESCRIPTOR_CHANGES: crate::forksync::FRwLock<()> = crate::forksync::FRwLock::new(());
 
-/// Tests: the next guest close or dup2 pauses this long (ms) after its check and before its host call, as one that blocks
-/// would, and says it is pausing.
+/// Tests: a barrier between a guest descriptor call's check and its host call (`guest_descriptor_call`). Armed (1), the
+/// next call to reach it says so (2), with the lock held or let go as the check decided, and waits until it is released
+/// (3); after 120 s it goes on and sets TEST_CALL_BARRIER_TIMED_OUT, so a test fails rather than hangs.
 #[cfg(test)]
-pub(crate) static TEST_CLOSE_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TEST_CALL_BARRIER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 #[cfg(test)]
-pub(crate) static TEST_CLOSE_PAUSING: AtomicBool = AtomicBool::new(false);
+pub(crate) static TEST_CALL_BARRIER_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+/// Tests: guest descriptor calls that have come to the lock (counted just before they ask for it), so a test can tell a
+/// call that waits there from one not yet under way.
+#[cfg(test)]
+pub(crate) static TEST_CALLS_ASKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For a guest call that closes, replaces or copies descriptors: GUEST_DESCRIPTOR_CHANGES to read, kept (returned) when any
+/// of `fds` is not open, let go when all are.
+fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'static, ()>> {
+    #[cfg(test)]
+    TEST_CALLS_ASKING.fetch_add(1, Ordering::SeqCst);
+    let changing = GUEST_DESCRIPTOR_CHANGES.read().unwrap();
+    let all_open = fds.iter().all(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+    let held = if all_open {
+        drop(changing);
+        None
+    } else {
+        Some(changing)
+    };
+    #[cfg(test)]
+    if TEST_CALL_BARRIER.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while TEST_CALL_BARRIER.load(Ordering::SeqCst) != 3 {
+            if std::time::Instant::now() >= until {
+                TEST_CALL_BARRIER_TIMED_OUT.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    held
+}
 
 /// The write side of GUEST_DESCRIPTOR_CHANGES, held while the engine has store files open; what opens one asks for it. A type
 /// of its own, so no other lock's guard can stand for it.
@@ -2561,24 +2596,11 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             let fd = if n == 90 { args[1] } else { args[0] } as i32;
             let closes = n != 90 || args[0] as i32 != fd;
             let tokens = if closes { crate::workq::fd_closing(fd) } else { Vec::new() };
-            // Not while the engine has a store file open: the number may be that one's. A number open here is not one (they
-            // are open only within the engine's section), so the call need not keep the engine waiting: a close can block
-            // (a terminal's unread output), and a load or a fork would wait behind it.
-            let changing = GUEST_DESCRIPTOR_CHANGES.read().unwrap();
-            let changing = if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
-                drop(changing);
-                None
-            } else {
-                Some(changing)
-            };
-            #[cfg(test)]
-            {
-                let ms = TEST_CLOSE_PAUSE_MS.swap(0, Ordering::SeqCst);
-                if ms > 0 {
-                    TEST_CLOSE_PAUSING.store(true, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
-            }
+            // Not while the engine has a store file open: a number not open may be that one's (dup2's source too). A number
+            // open here is not one (they are open only within the engine's section), so the call need not keep the engine
+            // waiting: a close can block (a terminal's unread output), and a load or a fork would wait behind it.
+            let named = [args[0] as i32, fd];
+            let changing = guest_descriptor_call(if n == 90 { &named[..] } else { &named[1..] });
             let r = hostsys::unix(n, &args);
             drop(changing);
             if r.carry {
@@ -2586,6 +2608,14 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             } else {
                 crate::workq::fd_closed(&tokens);
             }
+            set_res(cpu, r);
+        }
+        // dup, and fcntl's F_DUPFD and F_DUPFD_CLOEXEC: from a number not open, natively EBADF; not while the engine has a
+        // store file open, which could be at that number and would be handed to the guest.
+        41 | 92 | 406 if n == 41 || matches!(args[1], 0 | 67) => {
+            let changing = guest_descriptor_call(&[args[0] as i32]);
+            let r = hostsys::unix(n, &args);
+            drop(changing);
             set_res(cpu, r);
         }
         // bsdthread_ctl(BSDTHREAD_CTL_SET_SELF): thread QoS/priority/voucher. Guest threads are
@@ -3280,6 +3310,21 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         }
     }
     let r = hostsys::mach(n, &args);
+    // Code made executable in this task by mach_vm_protect or mach_vm_map, as by mprotect or mmap (bsd_inner): the range's
+    // translations, a translation file's included, are not this code's. (The same calls sent as messages, and
+    // mach_vm_remap, which is only a message, are not seen here.)
+    if r.rax == 0 && args[0] as u32 == crate::guestmem::task() {
+        const VM_PROT_EXECUTE: u64 = 4;
+        match n {
+            // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
+            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => crate::engine::invalidate_range(args[1], args[2]),
+            // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address.
+            15 if args[5] & VM_PROT_EXECUTE != 0 && args[1] != 0 => {
+                crate::engine::invalidate_range(unsafe { *(args[1] as *const u64) }, args[2])
+            }
+            _ => {}
+        }
+    }
     if n == 47 && args[0] != 0 {
         let reply_id = unsafe { *((args[0] + 20) as *const u32) };
         let retcode = unsafe { *((args[0] + 32) as *const u32) };

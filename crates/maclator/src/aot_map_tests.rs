@@ -69,7 +69,8 @@ fn path_identity(path: &std::path::Path) -> (u64, u64) {
 
 /// A guest thread, on a thread of its own, makes the guest's dup2 system call of `decoy` (opened now) onto the number of the
 /// descriptor this process has `path` open at, as a program redirecting a descriptor on one thread while another loads a
-/// library would. The load goes on after 500 ms.
+/// library would. The load goes on 500 ms after the call has come to the engine's descriptor lock (at most 30 s after
+/// it began).
 fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     use std::os::unix::io::IntoRawFd;
     let want = path_identity(path);
@@ -77,7 +78,12 @@ fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     let target = *fds.iter().find(|&&fd| fd_identity(fd) == Some(want)).expect("no descriptor of this process has the translation open");
     let source = std::fs::File::open(decoy).unwrap().into_raw_fd();
     DUP2_TARGET.store(target as i64, Ordering::SeqCst);
+    let asking = crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst);
     std::thread::spawn(move || DUP2_ANSWER.store(guest_call(90, &[source as u64, target as u64]), Ordering::SeqCst));
+    let until = Instant::now() + Duration::from_secs(30);
+    while crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) == asking && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(500));
     DUP2_ANSWERED_BEFORE_LOAD.store((DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
 }
@@ -264,43 +270,64 @@ fn load_in_child() {
         let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
         ret();
     }
-    // MCL_MAP_SLOW_CALL=close|dup2: a guest call under way when the load begins that takes 2 s between its check and its
-    // host call (syscalls::TEST_CLOSE_PAUSE_MS), as a call that blocks does: a close of a descriptor of the guest's own, or a
-    // dup2 of /dev/null onto the number that is free now (the lowest, which the load's open would take). Times in ms from
-    // one origin.
-    let t0 = Instant::now();
+    // MCL_MAP_SLOW_CALL=close|dup2|dup2-from-free|dup|dupfd|dupfd-cloexec: a guest call stopped between its check and its host call
+    // (syscalls::TEST_CALL_BARRIER), as a call that blocks would be, while this thread asks whether it holds the engine's
+    // descriptor section (whether a writer could take it now) and, if it does not, loads now, while the call is stopped;
+    // then the call goes on, and the load follows if it was not made. The calls: a close of a descriptor of the guest's
+    // own (open: it must let the section go, or a close that blocks would hold up the load); a dup2 of that descriptor onto
+    // the number that is free now (the lowest, which the load's open would take); a dup2 from that free number onto the
+    // open descriptor; a dup, an fcntl F_DUPFD and an fcntl F_DUPFD_CLOEXEC of the free number.
     let slow = std::env::var("MCL_MAP_SLOW_CALL").ok().map(|what| {
         use std::os::unix::io::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
         let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
         unsafe { libc::close(free) };
-        let (n, args) = if what == "dup2" { (90, [fd as u64, free as u64]) } else { (6, [fd as u64, 0]) };
-        crate::syscalls::TEST_CLOSE_PAUSE_MS.store(2000, Ordering::SeqCst);
-        let t = std::thread::spawn(move || {
-            let begun = t0.elapsed().as_millis();
-            let answer = guest_call(n, &args);
-            (answer, begun, t0.elapsed().as_millis())
-        });
-        let until = Instant::now() + Duration::from_secs(5);
-        while !crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst) && Instant::now() < until {
+        let (n, args): (u64, [u64; 2]) = match what.as_str() {
+            "close" => (6, [fd as u64, 0]),
+            "dup2" => (90, [fd as u64, free as u64]),
+            "dup2-from-free" => (90, [free as u64, fd as u64]),
+            "dup" => (41, [free as u64, 0]),
+            "dupfd" => (92, [free as u64, libc::F_DUPFD as u64]),
+            "dupfd-cloexec" => (92, [free as u64, libc::F_DUPFD_CLOEXEC as u64]),
+            other => panic!("MCL_MAP_SLOW_CALL={other}"),
+        };
+        crate::syscalls::TEST_CALL_BARRIER.store(1, Ordering::SeqCst);
+        let call = std::thread::spawn(move || guest_call(n, &args));
+        let until = Instant::now() + Duration::from_secs(30);
+        while crate::syscalls::TEST_CALL_BARRIER.load(Ordering::SeqCst) != 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
-        (t, free)
+        let stopped = crate::syscalls::TEST_CALL_BARRIER.load(Ordering::SeqCst) == 2;
+        let holds = stopped && crate::syscalls::GUEST_DESCRIPTOR_CHANGES.try_write().is_err();
+        (call, fd, free, stopped, holds)
     });
     let fp0 = footprint();
-    ensure_loaded();
-    let load_done = t0.elapsed().as_millis();
+    // The call stopped, holding nothing: the load is made now, while it is stopped.
+    let loaded_while_stopped = slow.as_ref().is_some_and(|s| s.3 && !s.4);
+    if loaded_while_stopped {
+        ensure_loaded();
+    }
+    let slow = slow.map(|(call, fd, free, stopped, holds)| {
+        crate::syscalls::TEST_CALL_BARRIER.store(3, Ordering::SeqCst);
+        (call.join().unwrap(), fd, free, stopped, holds)
+    });
+    if !loaded_while_stopped {
+        ensure_loaded();
+    }
     let fp1 = footprint();
     let registered = index.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count();
-    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\nload_done={load_done}\n");
-    if let Some((t, free)) = slow {
-        let paused = crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst);
-        let (answer, begun, done) = t.join().unwrap();
-        let null = path_identity(std::path::Path::new("/dev/null"));
+    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\n");
+    if let Some((answer, fd, free, stopped, holds)) = slow {
+        let null = Some(path_identity(std::path::Path::new("/dev/null")));
         r += &format!(
-            "slow_paused={}\nslow_answer={answer}\nslow_begun={begun}\nslow_done={done}\nfree={free}\nnull_at_free={}\n",
-            paused as u8,
-            (fd_identity(free) == Some(null)) as u8
+            "slow_stopped={}\nslow_holds={}\nslow_loaded_while_stopped={}\nslow_answer={answer}\nfree={free}\n\
+             null_at_free={}\nfd_is_null={}\nbarrier_timed_out={}\n",
+            stopped as u8,
+            holds as u8,
+            loaded_while_stopped as u8,
+            (fd_identity(free) == null) as u8,
+            (fd_identity(fd) == null) as u8,
+            crate::syscalls::TEST_CALL_BARRIER_TIMED_OUT.load(Ordering::SeqCst) as u8
         );
     }
     // MCL_MAP_DUP2_AFTER_CHECKS: the guest's dup2 made during the load, its answer (waited for, at most 10 s) and what is
@@ -397,10 +424,13 @@ fn race_in_child() {
 }
 
 /// The replace role: an image's translation loaded (ensure_loaded) and its first block run; a JIT unit elsewhere (`b` to that
-/// block) translated, its exit slot chained into the translation's block, and run. Then the guest maps other code over the
-/// image's first 16 KiB, executable, from a file (MAP_FIXED, as a library loaded where an unloaded one was), through its own
-/// mmap system call: `movz x0, #7` / `ret`. Then the block at that address is looked up and run, as the dispatcher would
-/// (translated now if it has no translation), and the JIT unit is run again.
+/// block) translated, its exit slot chained into the translation's block, and run. Then the guest puts other code over the
+/// image's first 16 KiB, `movz x0, #7` / `ret`, through its own system calls (MCL_MAP_REPLACE_HOW): `mmap` (the default),
+/// mapped executable from a file (MAP_FIXED, as a library loaded where an unloaded one was); `mach-protect`, mapped from
+/// the file readable only, then made executable by mach_vm_protect; `mach-map`, anonymous memory mapped over it by
+/// mach_vm_map (fixed, overwriting), readable, writable and executable, and the code written there. Then the block at that
+/// address is looked up and run, as the dispatcher would (translated now if it has no translation), and the JIT unit is run
+/// again.
 fn replace_in_child() {
     let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
     let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
@@ -425,16 +455,27 @@ fn replace_in_child() {
     std::fs::write(&code, &bytes).unwrap();
     use std::os::unix::io::AsRawFd;
     let f = std::fs::File::open(&code).unwrap();
-    let mut cpu = maclator_core::cpu::Cpu::new();
-    cpu.x[16] = 197; // mmap
-    cpu.x[0] = start;
-    cpu.x[1] = 0x4000;
-    cpu.x[2] = (libc::PROT_READ | libc::PROT_EXEC) as u64;
-    cpu.x[3] = (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64;
-    cpu.x[4] = f.as_raw_fd() as u64;
-    cpu.x[5] = 0;
-    crate::syscalls::handle_svc(&mut cpu);
-    assert!(cpu.cf == 0 && cpu.x[0] == start, "the guest's mmap: cf {} x0 {:#x}", cpu.cf, cpu.x[0]);
+    let how = std::env::var("MCL_MAP_REPLACE_HOW").unwrap_or_else(|_| "mmap".into());
+    let task = crate::guestmem::task() as u64;
+    match how.as_str() {
+        "mmap" | "mach-protect" => {
+            let prot = if how == "mmap" { libc::PROT_READ | libc::PROT_EXEC } else { libc::PROT_READ };
+            let r = guest_call(197, &[start, 0x4000, prot as u64, (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64, f.as_raw_fd() as u64, 0]);
+            assert_eq!(r, start as i64, "the guest's mmap");
+            if how == "mach-protect" {
+                // mach_vm_protect(task, address, size, set_maximum = FALSE, VM_PROT_READ | VM_PROT_EXECUTE)
+                assert_eq!(guest_call((-14i64) as u64, &[task, start, 0x4000, 0, 5]), 0, "the guest's mach_vm_protect");
+            }
+        }
+        "mach-map" => {
+            let mut at = start;
+            // mach_vm_map(task, &at, size, mask 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, VM_PROT_ALL)
+            let r = guest_call((-15i64) as u64, &[task, &mut at as *mut u64 as u64, 0x4000, 0, 0x4000, 7]);
+            assert_eq!((r, at), (0, start), "the guest's mach_vm_map");
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start as *mut u8, 8) };
+        }
+        other => panic!("MCL_MAP_REPLACE_HOW={other}"),
+    }
     let after = crate::jit::lookup(start);
     let host = after.or_else(|| crate::jit::translate_for_tests(start)).expect("the new code's block is translated");
     let (x0_after, pc_after) = run_block(start, host);
@@ -492,24 +533,19 @@ impl MapRun {
         self.store().join(format!("{}.aot", key_of(tag, at)))
     }
 
+    /// The command for one run of the child in `role`. Every setting a test's child can read is cleared first
+    /// (once_tests::TEST_SETTINGS), then this run's are set.
     fn cmd(&self, role: &str, tag: u8, at: u64, big: bool, env: &[(&str, &str)]) -> std::process::Command {
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        for k in super::once_tests::TEST_SETTINGS {
+            c.env_remove(k);
+        }
         c.args(["--exact", self.test, "--test-threads=1", "--nocapture"])
             .env("MCL_MAP_ROLE", role)
             .env("MCL_MAP_TAG", tag.to_string())
             .env("MCL_MAP_AT", format!("{at:x}"))
             .env("MACLATOR_CACHE", self.store())
             .env("MACLATOR_STATS", "1");
-        for k in [
-            "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD", "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MACLATOR_AOT_MAP",
-            "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
-            "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
-            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
-            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CALL", "MCL_TEST_NO_FULLFSYNC",
-            "MCL_ONCE_DUP2_DURING_SAVE",
-        ] {
-            c.env_remove(k);
-        }
         if big {
             c.env("MCL_MAP_BIG", "1");
         }
@@ -604,6 +640,22 @@ macro_rules! child_or {
 }
 
 const MAP_ON: (&str, &str) = ("MACLATOR_AOT_MAP", "1");
+
+/// A mapping test's run clears every setting a test's child can read before it sets its own (as an exit does: once_tests'
+/// every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command), so a setting left in the environment the tests
+/// were started in (a disk-pressure test's MCL_TEST_NO_ROOM_IF, say) does not change what it does.
+#[test]
+fn every_test_setting_a_mapping_run_can_read_is_set_or_cleared_by_its_command() {
+    let run = MapRun::new("aot::map_tests::every_test_setting_a_mapping_run_can_read_is_set_or_cleared_by_its_command", "envscan");
+    let cmd = run.cmd("load", 1, SMALL_AT, false, &[]);
+    let given: std::collections::BTreeSet<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    assert!(given.contains("MCL_TEST_NO_ROOM_IF"), "control: the setting this test was written for");
+    let missing: Vec<&&str> = super::once_tests::TEST_SETTINGS.iter().filter(|k| !given.contains(**k)).collect();
+    assert!(missing.is_empty(), "settings a mapping run neither sets nor clears: {missing:?}");
+    let cleared: Vec<String> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    assert!(cleared.contains(&"MCL_TEST_NO_ROOM_IF".to_string()), "it clears MCL_TEST_NO_ROOM_IF: {cleared:?}");
+}
+
 
 /// With mapping on, the translation's code is the file's: the block is in a region backed by the translation file, private
 /// and with no page of its own, holds the file's bytes, and runs (x0 = 42, left to x30). The control: with mapping off (the
@@ -932,37 +984,67 @@ fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
     }
 }
 
-/// A guest close of a descriptor of its own that is slow (here 2 s between its check and its host call, as a close that
-/// blocks on a terminal's unread output would be) does not hold up a load that begins meanwhile: a close of a number that is
-/// open does not keep the engine's descriptor lock across its host call. The control: the close did take its 2 s.
+/// One load with a guest descriptor call stopped between its check and its host call (MCL_MAP_SLOW_CALL, in load_in_child),
+/// image `tag`; its report, with the controls every such test reads: the call stopped there, and the barrier did not run
+/// out.
+fn load_with_call_stopped(test: &'static str, name: &str, tag: u8, call: &str) -> Report {
+    let run = MapRun::new(test, name);
+    run.build(tag, SMALL_AT, false);
+    let r = run.load(tag, SMALL_AT, false, &[("MCL_MAP_SLOW_CALL", call)]);
+    assert_eq!(num(&r, "slow_stopped"), 1, "{call}: control: the call stopped between its check and its host call: {r:?}");
+    assert_eq!(num(&r, "barrier_timed_out"), 0, "{call}: control: the call was let go by the test: {r:?}");
+    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "{call}: the translation loaded: {r:?}");
+    r
+}
+
+/// A guest close of a descriptor of its own that is slow (stopped between its check and its host call, as a close that
+/// blocks on a terminal's unread output would be) does not hold up a load: a close of a number that is open does not keep
+/// the engine's descriptor lock across its host call, and a load made while it is stopped loads.
 #[test]
 fn a_slow_guest_close_does_not_hold_up_a_load() {
     child_or!();
-    let run = MapRun::new("aot::map_tests::a_slow_guest_close_does_not_hold_up_a_load", "slowclose");
-    run.build(20, SMALL_AT, false);
-    let r = run.load(20, SMALL_AT, false, &[("MCL_MAP_SLOW_CALL", "close")]);
-    assert_eq!(num(&r, "slow_paused"), 1, "control: the close was under way when the load began: {r:?}");
-    assert!(num(&r, "slow_done") >= num(&r, "slow_begun") + 2000, "control: the close took its 2 s: {r:?}");
-    assert_eq!(get(&r, "slow_answer"), "0", "the close succeeded: {r:?}");
-    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "the translation loaded: {r:?}");
-    assert!(num(&r, "load_done") < num(&r, "slow_done"), "the load finished while the close was still under way: {r:?}");
+    let r = load_with_call_stopped("aot::map_tests::a_slow_guest_close_does_not_hold_up_a_load", "slowclose", 20, "close");
+    assert_eq!(num(&r, "slow_holds"), 0, "the close let the engine's descriptor lock go: {r:?}");
+    assert_eq!(num(&r, "slow_loaded_while_stopped"), 1, "the load was made while the close was stopped: {r:?}");
+    assert_eq!((get(&r, "slow_answer"), num(&r, "fd_is_null")), ("0", 0), "then the close succeeded: {r:?}");
 }
 
-/// A guest dup2 onto a number that is free, slow in the same way, keeps the engine's descriptor lock across its host call:
-/// a load that begins meanwhile waits for it (its open would otherwise take that number and lose its file to the dup2),
-/// then loads, and the dup2's file is at that number. The control: the dup2 did take its 2 s.
+/// A guest dup2 onto a number that is free, stopped in the same way, keeps the engine's descriptor lock across its host
+/// call: a load waits for it (its open would otherwise take that number and lose its file to the dup2), then loads, and the
+/// dup2's file is at that number.
 #[test]
 fn a_slow_guest_dup2_onto_a_free_number_holds_up_a_load() {
     child_or!();
-    let run = MapRun::new("aot::map_tests::a_slow_guest_dup2_onto_a_free_number_holds_up_a_load", "slowdup2");
-    run.build(21, SMALL_AT, false);
-    let r = run.load(21, SMALL_AT, false, &[("MCL_MAP_SLOW_CALL", "dup2")]);
-    assert_eq!(num(&r, "slow_paused"), 1, "control: the dup2 was under way when the load began: {r:?}");
-    assert!(num(&r, "slow_done") >= num(&r, "slow_begun") + 2000, "control: the dup2 took its 2 s: {r:?}");
+    let r = load_with_call_stopped("aot::map_tests::a_slow_guest_dup2_onto_a_free_number_holds_up_a_load", "slowdup2", 21, "dup2");
+    assert_eq!(num(&r, "slow_holds"), 1, "the dup2 kept the engine's descriptor lock: {r:?}");
     assert_eq!((get(&r, "slow_answer"), num(&r, "null_at_free")), (get(&r, "free"), 1), "the dup2 took effect: {r:?}");
-    assert!(num(&r, "load_done") >= num(&r, "slow_done"), "the load waited for the dup2: {r:?}");
-    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "then the translation loaded: {r:?}");
-    assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "and runs: {r:?}");
+    assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "and the translation runs: {r:?}");
+}
+
+/// A guest dup2 from a number that is free onto one of its own descriptors (a redirection from an optional descriptor the
+/// program did not inherit) keeps the engine's descriptor lock across its host call: a store file the engine opened in
+/// between could take that number and be put in place of the guest's descriptor, where natively the dup2 fails with EBADF
+/// and leaves it alone.
+#[test]
+fn a_guest_dup2_from_a_free_number_holds_up_a_load() {
+    child_or!();
+    let r = load_with_call_stopped("aot::map_tests::a_guest_dup2_from_a_free_number_holds_up_a_load", "dup2src", 24, "dup2-from-free");
+    assert_eq!(num(&r, "slow_holds"), 1, "the dup2 kept the engine's descriptor lock: {r:?}");
+    assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "the dup2 failed with EBADF, as natively: {r:?}");
+    assert_eq!(num(&r, "fd_is_null"), 1, "and the guest's descriptor is still its own: {r:?}");
+}
+
+/// A guest dup, or fcntl F_DUPFD or F_DUPFD_CLOEXEC, of a number that is free keeps the engine's descriptor lock across its
+/// host call: a store file the engine opened in between could take that number and be handed to the guest, where natively
+/// the call fails with EBADF.
+#[test]
+fn a_guest_dup_of_a_free_number_holds_up_a_load() {
+    child_or!();
+    for (call, tag) in [("dup", 25), ("dupfd", 26), ("dupfd-cloexec", 28)] {
+        let r = load_with_call_stopped("aot::map_tests::a_guest_dup_of_a_free_number_holds_up_a_load", call, tag, call);
+        assert_eq!(num(&r, "slow_holds"), 1, "{call}: the call kept the engine's descriptor lock: {r:?}");
+        assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "{call}: it failed with EBADF, as natively: {r:?}");
+    }
 }
 
 /// A translation copied into the code cache right after code that has run there (so its first page holds that code) loads
@@ -1019,6 +1101,29 @@ fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
     }
 }
 
+/// Code made executable over an image whose translation was loaded by the guest's Mach calls (mach_vm_protect over code
+/// mapped from a file readable only, or mach_vm_map of memory written with code) runs as the new code, as code mapped by
+/// mmap does (code_mapped_over_a_translated_image_runs_as_the_new_code), and the chained JIT unit goes back to the
+/// dispatcher there. In both modes. The controls are that test's.
+#[test]
+fn code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_code() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_code", "machreplace");
+    run.build(27, SMALL_AT, false);
+    for how in ["mach-protect", "mach-map"] {
+        for (what, mut env) in [("copied", vec![]), ("mapped", vec![MAP_ON])] {
+            env.push(("MCL_MAP_REPLACE_HOW", how));
+            let r = run.run_role("replace", 27, SMALL_AT, false, &env);
+            assert_eq!(num(&r, "x0_before"), 42, "{how} {what}: control: the translation ran before: {r:?}");
+            assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{how} {what}: control: its load line: {r:?}");
+            assert_eq!(num(&r, "same_host"), 0, "{how} {what}: the old translation is not the block's any more: {r:?}");
+            assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{how} {what}: the new code runs: {r:?}");
+            assert_eq!(num(&r, "chained_to_old"), 1, "{how} {what}: control: the unit's slot was chained into the old block: {r:?}");
+            assert_eq!((num(&r, "x0_chain_after"), get(&r, "pc_chain_after")), (0, "0x7e1000000000"), "{how} {what}: the unit goes to the dispatcher: {r:?}");
+        }
+    }
+}
+
 /// A translation is published only once its data was flushed to the disk: its temporary file is synced (F_FULLFSYNC, which
 /// the test's local volume takes), then renamed into place, so a crash of the system after the rename cannot leave a
 /// published file whose code was never written. The test reads the order of the two steps from a hook, not the disk.
@@ -1040,14 +1145,15 @@ fn a_translation_is_flushed_to_disk_before_it_is_published() {
     assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "its temporary file was synced before it was renamed: {lines:?}");
 }
 
-/// Where the file system refuses F_FULLFSYNC (a test hook makes it fail), the temporary file is synced with fsync instead,
-/// still before it is renamed into place.
+/// Where the file system refuses F_FULLFSYNC as one that does not take it does (ENOTSUP; a test hook makes it fail so), the
+/// temporary file is synced with fsync instead, still before it is renamed into place.
 #[test]
 fn a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused() {
     child_or!();
     let run = MapRun::new("aot::map_tests::a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused", "fsyncfallback");
     let log = run.dir.join("publish.log");
-    let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_MAP_PUBLISH_LOG", log.to_str().unwrap()), ("MCL_TEST_NO_FULLFSYNC", "1")];
+    let enotsup = libc::ENOTSUP.to_string();
+    let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_MAP_PUBLISH_LOG", log.to_str().unwrap()), ("MCL_TEST_FULLFSYNC_ERRNO", enotsup.as_str())];
     let out = run.cmd("build", 22, SMALL_AT, false, &env).output().unwrap();
     assert!(out.status.success(), "the build failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
     assert!(run.aot(22, SMALL_AT).is_file(), "the build published its translation");
@@ -1059,4 +1165,25 @@ fn a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused() {
     let synced = lines.iter().position(|l| *l == format!("synced fsync {tmp}"));
     let renamed = lines.iter().position(|l| *l == format!("published {tmp}"));
     assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "synced with fsync before it was renamed: {lines:?}");
+}
+
+/// Where F_FULLFSYNC fails for any other reason than ENOTSUP (EIO: the data may not have reached the disk; a test hook makes
+/// it fail so), the translation is not published, and its temporary file is removed: a published file must be on the disk,
+/// and the store keeps what it had. The control: the build came as far as the sync.
+#[test]
+fn a_translation_whose_sync_fails_is_not_published() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_whose_sync_fails_is_not_published", "fsyncfails");
+    let log = run.dir.join("publish.log");
+    let eio = libc::EIO.to_string();
+    let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_MAP_PUBLISH_LOG", log.to_str().unwrap()), ("MCL_TEST_FULLFSYNC_ERRNO", eio.as_str())];
+    let out = run.cmd("build", 23, SMALL_AT, false, &env).output().unwrap();
+    assert!(out.status.success(), "the run failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.iter().any(|l| l.starts_with(&format!("sync-failed {eio} "))), "control: the build came to its sync, which failed: {lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("synced ") || l.starts_with("published ")), "nothing was synced another way or published: {lines:?}");
+    assert!(!run.aot(23, SMALL_AT).exists(), "no translation was published");
+    let left: Vec<String> = std::fs::read_dir(run.store()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp")).collect();
+    assert!(left.is_empty(), "the temporary file was removed: {left:?}");
 }

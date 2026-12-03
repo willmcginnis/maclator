@@ -11,6 +11,25 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+/// Every setting a test's child can read (an exit here, or a run of the mapping tests, whose hooks run in an exit too):
+/// each child's command clears them all, then sets what its test asks, so a child does only that, whatever the
+/// environment the tests were started in (`every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command`).
+pub(super) const TEST_SETTINGS: &[&str] = &[
+    "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MACLATOR_AOT_MAP",
+    "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES",
+    "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
+    "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO",
+    "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
+    "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
+    "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
+    "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE",
+    "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
+    "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
+    "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_REPLACE_HOW", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY",
+    "MCL_MAP_WHY_OUT",
+    "MCL_AOT_DONE", "MCL_AOT_PROFILE", "MCL_AOT_SBX", "MCL_AOT_TMP_LEFT", "MCL_AOT_UMASK",
+];
+
 /// Called by build(): a line per build start and end in MCL_TEST_BUILD_LOG, and, at the start, a sleep of
 /// MCL_TEST_BUILD_DELAY_MS so a test can watch a builder that is building, or kill it there.
 pub(super) fn build_hook(img: &Image, what: &str) {
@@ -47,13 +66,21 @@ pub(super) fn build_hook(img: &Image, what: &str) {
         if let Some(ms) = delay {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        // MCL_TEST_BUILD_HOLD_FILE: the first build this process starts waits until that file exists (at most 30 s);
-        // any later one goes ahead.
+        // MCL_TEST_BUILD_HOLD_FILE: the first build this process starts waits until that file exists, which only the
+        // test makes; any later one goes ahead. A hold the test never ends goes on after 600 s and writes a "hold-timeout"
+        // line, which the test reads as a failure, so it neither hangs nor passes on a wait it did not control.
         static HELD_ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if let Some(release) = release {
             if !HELD_ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let until = Instant::now() + Duration::from_secs(30);
-                while !std::path::Path::new(&release).exists() && Instant::now() < until {
+                let until = Instant::now() + Duration::from_secs(600);
+                while !std::path::Path::new(&release).exists() {
+                    if Instant::now() >= until {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&log) {
+                            let _ = f.write_all(format!("hold-timeout pid={} key={} t={ns}\n", std::process::id(), img.key).as_bytes());
+                        }
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -79,7 +106,8 @@ pub(super) fn save_section_end_hook() {
 
 /// Called by save_profile once it holds the engine's descriptor section, before it opens the store's files: with
 /// MCL_ONCE_DUP2_DURING_SAVE set, a guest thread's dup2 (the guest's own system call) of /dev/null onto the number that is
-/// free now (the lowest, which the save's next open would take), given 300 ms to answer before the save goes on. Once.
+/// free now (the lowest, which the save's next open would take), given 300 ms to answer, from when it has come to the
+/// engine's descriptor lock, before the save goes on. Once.
 pub(super) fn save_section_hook() {
     use std::os::unix::io::IntoRawFd;
     if std::env::var_os("MCL_ONCE_DUP2_DURING_SAVE").is_none() || SAVE_DUP2_TARGET.load(Ordering::SeqCst) >= 0 {
@@ -89,6 +117,7 @@ pub(super) fn save_section_hook() {
     let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
     unsafe { libc::close(free) };
     SAVE_DUP2_TARGET.store(free as i64, Ordering::SeqCst);
+    let asking = crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         let mut cpu = maclator_core::cpu::Cpu::new();
         cpu.x[16] = 90; // dup2
@@ -97,6 +126,10 @@ pub(super) fn save_section_hook() {
         crate::syscalls::handle_svc(&mut cpu);
         SAVE_DUP2_ANSWER.store(if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }, Ordering::SeqCst);
     });
+    let until = Instant::now() + Duration::from_secs(30);
+    while crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) == asking && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(300));
     SAVE_DUP2_BEFORE.store(SAVE_DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN, Ordering::SeqCst);
 }
@@ -223,7 +256,7 @@ fn exit_in_child() {
     // spent, so the fork's own save returns at once) whose child, after a failed execve, runs a block of its own and saves
     // into the store MCL_ONCE_CHILD_STORE names, and says whether its block reached that store's profile; then a failed
     // execve, a new block, and the guest's exit, whose save meets the other thread's still under way. A thread here lets
-    // the held build go once a save has waited for it (or after 20 s) and says whether one did. The exit ends this
+    // the held build go once a save has waited for it (or after 120 s) and says whether one did. The exit ends this
     // process: what it saved is read from outside.
     if std::env::var_os("MCL_ONCE_SAVE_RACE").is_some() {
         let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
@@ -271,7 +304,7 @@ fn exit_in_child() {
         unsafe { libc::waitpid(cpu.x[0] as libc::pid_t, &mut st, 0) };
         let waited_file = cache_dir().join("a-save-waited");
         std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(20);
+            let until = Instant::now() + Duration::from_secs(120);
             while TEST_SAVE_WAITS.load(Ordering::SeqCst) == 0 && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -368,6 +401,15 @@ fn exit_in_child() {
     // MCL_ONCE_NOLOAD: an exit before the store was read (an image registered after the last load, say).
     if std::env::var_os("MCL_ONCE_NOLOAD").is_none() {
         ensure_loaded();
+    }
+    // MCL_ONCE_CHANGE_CODE (a report file): the program changes its first instruction, as a program patching its own code
+    // does: a new instruction written there and the instruction cache invalidated over it (the IC IVAU the engine handles in
+    // engine::handle_exit). The report: whether that block ran from a translation before the change, and after.
+    if let Ok(report) = std::env::var("MCL_ONCE_CHANGE_CODE") {
+        let before = crate::jit::lookup(start).is_some();
+        unsafe { (start as *mut u32).write(0xd280_00e0) }; // movz x0, #7
+        crate::jit::invalidate_range(start & !63, 64);
+        std::fs::write(report, format!("before {before} after {}", crate::jit::lookup(start).is_some())).unwrap();
     }
     note_translated(start + 4 * (block % CODE_INSNS as u64));
     save_profile();
@@ -525,9 +567,12 @@ impl Run {
     }
 
     /// The command for one exit of image `tag` that ran block `block`, with `env` added. Every other setting an exit can
-    /// read is cleared (`every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command`).
+    /// read is cleared (TEST_SETTINGS; `every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command`).
     fn exit_cmd(&self, tag: u8, block: u64, env: &[(&str, &str)]) -> std::process::Command {
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        for k in TEST_SETTINGS {
+            c.env_remove(k);
+        }
         c.args(["--exact", self.test, "--test-threads=1", "--nocapture"])
             .env("MCL_ONCE_ROLE", "exit")
             .env("MCL_ONCE_TAG", tag.to_string())
@@ -536,21 +581,6 @@ impl Run {
             .env("MCL_TEST_BUILD_LOG", self.log())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        for k in [
-            "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE",
-            "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT",
-            "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
-            "MCL_TEST_MMAP_ERRNO", "MCL_TEST_NO_FULLFSYNC",
-            "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE", "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD",
-            "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT", "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL",
-            "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT", "MCL_ONCE_DUP2_DURING_SAVE",
-            "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
-            "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
-            "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY", "MCL_MAP_WHY_OUT",
-            "MCL_AOT_DONE", "MCL_AOT_PROFILE", "MCL_AOT_SBX", "MCL_AOT_TMP_LEFT", "MCL_AOT_UMASK",
-        ] {
-            c.env_remove(k);
-        }
         for (k, v) in env {
             c.env(k, v);
         }
@@ -1046,6 +1076,7 @@ fn a_save_asked_for_while_another_thread_saves_waits_for_the_next() {
         ],
     );
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_else(|_| "no-file".into());
+    assert_eq!(r.count("hold-timeout"), 0, "control: the build was held until the test let it go: {:?}", r.builds());
     assert_eq!(read(r.cache().join("a-save-waited")), "true", "control: the exit's save met the other thread's under way");
     assert_eq!(r.count("start"), 1, "builds begun: {:?}", r.builds());
     let blocks: Vec<u64> = read_profile(&r.cache().join(format!("{}.profile", key_of(49)))).into_iter().collect();
@@ -1073,8 +1104,47 @@ fn a_save_that_gives_up_waiting_leaves_its_threads_blocks_to_the_next_save() {
         ],
     );
     let text = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(r.count("hold-timeout"), 0, "control: the build was held until the test let it go: {:?}", r.builds());
     assert!(text.starts_with("gave-up true "), "control: the third thread's save gave up while the other was under way: {text}");
     assert_eq!(text, "gave-up true has-block true", "its block reached the profile at the next save");
+}
+
+/// A run that changed its own code saves nothing of that image: a build reads the code from the run's memory, and would
+/// publish the changed code under the image's key for every later run. Here the image's translation, made by an earlier
+/// run, has no build record (as one made ahead of time with --aot has none), so a run whose translation was dropped for the
+/// change would otherwise build it again and write its profile; and an image with no translation at all, changed in its
+/// first run, is not built or profiled either. The controls: the first run built; the translation ran the block before
+/// the change and not after.
+#[test]
+fn a_run_that_changed_its_code_builds_and_profiles_nothing_of_it() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_run_that_changed_its_code_builds_and_profiles_nothing_of_it", "changed");
+    r.exit(54, 0, &[("MACLATOR_AOT_SYNC", "1")]);
+    assert_eq!(r.count("end"), 1, "control: the first run built: {:?}", r.builds());
+    let aot = r.cache().join(format!("{}.aot", key_of(54)));
+    let profile = r.cache().join(format!("{}.profile", key_of(54)));
+    let (aot_bytes, profile_bytes) = (std::fs::read(&aot).unwrap(), std::fs::read(&profile).unwrap());
+    let mut records = 0;
+    for e in std::fs::read_dir(r.cache()).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".build") {
+            std::fs::remove_file(e.path()).unwrap();
+            records += 1;
+        }
+    }
+    assert_eq!(records, 1, "control: the first run's build record was there to remove");
+    let report = r.dir.join("changed.txt");
+    r.exit(54, 1, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_CHANGE_CODE", report.to_str().unwrap())]);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "before true after false", "control: the change dropped the block's translation");
+    assert_eq!(r.count("start"), 1, "the changed run built the image: {:?}", r.builds());
+    assert!(std::fs::read(&aot).unwrap() == aot_bytes, "the translation is the first run's");
+    assert!(std::fs::read(&profile).unwrap() == profile_bytes, "the profile is the first run's");
+
+    let r = Run::new("aot::once_tests::a_run_that_changed_its_code_builds_and_profiles_nothing_of_it", "changed-new");
+    let report = r.dir.join("changed.txt");
+    r.exit(55, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_CHANGE_CODE", report.to_str().unwrap())]);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "before false after false", "control: no translation was in use");
+    assert_eq!(r.count("start"), 0, "an image changed in its first run was built: {:?}", r.builds());
+    assert!(!r.cache().join(format!("{}.profile", key_of(55))).exists(), "an image changed in its first run was profiled");
 }
 
 /// Every test setting an exit can read (an MCL_ name given to std::env::var or var_os in the store's code, these tests or
@@ -1101,6 +1171,8 @@ fn every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command() {
     let given: std::collections::BTreeSet<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
     let missing: Vec<&String> = names.iter().filter(|n| !given.contains(*n)).collect();
     assert!(missing.is_empty(), "settings an exit can read that its command neither sets nor clears: {missing:?}");
+    let unlisted: Vec<&String> = names.iter().filter(|n| !TEST_SETTINGS.contains(&n.as_str())).collect();
+    assert!(unlisted.is_empty(), "settings a test's child can read that TEST_SETTINGS lacks: {unlisted:?}");
 }
 
 /// A guest thread's dup2 onto a number that is free while a save has the store's files open waits until the save has closed
