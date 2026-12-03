@@ -549,6 +549,10 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
         crate::sandboxcheck::note_left_alone("not reading saved translations its sandbox does not let it read");
         return Ok((0, Loaded::Copied(NotMapped::Off)));
     }
+    // The translation's descriptor is in the table the guest shares, from its open to its close: meanwhile the guest's own
+    // close and dup2 wait (syscalls::own_descriptor_section), so no guest thread can put another file at its number between
+    // the checks and the load, or have the file it put there closed by this load.
+    let own = crate::syscalls::own_descriptor_section();
     // Every check below is made on the file as opened here, and the code is mapped from this same descriptor, so what is
     // mapped is the file that was checked.
     let Some((mut f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
@@ -568,6 +572,8 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
             (base, Loaded::Copied(why))
         }
     };
+    drop(f);
+    drop(own);
     crate::jit::register_blocks(idx.chunks_exact(16).map(|entry| (rd64(entry, 0), base + rd64(entry, 8))));
     Ok((n, how))
 }

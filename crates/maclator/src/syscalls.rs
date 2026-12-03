@@ -198,6 +198,20 @@ fn bsd_svc(cpu: &mut Cpu, num: i32) {
 /// cache and optional Xcode component overlay without changing the host files.
 pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::HashMap<i32, String>>> = crate::forksync::FMutex::new(None);
 
+/// The guest's close, close_nocancel and dup2, the calls that can close the file open at a number or put another file
+/// there, take this to read; the engine takes it to write while a descriptor of its own is open in the table it shares
+/// with the guest (`own_descriptor_section`). A guest thread's call on such a number then waits until the engine has
+/// closed its descriptor, so it can neither put another file under the engine's reads nor have its own file there closed
+/// by the engine. Every other call that makes a descriptor takes a free number. Natively the engine's descriptor is not
+/// there at all; the guest sees no other difference than the wait.
+pub(crate) static GUEST_DESCRIPTOR_CHANGES: crate::forksync::FRwLock<()> = crate::forksync::FRwLock::new(());
+
+/// Held while the engine has a descriptor of its own open in the guest's table (GUEST_DESCRIPTOR_CHANGES); dropped once the
+/// descriptor is closed. It must not be held at a fork (forksafe::hold_all takes it) or taken twice on one thread.
+pub(crate) fn own_descriptor_section() -> crate::forksync::FWriteGuard<'static, ()> {
+    GUEST_DESCRIPTOR_CHANGES.write().unwrap()
+}
+
 fn vpath_join(base: &str, rel: &str) -> String {
     if base == "/" {
         format!("/{rel}")
@@ -2526,7 +2540,10 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             let fd = if n == 90 { args[1] } else { args[0] } as i32;
             let closes = n != 90 || args[0] as i32 != fd;
             let tokens = if closes { crate::workq::fd_closing(fd) } else { Vec::new() };
+            // Not while the engine reads through a descriptor of its own: the number may be that one's.
+            let changing = GUEST_DESCRIPTOR_CHANGES.read().unwrap();
             let r = hostsys::unix(n, &args);
+            drop(changing);
             if r.carry {
                 crate::workq::fd_close_failed(&tokens);
             } else {

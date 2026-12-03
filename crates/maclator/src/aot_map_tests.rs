@@ -23,7 +23,9 @@ pub(super) fn note_map_attempt() {
 }
 
 /// Called by `load_file` after a translation passed its checks and before its code is mapped or copied: with
-/// MCL_MAP_SWAP_AFTER_CHECKS set, rename that file over the translation's path (once), as a new build is published.
+/// MCL_MAP_SWAP_AFTER_CHECKS set, rename that file over the translation's path (once), as a new build is published; with
+/// MCL_MAP_DUP2_AFTER_CHECKS set, a guest thread's dup2 of the file it names onto the descriptor the checks read
+/// (`dup2_after_checks`).
 pub(super) fn after_checks(path: &std::path::Path) {
     if let Some(swap) = std::env::var_os("MCL_MAP_SWAP_AFTER_CHECKS") {
         let swap = std::path::PathBuf::from(swap);
@@ -31,6 +33,54 @@ pub(super) fn after_checks(path: &std::path::Path) {
             std::fs::rename(&swap, path).unwrap();
         }
     }
+    if let Some(decoy) = std::env::var_os("MCL_MAP_DUP2_AFTER_CHECKS") {
+        dup2_after_checks(path, std::path::Path::new(&decoy));
+    }
+}
+
+/// The descriptor number `dup2_after_checks` aimed the guest's dup2 at (-1: none yet), the guest's answer (the new
+/// number, or minus the errno; i64::MIN: no answer yet), and whether the dup2 had answered before the load went on
+/// (-1: not asked).
+static DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+static DUP2_ANSWERED_BEFORE_LOAD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+/// (device, inode) of the file open at descriptor `fd`, None when it is not open.
+fn fd_identity(fd: i32) -> Option<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino))
+}
+
+/// (device, inode) of the file at `path`.
+fn path_identity(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    (md.dev() as u64, md.ino())
+}
+
+/// A guest thread, on a thread of its own, makes the guest's dup2 system call of `decoy` (opened now) onto the number of the
+/// descriptor this process has `path` open at, as a program redirecting a descriptor on one thread while another loads a
+/// library would. The load goes on once that call has answered, or after 500 ms.
+fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
+    use std::os::unix::io::IntoRawFd;
+    let want = path_identity(path);
+    let fds: Vec<i32> = std::fs::read_dir("/dev/fd").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    let target = *fds.iter().find(|&&fd| fd_identity(fd) == Some(want)).expect("no descriptor of this process has the translation open");
+    let source = std::fs::File::open(decoy).unwrap().into_raw_fd();
+    DUP2_TARGET.store(target as i64, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 90; // dup2
+        cpu.x[0] = source as u64;
+        cpu.x[1] = target as u64;
+        crate::syscalls::handle_svc(&mut cpu);
+        DUP2_ANSWER.store(if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }, Ordering::SeqCst);
+    });
+    let until = Instant::now() + Duration::from_millis(500);
+    while DUP2_ANSWER.load(Ordering::SeqCst) == i64::MIN && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    DUP2_ANSWERED_BEFORE_LOAD.store((DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
 }
 
 /// Called by `map_code` after its mmap, with mmap's result and the errno it took: with MCL_TEST_MMAP_ERRNO=<n> the
@@ -202,6 +252,23 @@ fn load_in_child() {
     let fp1 = footprint();
     let registered = index.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count();
     let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\n");
+    // MCL_MAP_DUP2_AFTER_CHECKS: the guest's dup2 made during the load, its answer (waited for, at most 10 s) and what is
+    // at its target number afterwards.
+    let target = DUP2_TARGET.load(Ordering::SeqCst);
+    if target >= 0 {
+        let until = Instant::now() + Duration::from_secs(10);
+        while DUP2_ANSWER.load(Ordering::SeqCst) == i64::MIN && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let decoy = std::path::PathBuf::from(std::env::var_os("MCL_MAP_DUP2_AFTER_CHECKS").unwrap());
+        let is_decoy = fd_identity(target as i32) == Some(path_identity(&decoy));
+        r += &format!(
+            "dup2_target={target}\ndup2_answer={}\ndup2_answered_before_load={}\nfd_after_is_decoy={}\n",
+            DUP2_ANSWER.load(Ordering::SeqCst),
+            DUP2_ANSWERED_BEFORE_LOAD.load(Ordering::SeqCst),
+            is_decoy as u8
+        );
+    }
     let host = crate::jit::lookup(start);
     if let Some(h) = host {
         let (path, share, refs, obj, res, private, shared) = region(h).unwrap_or(("none".into(), 0, 0, 0, 0, 0, 0));
@@ -308,7 +375,7 @@ impl MapRun {
             "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD", "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MACLATOR_AOT_MAP",
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
-            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO",
+            "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
         ] {
             c.env_remove(k);
         }
@@ -689,5 +756,34 @@ fn a_process_under_code_signing_enforcement_copies() {
         let r = run.load(9, SMALL_AT, false, &[MAP_ON, ("MCL_TEST_CS_FLAGS", flags)]);
         assert_eq!((num(&r, "attempts"), num(&r, "x0")), (0, 42), "flags {flags}: copied, not mapped, and runs: {r:?}");
         assert_ne!(get(&r, "region_file"), aot, "flags {flags}: {r:?}");
+    }
+}
+
+/// A guest thread's dup2 onto the number of the descriptor a translation is being loaded through (after its checks, before
+/// its code is mapped or copied) waits until the load is done with that descriptor: the code loaded is the checked file's,
+/// and the guest's dup2 then takes effect, its file at that number (the load did not close it). The decoy's code is all
+/// int3, so a process that mapped or copied it would trap. In both modes.
+#[test]
+fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load", "dup2");
+    run.build(15, SMALL_AT, false);
+    let p = run.aot(15, SMALL_AT);
+    let (n, _, code_off, _) = file_layout(&p);
+    assert!(n >= 1, "control: the file has blocks");
+    let mut traps = std::fs::read(&p).unwrap();
+    traps[code_off..].fill(0xcc);
+    let decoy = run.dir.join("decoy");
+    std::fs::write(&decoy, &traps).unwrap();
+    let d = decoy.to_str().unwrap().to_string();
+    for (what, mut env) in [("copied", vec![]), ("mapped", vec![MAP_ON])] {
+        env.push(("MCL_MAP_DUP2_AFTER_CHECKS", d.as_str()));
+        let r = run.load(15, SMALL_AT, false, &env);
+        assert!(num(&r, "dup2_target") >= 3, "{what}: control: the descriptor the load read was found: {r:?}");
+        assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "{what}: the checked translation runs, not the decoy: {r:?}");
+        assert_eq!(num(&r, "dup2_answered_before_load"), 0, "{what}: the guest's dup2 waited for the load: {r:?}");
+        assert_eq!(get(&r, "dup2_answer"), get(&r, "dup2_target"), "{what}: and then succeeded, onto that number: {r:?}");
+        assert_eq!(num(&r, "fd_after_is_decoy"), 1, "{what}: the guest's file is at that number afterwards: {r:?}");
+        assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: its load line: {r:?}");
     }
 }

@@ -18,11 +18,12 @@
 //!
 //! One fixed order, outermost first. An edge A -> B is a place that takes B while holding A:
 //!   jit::TRANSLATE -> jit::BLOCKS (read), jit::INDEX; jit::INDEX -> aot::IMAGES, aot::SEEN,
-//!   jit::BLOCKS; aot::IMAGES -> aot::SEEN, jit::BLOCKS; symbols::CACHE_IMAGES_LOADED ->
+//!   jit::BLOCKS; aot::IMAGES -> aot::SEEN, syscalls::GUEST_DESCRIPTOR_CHANGES, jit::BLOCKS; symbols::CACHE_IMAGES_LOADED ->
 //!   cache::CACHE -> symbols::IMAGES; workq::WL -> workq::IDLE, workq::WLOG, workq::WL_MON_START.
 //! The others are leaves. forksync::LAZY_GATE is taken last, and then the fork waits until no
 //! FOnceLock initialiser is in flight (an initialiser takes no translator lock). The caller must
-//! hold none of them (the guest's syscall path holds none). stdout and stderr are not taken: the
+//! hold none of them (the guest's syscall path holds none; its close, close_nocancel and dup2 hold
+//! syscalls::GUEST_DESCRIPTOR_CHANGES to read across their host call only). stdout and stderr are not taken: the
 //! translator writes its own output without them, and a thread holding a lock keeps its output
 //! until it releases it (forksync::write_out).
 //!
@@ -81,6 +82,7 @@ pub(crate) fn hold_all() -> Held {
     take(&mut v, &crate::jit::INDEX);
     take(&mut v, &crate::aot::IMAGES);
     take(&mut v, &crate::aot::SEEN);
+    v.push(Box::new(crate::syscalls::GUEST_DESCRIPTOR_CHANGES.write().unwrap()));
     v.push(Box::new(crate::jit::BLOCKS.write().unwrap()));
     take(&mut v, &crate::symbols::CACHE_IMAGES_LOADED);
     take(&mut v, &crate::cache::CACHE);
@@ -195,6 +197,7 @@ mod tests {
             ("jit::HIST", || crate::jit::HIST.try_lock().is_ok()),
             ("aot::IMAGES", || crate::aot::IMAGES.try_lock().is_ok()),
             ("aot::SEEN", || crate::aot::SEEN.try_lock().is_ok()),
+            ("syscalls::GUEST_DESCRIPTOR_CHANGES", || crate::syscalls::GUEST_DESCRIPTOR_CHANGES.try_write().is_ok()),
             ("symbols::CACHE_IMAGES_LOADED", || crate::symbols::CACHE_IMAGES_LOADED.try_lock().is_ok()),
             ("symbols::IMAGES", || crate::symbols::IMAGES.try_lock().is_ok()),
             ("cache::CACHE", || crate::cache::CACHE.try_lock().is_ok()),
@@ -221,7 +224,7 @@ mod tests {
 
     /// hold_all's order (the module comment's), outermost first.
     const HOLD_ORDER: &[&str] = &[
-        "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "jit::BLOCKS", "symbols::CACHE_IMAGES_LOADED",
+        "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "syscalls::GUEST_DESCRIPTOR_CHANGES", "jit::BLOCKS", "symbols::CACHE_IMAGES_LOADED",
         "cache::CACHE", "symbols::IMAGES", "workq::WL", "workq::MANAGER", "workq::IDLE", "workq::ANON_QOS",
         "workq::WLOG", "workq::ANON_START", "workq::WL_MON_START", "syscalls::FD_VPATHS", "syscalls::CWD_VPATHS", "syscalls::SYNTHETIC_OIDS", "paths::CACHE_DIR",
         "paths::OVERLAY_ROOT", "signals::ACTIONS", "iokit::FAKE_PORTS", "spawn::FORWARD", "tstate::TASKS", "jit::HIST",
@@ -374,8 +377,8 @@ mod tests {
             let l = line.trim();
             if let Some(r) = l.strip_prefix("take(&mut v, &crate::") {
                 got.push(r.trim_end_matches(");").to_string());
-            } else if l.starts_with("v.push(Box::new(crate::jit::BLOCKS.write()") {
-                got.push("jit::BLOCKS".to_string());
+            } else if let Some((name, _)) = l.strip_prefix("v.push(Box::new(crate::").and_then(|r| r.split_once(".write()")) {
+                got.push(name.to_string());
             }
         }
         assert_eq!(got, HOLD_ORDER);
