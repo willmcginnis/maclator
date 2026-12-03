@@ -386,9 +386,26 @@ fn note_fallback_exec(insn: u32) {
     }
 }
 
+/// Tests: a function called once, on the thread the interpreter runs on, when it is called for the instruction at
+/// TEST_INTERP_HOOK_AT (0: none), before that instruction runs, so a test can change code while that thread is inside a
+/// translated block (its address in TEST_INTERP_HOOK, a `fn()`).
+#[cfg(test)]
+pub(crate) static TEST_INTERP_HOOK_AT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TEST_INTERP_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 extern "C" fn helper_interp(cpu: *mut Cpu, insn: u32, pc: u64) -> u64 {
     if hist_on() {
         note_fallback_exec(insn);
+    }
+    #[cfg(test)]
+    if pc != 0 && pc == TEST_INTERP_HOOK_AT.load(Ordering::SeqCst) {
+        let f = TEST_INTERP_HOOK.swap(0, Ordering::SeqCst);
+        if f != 0 {
+            TEST_INTERP_HOOK_AT.store(0, Ordering::SeqCst);
+            let f: fn() = unsafe { std::mem::transmute::<usize, fn()>(f) };
+            f();
+        }
     }
     let cpu = unsafe { &mut *cpu };
     cpu.pc = pc;

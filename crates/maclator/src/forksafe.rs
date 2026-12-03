@@ -23,8 +23,9 @@
 //!   cache::CACHE -> symbols::IMAGES; workq::WL -> workq::IDLE, workq::WLOG, workq::WL_MON_START.
 //! The others are leaves. forksync::LAZY_GATE is taken last, and then the fork waits until no
 //! FOnceLock initialiser is in flight (an initialiser takes no translator lock). The caller must
-//! hold none of them (the guest's syscall path holds none; its close, close_nocancel, dup2, dup and F_DUPFD hold
-//! syscalls::GUEST_DESCRIPTOR_CHANGES to read, across their host call only when a number they name is not open; its
+//! hold none of them (the guest's syscall path holds none; its close, close_nocancel, dup2, dup and F_DUPFD, and a
+//! posix_spawn by the numbers its file actions read, hold syscalls::GUEST_DESCRIPTOR_CHANGES to read, across their host
+//! call only when a number they name is not open; its
 //! mach_vm_protect and mach_vm_map trap, when they make code executable, invalidate as mprotect does, and so do the VM
 //! requests it sends as messages (a remap, a map, a protect), each holding nothing across the host call). stdout and
 //! stderr are not taken: the

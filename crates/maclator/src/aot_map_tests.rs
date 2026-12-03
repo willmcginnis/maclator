@@ -56,6 +56,48 @@ fn guest_call(n: u64, args: &[u64]) -> i64 {
     if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }
 }
 
+/// A guest posix_spawn of /usr/bin/true, no attributes, with the file actions `kind` names, made as the guest's libSystem
+/// makes it: the kernel's file-action list, built here by this process's own libSystem, which lays it out as the guest's
+/// does (syscalls::spawn_sources); its answer, the child reaped. dup2-from-free: a dup2 from the number `free` onto `fd`
+/// (natively EBADF); open-then-dup2: an open of /dev/null at `free`, then a dup2 from it onto `fd` (it runs); none: no
+/// file actions (it runs).
+fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
+    let mut fa: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    assert_eq!(unsafe { libc::posix_spawn_file_actions_init(&mut fa) }, 0, "the file actions");
+    let null = std::ffi::CString::new("/dev/null").unwrap();
+    let count: u64 = match kind {
+        "dup2-from-free" => {
+            assert_eq!(unsafe { libc::posix_spawn_file_actions_adddup2(&mut fa, free, fd) }, 0);
+            1
+        }
+        "open-then-dup2" => {
+            assert_eq!(unsafe { libc::posix_spawn_file_actions_addopen(&mut fa, free, null.as_ptr(), libc::O_RDONLY, 0) }, 0);
+            assert_eq!(unsafe { libc::posix_spawn_file_actions_adddup2(&mut fa, free, fd) }, 0);
+            2
+        }
+        "none" => 0,
+        other => panic!("guest_spawn {other}"),
+    };
+    // The argument descriptor (XNU's user64__posix_spawn_args_desc): attr_size, attrp, file_actions_size, file_actions,
+    // then its other pairs, here none. The list's size is the kernel's for its count: 8 + 1,040 for each action.
+    let mut adesc = [0u64; 32];
+    if count > 0 {
+        adesc[2] = 8 + count * 1040;
+        adesc[3] = fa as u64;
+    }
+    let path = std::ffi::CString::new("/usr/bin/true").unwrap();
+    let argv = [path.as_ptr(), std::ptr::null()];
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    let mut pid: libc::pid_t = 0;
+    let r = guest_call(244, &[&mut pid as *mut libc::pid_t as u64, path.as_ptr() as u64, adesc.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+    if r == 0 {
+        let mut st = 0;
+        while unsafe { libc::waitpid(pid, &mut st, 0) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+    }
+    unsafe { libc::posix_spawn_file_actions_destroy(&mut fa) };
+    r
+}
+
 /// A MIG request with id `id` and `body` (what follows the 24-byte header) sent to this task's own port through the
 /// guest's mach_msg2 trap (-47), as a 64-bit libsyscall's MIG stub sends one: options MACH_SEND_MSG | MACH_RCV_MSG |
 /// MACH64_SEND_KOBJECT_CALL, not vector mode, the header's fields in the registers as well as in the buffer, a reply port
@@ -333,19 +375,30 @@ fn load_in_child() {
         let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
         ret();
     }
-    // MCL_MAP_SLOW_CALL=close|dup2|dup2-from-free|dup|dupfd|dupfd-cloexec|dupfd-highbits: a guest call stopped between its check and its host call
+    // MCL_MAP_SLOW_CALL=close|dup2|dup2-from-free|dup|dupfd|dupfd-cloexec|dupfd-highbits|spawn-<kind>: a guest call stopped between its check and its host call
     // (syscalls::TEST_CALL_BARRIER), as a call that blocks would be, while this thread asks whether it holds the engine's
     // descriptor section (whether a writer could take it now) and, if it does not, loads now, while the call is stopped;
     // then the call goes on, and the load follows if it was not made. The calls: a close of a descriptor of the guest's
     // own (open: it must let the section go, or a close that blocks would hold up the load); a dup2 of that descriptor onto
     // the number that is free now (the lowest, which the load's open would take); a dup2 from that free number onto the
     // open descriptor; a dup, an fcntl F_DUPFD and an fcntl F_DUPFD_CLOEXEC of the free number (and F_DUPFD with bits set
-    // above the command's 32).
+    // above the command's 32); a posix_spawn with the file actions guest_spawn names.
     let slow = std::env::var("MCL_MAP_SLOW_CALL").ok().map(|what| {
         use std::os::unix::io::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
         let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
         unsafe { libc::close(free) };
+        if let Some(kind) = what.strip_prefix("spawn-").map(str::to_string) {
+            crate::syscalls::TEST_CALL_BARRIER.store(1, Ordering::SeqCst);
+            let call = std::thread::spawn(move || guest_spawn(&kind, fd, free));
+            let until = Instant::now() + Duration::from_secs(30);
+            while crate::syscalls::TEST_CALL_BARRIER.load(Ordering::SeqCst) != 2 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let stopped = crate::syscalls::TEST_CALL_BARRIER.load(Ordering::SeqCst) == 2;
+            let holds = stopped && crate::syscalls::GUEST_DESCRIPTOR_CHANGES.try_write().is_err();
+            return (call, fd, free, stopped, holds);
+        }
         let (n, args): (u64, [u64; 2]) = match what.as_str() {
             "close" => (6, [fd as u64, 0]),
             "dup2" => (90, [fd as u64, free as u64]),
@@ -770,15 +823,66 @@ fn isb_in_child() {
     write_report(&report, &format!("turns_before={turns}\ntranslated={}\ndropped={}\nended={}\nx0={answer}\n", translated as u8, dropped as u8, ended as u8));
 }
 
+/// The isb-hooked role: as the isb role, but the change (and then the flag) is made by the looping thread itself, from the
+/// interpreter's test hook (jit::TEST_INTERP_HOOK), when after 20,000 turns it next reaches the last of SLOW: inside the
+/// loop's translated block, after its entry and before its `ldar` and ISB, every time (the isb role's change, made by
+/// another thread, lands there only when the timing puts it there). The loop's answer is x0 as that turn left it.
+fn isb_hooked_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let p = unsafe { libc::mmap(SMALL_AT_2 as *mut _, 0x4000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_eq!(p as u64, SMALL_AT_2, "the loop could not be mapped at its address");
+    let words = isb_loop();
+    assert_eq!(words[SLOW.len() - 1], 0xd503_20ff, "control: the hooked word is the last of SLOW");
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), SMALL_AT_2 as *mut u32, words.len()) };
+    let cell = loop_cell();
+    ISB_HOOK_CELL.store(cell.as_ptr() as u64, Ordering::SeqCst);
+    let t = spawn_guest_loop(SMALL_AT_2, 0, cell.as_ptr() as u64);
+    let turns = wait_turns(cell, 20_000);
+    let before = crate::jit::lookup(SMALL_AT_2);
+    ISB_HOOK_BEFORE.store(before.unwrap_or(0), Ordering::SeqCst);
+    crate::jit::TEST_INTERP_HOOK.store(isb_hook as fn() as usize, Ordering::SeqCst);
+    crate::jit::TEST_INTERP_HOOK_AT.store(SMALL_AT_2 + 4 * (SLOW.len() as u64 - 1), Ordering::SeqCst);
+    let (ended, answer) = wait_answer(cell, t);
+    write_report(
+        &report,
+        &format!(
+            "turns_before={turns}\ntranslated={}\nhooked={}\ndropped={}\nended={}\nx0={answer}\n",
+            before.is_some() as u8,
+            ISB_HOOK_RAN.load(Ordering::SeqCst) as u8,
+            ISB_HOOK_DROPPED.load(Ordering::SeqCst) as u8,
+            ended as u8
+        ),
+    );
+}
+
+static ISB_HOOK_CELL: AtomicU64 = AtomicU64::new(0);
+static ISB_HOOK_BEFORE: AtomicU64 = AtomicU64::new(0);
+static ISB_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+static ISB_HOOK_DROPPED: AtomicBool = AtomicBool::new(false);
+
+/// isb_hooked_in_child's change, on the looping thread: the new instruction over the loop's `movz x0, #1`, the instruction
+/// cache invalidated over it (the guest's IC IVAU, taken in handle_exit), then the loop's flag.
+fn isb_hook() {
+    unsafe { ((SMALL_AT_2 + ISB_NEW_AT) as *mut u32).write_volatile(ISB_NEW) };
+    let mut cpu = maclator_core::cpu::Cpu::new();
+    assert!(crate::engine::handle_exit(&mut cpu, maclator_core::interp::Exit::IcInvalidate(SMALL_AT_2 + ISB_NEW_AT)), "the IC IVAU");
+    let before = ISB_HOOK_BEFORE.load(Ordering::SeqCst);
+    ISB_HOOK_DROPPED.store(before != 0 && crate::jit::lookup(SMALL_AT_2) != Some(before), Ordering::SeqCst);
+    ISB_HOOK_RAN.store(true, Ordering::SeqCst);
+    let flag = ISB_HOOK_CELL.load(Ordering::SeqCst) as *const AtomicU64;
+    unsafe { (*flag).store(1, Ordering::SeqCst) };
+}
+
 /// The badtail role: a mach_vm_remap request (4813) to this task whose 24-byte header is readable and whose body runs into
-/// an unmapped page, sent through the guest's trap -47 with its full send size. Natively the kernel refuses the send
+/// a page with no access, sent through the guest's trap -47 with its full send size. Natively the kernel refuses the send
 /// (MACH_SEND_INVALID_DATA) and the program goes on; the engine must too, not fault reading the body. Its answer.
 fn badtail_in_child() {
     let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
     let p = unsafe { libc::mmap(std::ptr::null_mut(), 0x8000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
     assert!(p != libc::MAP_FAILED, "two pages");
     let page2 = p as u64 + 0x4000;
-    assert_eq!(unsafe { libc::munmap(page2 as *mut _, 0x4000) }, 0, "the second page unmapped");
+    // Unreadable, and kept so (an unmapped hole could be reused by an allocation in between).
+    assert_eq!(unsafe { libc::mprotect(page2 as *mut _, 0x4000, libc::PROT_NONE) }, 0, "the second page unreadable");
     let msg = page2 - 40;
     let task = crate::guestmem::task();
     let (bits, size, id): (u32, u32, u32) = (19 | 0x8000_0000, 92, 4813);
@@ -787,9 +891,15 @@ fn badtail_in_child() {
     }
     let mut probe = [0u8; 92];
     let readable = crate::guestmem::read(msg, &mut probe[..40]) && !crate::guestmem::read(msg, &mut probe);
+    // MCL_MAP_BADTAIL_REFUSED: the engine's own reads (guestmem::read) refused over the message while it is sent, as under
+    // a policy that refuses mach_vm_read_overwrite: the engine cannot tell the body is unreadable and must not read it.
+    if std::env::var_os("MCL_MAP_BADTAIL_REFUSED").is_some() {
+        crate::guestmem::REFUSE_READS_IN.with(|c| c.set((msg, msg + size as u64)));
+    }
     // MACH_SEND_MSG | MACH64_SEND_KOBJECT_CALL; no receive.
     let args = [msg, 1 | (1u64 << 33), bits as u64 | ((size as u64) << 32), task as u64, (id as u64) << 32, 1, 0, 0];
     let r = guest_call((-47i64) as u64, &args);
+    crate::guestmem::REFUSE_READS_IN.with(|c| c.set((0, 0)));
     write_report(&report, &format!("answer={r:#x}\nheader_readable_body_not={}\n", readable as u8));
 }
 
@@ -948,6 +1058,10 @@ macro_rules! child_or {
             }
             Ok("badtail") => {
                 badtail_in_child();
+                return;
+            }
+            Ok("isb-hooked") => {
+                isb_hooked_in_child();
                 return;
             }
             _ => {}
@@ -1510,39 +1624,26 @@ fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
     }
 }
 
-/// A guest posix_spawn made while the engine has store files open (its descriptor section) waits until they are closed:
-/// the kernel applies the spawn's file actions (a dup2 from a number, an open at one) in the child from this process's
-/// table, where a number free in the guest's own view could hold the engine's store file. The spawn: /usr/bin/true, no
-/// attributes, as the guest's posix_spawn makes it. The control: the spawn ran (a child, which exits 0).
+/// A guest posix_spawn whose file actions read a number free in the guest's own view (a dup2 from it) keeps the engine's
+/// descriptor lock across its host call: the kernel applies the actions in the child, from a copy of this table, where a
+/// store file the engine opened in between could be at that number and be handed to the child, where natively the spawn
+/// fails with EBADF. One whose actions read no free number (an open at that number, then a dup2 from it), or that has no
+/// file actions, holds nothing, so an action that blocks (an open of a FIFO whose writer this process has yet to start)
+/// cannot hold up a load or a fork. The controls: the spawn stopped at its check (load_with_call_stopped), and each
+/// answered as natively.
 #[test]
-fn a_guest_posix_spawn_waits_while_the_engine_has_store_files_open() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    let holder = std::thread::spawn(|| {
-        let own = crate::syscalls::own_descriptor_section();
-        let until = Instant::now() + Duration::from_secs(30);
-        while !STARTED.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(Duration::from_millis(400));
-        drop(own);
-    });
-    while crate::syscalls::GUEST_DESCRIPTOR_CHANGES.try_write().is_ok() {
-        std::thread::sleep(Duration::from_millis(1));
+fn a_guest_posix_spawn_holds_the_descriptor_lock_only_for_a_free_number_its_file_actions_read() {
+    child_or!();
+    const T: &str = "aot::map_tests::a_guest_posix_spawn_holds_the_descriptor_lock_only_for_a_free_number_its_file_actions_read";
+    let r = load_with_call_stopped(T, "spawnfree", 36, "spawn-dup2-from-free");
+    assert_eq!(num(&r, "slow_holds"), 1, "a dup2 from a free number: the spawn kept the engine's descriptor lock: {r:?}");
+    assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "and failed with EBADF, as natively: {r:?}");
+    for (call, name, tag) in [("spawn-open-then-dup2", "spawnopen", 37), ("spawn-none", "spawnnone", 38)] {
+        let r = load_with_call_stopped(T, name, tag, call);
+        assert_eq!(num(&r, "slow_holds"), 0, "{call}: the spawn held nothing: {r:?}");
+        assert_eq!(num(&r, "slow_loaded_while_stopped"), 1, "{call}: the load was made while it was stopped: {r:?}");
+        assert_eq!(get(&r, "slow_answer"), "0", "{call}: and it ran: {r:?}");
     }
-    let path = std::ffi::CString::new("/usr/bin/true").unwrap();
-    let argv = [path.as_ptr(), std::ptr::null()];
-    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-    let mut pid: libc::pid_t = 0;
-    STARTED.store(true, Ordering::SeqCst);
-    let t0 = Instant::now();
-    let r = guest_call(244, &[&mut pid as *mut libc::pid_t as u64, path.as_ptr() as u64, 0, argv.as_ptr() as u64, envp.as_ptr() as u64]);
-    let waited = t0.elapsed();
-    holder.join().unwrap();
-    assert_eq!(r, 0, "the guest's posix_spawn");
-    let mut st = 0;
-    assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid, "control: a child was spawned");
-    assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "control: it ran (status {st:#x})");
-    assert!(waited >= Duration::from_millis(300), "the spawn waited for the engine's store files ({waited:?})");
 }
 
 /// A request to this task whose header is readable and whose body is not (a buffer shorter than its send size) is refused
@@ -1556,6 +1657,32 @@ fn a_vm_request_whose_body_is_unreadable_is_refused_not_faulted() {
     assert_eq!(num(&r, "header_readable_body_not"), 1, "control: {r:?}");
     let a = u64::from_str_radix(get(&r, "answer").trim_start_matches("0x"), 16).unwrap();
     assert_eq!(a & 0xffff_c000, 0x1000_0000, "the kernel refused the send (a MACH_SEND_ error), and the process ran on: {r:?}");
+    let r = run.run_role("badtail", 34, SMALL_AT, false, &[("MCL_MAP_BADTAIL_REFUSED", "1")]);
+    assert_eq!(num(&r, "header_readable_body_not"), 1, "control, the engine's reads refused: {r:?}");
+    let a = u64::from_str_radix(get(&r, "answer").trim_start_matches("0x"), 16).unwrap();
+    assert_eq!(a & 0xffff_c000, 0x1000_0000, "the engine's reads refused, the same: {r:?}");
+}
+
+/// As an_isb_after_another_thread_changed_the_code_runs_the_new_instruction, with the JIT's branch class left to the
+/// interpreter (MACLATOR_JIT_DISABLE=branch, whose class the ISB is in): the ISB is still translated as its check, so in
+/// the turn that read the flag the loop runs the new instruction after its ISB, where the interpreter, run for the ISB
+/// alone, would let the block's old translation run on to its end. A translation file built with that setting is loaded
+/// by runs without it. The change is made inside the block every time (the isb-hooked role): with every branch left to the
+/// interpreter the loop comes back to its dispatcher at every turn's end, so another thread's change would land between
+/// turns most of the time.
+#[test]
+fn an_isb_still_checks_for_changed_code_when_branches_are_left_to_the_interpreter() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::an_isb_still_checks_for_changed_code_when_branches_are_left_to_the_interpreter", "isbnobranch");
+    for round in 1..=3 {
+        let r = run.run_role("isb-hooked", 39, SMALL_AT, false, &[("MACLATOR_JIT_DISABLE", "branch")]);
+        assert!(num(&r, "turns_before") >= 20_000, "{round}: control: the loop ran long before the change: {r:?}");
+        assert_eq!(num(&r, "translated"), 1, "{round}: control: the loop ran in its translation: {r:?}");
+        assert_eq!(num(&r, "hooked"), 1, "{round}: control: the change was made inside the loop's block: {r:?}");
+        assert_eq!(num(&r, "dropped"), 1, "{round}: control: the invalidation dropped the loop's translation: {r:?}");
+        assert_eq!(num(&r, "ended"), 1, "{round}: the loop ended: {r:?}");
+        assert_eq!(num(&r, "x0"), 2, "{round}: after its ISB the loop ran the new instruction (1 is the old one's): {r:?}");
+    }
 }
 
 /// An image whose code changed between its registration and its load (an invalidation over its range, from another thread)

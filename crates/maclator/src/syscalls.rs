@@ -199,7 +199,8 @@ fn bsd_svc(cpu: &mut Cpu, num: i32) {
 pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::HashMap<i32, String>>> = crate::forksync::FMutex::new(None);
 
 /// The guest's calls that close the file open at a number, put another file there, or copy the file open at one (close,
-/// close_nocancel, dup2, dup, fcntl's F_DUPFD and F_DUPFD_CLOEXEC) take this to read (`guest_descriptor_call`); the engine
+/// close_nocancel, dup2, dup, fcntl's F_DUPFD and F_DUPFD_CLOEXEC; and posix_spawn, for the numbers its file actions read in
+/// the child: `spawn_sources`) take this to read (`guest_descriptor_call`); the engine
 /// takes it to write while it has the AOT store's files open in the table it shares with the guest
 /// (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest call that names a
 /// number not open then waits until the engine has closed its own, so the engine's open cannot land on that number in
@@ -248,6 +249,71 @@ fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'sta
         }
     }
     held
+}
+
+/// The numbers of this process's table a guest posix_spawn's file actions read: the source of a dup2, the number an
+/// inherit or an fchdir names, each unless an earlier action of the list opened, made or closed that number in the child
+/// (the kernel applies them in order, in the child, from a copy of this table). The list is the kernel's
+/// _posix_spawn_file_actions, which libSystem passes as it built it (XNU bsd/sys/spawn_internal.h): two ints (allocated,
+/// count), then `count` actions of 1,040 bytes, each with its type at 0, its number at 4 and a dup2's new number at 8
+/// (measured on macOS 27.0.1, for arm64e, arm64 and x86_64 alike). The argument descriptor at `adesc` names it: its size at
+/// 16 and its address at 24, after attr_size and attrp (spawn::binary_preference). None where the list cannot be read or is
+/// not of that shape (the kernel then refuses the spawn: its size must be that of its count).
+fn spawn_sources(adesc: u64) -> Option<Vec<i32>> {
+    const HEAD: u64 = 8;
+    const ACTION: u64 = 1040;
+    const OPEN: i32 = 0;
+    const CLOSE: i32 = 1;
+    const DUP2: i32 = 2;
+    const INHERIT: i32 = 3;
+    const FILEPORT_DUP2: i32 = 4;
+    const CHDIR: i32 = 5;
+    const FCHDIR: i32 = 6;
+    if adesc == 0 {
+        return Some(Vec::new());
+    }
+    let size = crate::guestmem::read_u64(adesc + 16)?;
+    let list = crate::guestmem::read_u64(adesc + 24)?;
+    if size == 0 || list == 0 {
+        return Some(Vec::new());
+    }
+    let mut head = [0u8; 8];
+    if !crate::guestmem::read(list, &mut head) {
+        return None;
+    }
+    let count = i32::from_le_bytes(head[4..8].try_into().unwrap());
+    if count < 0 || size != HEAD + count as u64 * ACTION {
+        return None;
+    }
+    // Numbers an earlier action made in the child: opened there (an open, a dup2's target) or closed.
+    let mut made: Vec<i32> = Vec::new();
+    let mut sources = Vec::new();
+    for i in 0..count as u64 {
+        let mut a = [0u8; 12];
+        if !crate::guestmem::read(list + HEAD + i * ACTION, &mut a) {
+            return None;
+        }
+        let w = |o: usize| i32::from_le_bytes(a[o..o + 4].try_into().unwrap());
+        let (kind, fd, to) = (w(0), w(4), w(8));
+        match kind {
+            OPEN | CLOSE => made.push(fd),
+            DUP2 => {
+                if !made.contains(&fd) {
+                    sources.push(fd);
+                }
+                made.push(to);
+            }
+            INHERIT | FCHDIR => {
+                if !made.contains(&fd) {
+                    sources.push(fd);
+                }
+            }
+            FILEPORT_DUP2 => made.push(to),
+            CHDIR => {}
+            _ => return None,
+        }
+    }
+    Some(sources)
 }
 
 /// Invalidate the translations of the guest pages [addr, addr + len) touches (guest_pages); a change of no bytes (an mprotect
@@ -2587,10 +2653,17 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
             // crash waits only for the exec or spawn itself.
             let _start = crate::engine::child_start();
-            // A spawn's file actions (a dup2 from a number, an open at one) are applied by the kernel in the child from
-            // this process's table: one that names a number free in the guest's own view must not find a store file of
-            // the engine's there, so a spawn waits while the engine has one open, as a guest dup2 or close does.
-            let _fds = (n == SYS_POSIX_SPAWN).then(|| GUEST_DESCRIPTOR_CHANGES.read().unwrap());
+            // A spawn's file actions are applied by the kernel in the child, from a copy of this process's table: a dup2,
+            // an inherit or an fchdir from a number free in the guest's own view must not find a store file of the
+            // engine's there. So a spawn whose actions read such a number holds the descriptor lock across its host call,
+            // as a guest dup2 from a free number does (guest_descriptor_call); one whose numbers are all open, or that has
+            // no file actions, holds nothing, so an action that blocks (an open of a FIFO whose writer this process has
+            // yet to start) holds up no fork or load. A list that cannot be read counts as reading a free number.
+            let _fds = if n == SYS_POSIX_SPAWN {
+                guest_descriptor_call(&spawn_sources(args[2]).unwrap_or_else(|| vec![-1]))
+            } else {
+                None
+            };
             let r = crate::spawn::exec_like(n, &args);
             if n == SYS_EXECVE {
                 // An execve that comes back failed, and the program runs on.
@@ -3314,26 +3387,93 @@ fn vm_message_changed(m: &VmMessage, sent: bool, reply: &[u8]) -> Option<(u64, u
     m.at.map(|a| (a, m.at_size))
 }
 
-/// `n` bytes of the guest's message buffer at `addr`; None when they are not all readable (a request whose buffer is
-/// shorter than its send size: the kernel refuses its send too, MACH_SEND_INVALID_DATA, and nothing changes). Read with
-/// guestmem::read, which a bad address cannot fault; where a policy refuses that call (mach_vm_read_overwrite), read
-/// directly, as the header's fields are: the kernel reads (and, receiving, writes) this same buffer in this call.
-fn message_bytes(addr: u64, n: usize) -> Option<Vec<u8>> {
+/// `n` bytes of the guest's message buffer at `addr`, read with guestmem::read, which a bad address cannot fault: an error
+/// when they are not all readable (BadAddress: a request whose buffer is shorter than its send size, which the kernel
+/// refuses too, MACH_SEND_INVALID_DATA, so nothing changes) or when a policy refuses that call (Refused:
+/// mach_vm_read_overwrite answering KERN_DENIED), which says nothing about the bytes; the caller then cannot tell what the
+/// message changes (VmRequest::Uninspected).
+fn message_bytes(addr: u64, n: usize) -> Result<Vec<u8>, crate::guestmem::Unread> {
     let mut b = vec![0u8; n];
-    match crate::guestmem::read_or_why(addr, &mut b) {
-        Ok(()) => Some(b),
-        Err(crate::guestmem::Unread::BadAddress) => None,
-        Err(crate::guestmem::Unread::Refused) => {
-            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, b.as_mut_ptr(), n) };
-            Some(b)
-        }
-    }
+    crate::guestmem::read_or_why(addr, &mut b).map(|()| b)
 }
+
+/// What a VM request sent as a message to this task is known to change: what its bytes say (vm_message), or nothing known
+/// because they could not be read (a policy refused the read): then, once its send was done, every translation is
+/// dropped, since any code may be the code it changed (a cost in speed only, where the engine's reads are refused).
+enum VmRequest {
+    Read(VmMessage),
+    Uninspected,
+}
+
+/// The guest address space every translation lies in: what an uninspected VM request may have changed.
+const GUEST_SPACE: u64 = 1 << 47;
 
 /// Whether a mach_msg2 call's answer says its send was done: MACH_MSG_SUCCESS, or a receive error (MACH_RCV_*, 0x10004000
 /// and up: the send before it went through).
 fn msg2_sent(rax: u64) -> bool {
     rax == 0 || (rax as u32) & 0xffff_c000 == 0x1000_4000
+}
+
+#[cfg(test)]
+mod spawn_sources_tests {
+    use super::spawn_sources;
+
+    extern "C" {
+        fn posix_spawn_file_actions_addinherit_np(fa: *mut libc::posix_spawn_file_actions_t, fd: i32) -> i32;
+        fn posix_spawn_file_actions_addfchdir_np(fa: *mut libc::posix_spawn_file_actions_t, fd: i32) -> i32;
+    }
+
+    enum A {
+        Open(i32),
+        Close(i32),
+        Dup2(i32, i32),
+        Inherit(i32),
+        Fchdir(i32),
+    }
+
+    /// spawn_sources of a list built by this process's libSystem, as the guest's builds it, with `size` given for its
+    /// file_actions_size (None: the kernel's, 8 + 1,040 for each action).
+    fn sources(actions: &[A], size: Option<u64>) -> Option<Vec<i32>> {
+        let mut fa: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+        assert_eq!(unsafe { libc::posix_spawn_file_actions_init(&mut fa) }, 0);
+        let null = std::ffi::CString::new("/dev/null").unwrap();
+        for a in actions {
+            let r = unsafe {
+                match *a {
+                    A::Open(fd) => libc::posix_spawn_file_actions_addopen(&mut fa, fd, null.as_ptr(), libc::O_RDONLY, 0),
+                    A::Close(fd) => libc::posix_spawn_file_actions_addclose(&mut fa, fd),
+                    A::Dup2(fd, to) => libc::posix_spawn_file_actions_adddup2(&mut fa, fd, to),
+                    A::Inherit(fd) => posix_spawn_file_actions_addinherit_np(&mut fa, fd),
+                    A::Fchdir(fd) => posix_spawn_file_actions_addfchdir_np(&mut fa, fd),
+                }
+            };
+            assert_eq!(r, 0, "an action");
+        }
+        let mut adesc = [0u64; 32];
+        adesc[2] = size.unwrap_or(8 + actions.len() as u64 * 1040);
+        adesc[3] = fa as u64;
+        let r = spawn_sources(adesc.as_ptr() as u64);
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut fa) };
+        r
+    }
+
+    /// A spawn's file actions read a number of this process's table where a dup2 copies from it, an inherit keeps it or an
+    /// fchdir changes to it, unless an earlier action of the list opened, made (a dup2's target) or closed that number in
+    /// the child; a list that is not the kernel's shape (its size not its count's) is not read. The controls: no
+    /// descriptor and no list read nothing.
+    #[test]
+    fn a_spawns_file_actions_read_the_numbers_no_earlier_action_made() {
+        assert_eq!(spawn_sources(0), Some(vec![]), "control: no argument descriptor");
+        let none = [0u64; 32];
+        assert_eq!(spawn_sources(none.as_ptr() as u64), Some(vec![]), "control: no file actions");
+        assert_eq!(sources(&[A::Dup2(40, 1)], None), Some(vec![40]), "a dup2 reads its source");
+        assert_eq!(sources(&[A::Inherit(41), A::Fchdir(42)], None), Some(vec![41, 42]), "an inherit and an fchdir read theirs");
+        assert_eq!(sources(&[A::Open(43), A::Dup2(43, 1)], None), Some(vec![]), "a number an earlier open made");
+        assert_eq!(sources(&[A::Close(44), A::Dup2(44, 1)], None), Some(vec![]), "a number an earlier close closed");
+        assert_eq!(sources(&[A::Dup2(45, 46), A::Dup2(46, 1), A::Inherit(46)], None), Some(vec![45]), "a number an earlier dup2 made");
+        assert_eq!(sources(&[A::Dup2(1, 47), A::Close(2)], None), Some(vec![1]), "a dup2's target is not read");
+        assert_eq!(sources(&[A::Dup2(40, 1)], Some(8 + 1032)), None, "a list whose size is not its count's");
+    }
 }
 
 #[cfg(test)]
@@ -3526,6 +3666,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it
     // (message_bytes).
     const MACH_SEND_MSG: u64 = 1;
+    const MACH_RCV_MSG: u64 = 2;
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
     let msg_id = (args[4] >> 32) as u32;
     let vm_msg = if n == 47
@@ -3535,7 +3676,11 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         && args[1] & MACH64_MSG_VECTOR == 0
         && args[3] as u32 == crate::guestmem::task()
     {
-        message_bytes(args[0], ((args[2] >> 32) as usize).min(100)).and_then(|b| vm_message(msg_id, &b))
+        match message_bytes(args[0], ((args[2] >> 32) as usize).min(100)) {
+            Ok(b) => vm_message(msg_id, &b).map(VmRequest::Read),
+            Err(crate::guestmem::Unread::BadAddress) => None,
+            Err(crate::guestmem::Unread::Refused) => Some(VmRequest::Uninspected),
+        }
     } else {
         None
     };
@@ -3562,14 +3707,24 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     let r = hostsys::mach(n, &args);
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
     // that are no longer its code's, as for the traps below.
-    if let Some(m) = vm_msg {
-        // A reply is read only when one was delivered (MACH_MSG_SUCCESS): after a receive error the buffer may hold a
-        // header the kernel wrote without its body.
+    if let Some(req) = vm_msg {
+        // A reply is read only when one was delivered (a receive, MACH_MSG_SUCCESS): after a receive error the buffer may
+        // hold a header the kernel wrote without its body, and after a send alone it holds the request.
         let sent = msg2_sent(r.rax);
-        let reply = if r.rax == 0 { message_bytes(args[0], (args[6] as u32 as usize).min(52)).unwrap_or_default() } else { Vec::new() };
-        if let Some((at, len)) = vm_message_changed(&m, sent, &reply) {
+        let reply = if r.rax == 0 && args[1] & MACH_RCV_MSG != 0 {
+            message_bytes(args[0], (args[6] as u32 as usize).min(52)).map_err(|e| e == crate::guestmem::Unread::Refused)
+        } else {
+            Ok(Vec::new())
+        };
+        let changed = match (&req, &reply) {
+            (VmRequest::Read(m), Ok(reply)) => vm_message_changed(m, sent, reply),
+            (VmRequest::Read(m), Err(false)) => vm_message_changed(m, sent, &[]),
+            // Its bytes, or its reply's, could not be read: once sent, it may have changed any code.
+            _ => sent.then_some((0, GUEST_SPACE)),
+        };
+        if let Some((at, len)) = changed {
             if trace {
-                eprintln!("[mach] msg2 to this task changed code at {at:#x}+{len:#x} (reply id {}): its translations are dropped", m.reply_id);
+                eprintln!("[mach] msg2 {msg_id} to this task changed code at {at:#x}+{len:#x}: its translations are dropped");
             }
             invalidate_guest_pages(at, len);
         }

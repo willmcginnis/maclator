@@ -1127,7 +1127,10 @@ impl<'a> E<'a> {
             0b0111 | 0b1111 => 512,
             _ => 0,
         };
-        if dis & class != 0 {
+        // An ISB is translated whatever MACLATOR_JIT_DISABLE says: its translation is the check that code dropped since the
+        // dispatcher last ran is not run past it (isb), which the interpreter, run for one instruction inside the block,
+        // cannot make; and a translation file built with the setting is loaded by runs without it.
+        if dis & class != 0 && insn & 0xffff_f0ff != 0xd503_30df {
             return false;
         }
         match op0 {
