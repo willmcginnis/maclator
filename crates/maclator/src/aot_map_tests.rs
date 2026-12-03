@@ -505,7 +505,7 @@ impl MapRun {
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
             "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
-            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CALL",
+            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CALL", "MCL_TEST_NO_FULLFSYNC",
             "MCL_ONCE_DUP2_DURING_SAVE",
         ] {
             c.env_remove(k);
@@ -1038,4 +1038,25 @@ fn a_translation_is_flushed_to_disk_before_it_is_published() {
     let synced = lines.iter().position(|l| *l == format!("synced F_FULLFSYNC {tmp}"));
     let renamed = lines.iter().position(|l| *l == format!("published {tmp}"));
     assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "its temporary file was synced before it was renamed: {lines:?}");
+}
+
+/// Where the file system refuses F_FULLFSYNC (a test hook makes it fail), the temporary file is synced with fsync instead,
+/// still before it is renamed into place.
+#[test]
+fn a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused", "fsyncfallback");
+    let log = run.dir.join("publish.log");
+    let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_MAP_PUBLISH_LOG", log.to_str().unwrap()), ("MCL_TEST_NO_FULLFSYNC", "1")];
+    let out = run.cmd("build", 22, SMALL_AT, false, &env).output().unwrap();
+    assert!(out.status.success(), "the build failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(run.aot(22, SMALL_AT).is_file(), "the build published its translation");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let published: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("published ")).collect();
+    assert_eq!(published.len(), 1, "control: one translation was published: {lines:?}");
+    let tmp = published[0];
+    let synced = lines.iter().position(|l| *l == format!("synced fsync {tmp}"));
+    let renamed = lines.iter().position(|l| *l == format!("published {tmp}"));
+    assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "synced with fsync before it was renamed: {lines:?}");
 }

@@ -1778,10 +1778,7 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
         // code was never written, and a load checks a file's header and index, not its code.
         synced(&f, &tmp)?;
         drop(f);
-        std::fs::rename(&tmp, &path)?;
-        #[cfg(test)]
-        map_tests::publish_hook("published", &tmp);
-        Ok(())
+        renamed_into_place(&tmp, &path)
     });
     // A file that was not published is removed: nothing else ever removes a temporary file (retirement leaves every
     // write in flight alone), so one left by a failed write or rename stayed in the store for good, and on a full
@@ -1801,7 +1798,12 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
 fn synced(f: &std::fs::File, tmp: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();
-    let how = if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+    // Tests: MCL_TEST_NO_FULLFSYNC makes F_FULLFSYNC fail, as a file system that does not take it would.
+    #[cfg(test)]
+    let refused = std::env::var_os("MCL_TEST_NO_FULLFSYNC").is_some();
+    #[cfg(not(test))]
+    let refused = false;
+    let how = if !refused && unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
         "F_FULLFSYNC"
     } else if unsafe { libc::fsync(fd) } == 0 {
         "fsync"
@@ -1812,6 +1814,14 @@ fn synced(f: &std::fs::File, tmp: &std::path::Path) -> std::io::Result<()> {
     map_tests::publish_hook(&format!("synced {how}"), tmp);
     #[cfg(not(test))]
     let _ = (tmp, how);
+    Ok(())
+}
+
+/// Publish the temporary file `tmp` at `path`, by rename.
+fn renamed_into_place(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)?;
+    #[cfg(test)]
+    map_tests::publish_hook("published", tmp);
     Ok(())
 }
 
