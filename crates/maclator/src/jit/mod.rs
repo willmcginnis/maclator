@@ -1101,6 +1101,16 @@ pub(crate) fn translate_for_tests(pc: u64) -> Option<u64> {
     translate(pc)
 }
 
+/// For the AOT tests: chain the exit slot of the JIT unit whose code starts at `unit` (the lowest slot after it) to the block
+/// at `pc`, as the dispatcher chains a slot a unit left through: the slot's value afterwards, None when there is none.
+#[cfg(test)]
+pub(crate) fn chain_first_slot_for_tests(unit: u64, pc: u64) -> Option<u64> {
+    let target = lookup(pc)?;
+    let slot = INDEX.lock().unwrap().as_ref()?.slot_cont.keys().copied().filter(|&s| s > unit && s < unit + 0x1000).min()?;
+    chain_slot(slot, pc, target);
+    Some(unsafe { std::ptr::read_volatile(slot as *const u64) })
+}
+
 /// For the AOT tests: a function (`fn()`, as a usize; 0 for none) the next translation runs once, after it has read where
 /// in the code cache its code will go and before it takes that space, so a test can make another allocation at that
 /// instant.

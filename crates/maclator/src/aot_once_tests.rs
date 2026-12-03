@@ -303,8 +303,10 @@ fn exit_in_child() {
         let gave_up = std::thread::spawn(move || {
             exec_failed();
             note_translated(start + 8);
+            let waits = TEST_SAVE_WAITS.load(Ordering::SeqCst);
             save_profile();
-            SAVE_RUNNING.load(Ordering::SeqCst)
+            // It waited, and the other save is still under way: it gave up.
+            TEST_SAVE_WAITS.load(Ordering::SeqCst) > waits && SAVE_RUNNING.load(Ordering::SeqCst)
         })
         .join()
         .unwrap();

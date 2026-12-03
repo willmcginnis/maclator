@@ -498,7 +498,9 @@ pub fn ensure_loaded() {
 /// The ranges of the images whose translation was loaded and that overlap [addr, end): new code was mapped there, or code
 /// there changed, so their translations are not this process's to run any more (jit::invalidate_range drops their blocks).
 /// Each is marked as running from no translation (`cached`), so it is named once, and its next save treats it as an image
-/// this run did not load a translation for.
+/// this run did not load a translation for. Its translation is not loaded again in this process, even when the same image
+/// is mapped back at its address (its key is registered already, and `loaded` stays set): another image may share the
+/// range by then, and a reload could put the old code over it. That costs speed only.
 pub(crate) fn take_translated_overlapping(addr: u64, end: u64) -> Vec<(u64, u64)> {
     let mut imgs = IMAGES.lock().unwrap();
     imgs.iter_mut()

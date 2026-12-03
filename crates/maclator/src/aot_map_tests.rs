@@ -385,10 +385,11 @@ fn race_in_child() {
     write_report(&report, &format!("hook_ran={}\nx0_aot={x0_aot}\npc_aot={pc_aot:#x}\nx0_jit={x0_jit}\npc_jit={pc_jit:#x}\n", hook_ran as u8));
 }
 
-/// The replace role: an image's translation loaded (ensure_loaded) and its first block run; then the guest maps other code
-/// over the image's first 16 KiB, executable, from a file (MAP_FIXED, as a library loaded where an unloaded one was), through
-/// its own mmap system call: `movz x0, #7` / `ret`. Then the block at that address is looked up and run, as the dispatcher
-/// would (translated now if it has no translation).
+/// The replace role: an image's translation loaded (ensure_loaded) and its first block run; a JIT unit elsewhere (`b` to that
+/// block) translated, its exit slot chained into the translation's block, and run. Then the guest maps other code over the
+/// image's first 16 KiB, executable, from a file (MAP_FIXED, as a library loaded where an unloaded one was), through its own
+/// mmap system call: `movz x0, #7` / `ret`. Then the block at that address is looked up and run, as the dispatcher would
+/// (translated now if it has no translation), and the JIT unit is run again.
 fn replace_in_child() {
     let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
     let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
@@ -398,6 +399,14 @@ fn replace_in_child() {
     ensure_loaded();
     let before = crate::jit::lookup(start).expect("the translation was loaded");
     let (x0_before, _) = run_block(start, before);
+    // `b start` at SMALL_AT_2, translated by the JIT, its slot chained into the translation's block, run through the chain.
+    let p = unsafe { libc::mmap(SMALL_AT_2 as *mut _, 0x4000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert_eq!(p as u64, SMALL_AT_2, "the branch could not be mapped at its address");
+    let off = (start.wrapping_sub(SMALL_AT_2) as i64 >> 2) as u32 & 0x03ff_ffff;
+    unsafe { (SMALL_AT_2 as *mut u32).write(0x1400_0000 | off) };
+    let unit = crate::jit::translate_for_tests(SMALL_AT_2).expect("the branch is translated");
+    let chained = crate::jit::chain_first_slot_for_tests(unit, start);
+    let (x0_chain_before, pc_chain_before) = run_block(SMALL_AT_2, unit);
     let code = report.with_extension("code");
     let mut bytes = vec![0u8; 0x4000];
     bytes[..4].copy_from_slice(&0xd280_00e0u32.to_le_bytes()); // movz x0, #7
@@ -418,12 +427,16 @@ fn replace_in_child() {
     let after = crate::jit::lookup(start);
     let host = after.or_else(|| crate::jit::translate_for_tests(start)).expect("the new code's block is translated");
     let (x0_after, pc_after) = run_block(start, host);
+    let (x0_chain_after, pc_chain_after) = run_block(SMALL_AT_2, unit);
     write_report(
         &report,
         &format!(
-            "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n",
+            "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n\
+             chained_to_old={}\nx0_chain_before={x0_chain_before}\npc_chain_before={pc_chain_before:#x}\n\
+             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\n",
             after.map_or("none".into(), |h| format!("{h:#x}")),
-            (after == Some(before)) as u8
+            (after == Some(before)) as u8,
+            (chained == Some(before)) as u8
         ),
     );
 }
@@ -927,6 +940,7 @@ fn a_slow_guest_close_does_not_hold_up_a_load() {
 /// A translation copied into the code cache right after code that has run there (so its first page holds that code) loads
 /// and runs. Under Rosetta 2, read(2) into a page of the code cache whose code has run fails with EFAULT, where a store
 /// from user space succeeds; a copy made by read(2) loaded nothing then. The control: the same load with nothing run first.
+/// This can fail only where such a read fails (Rosetta 2); on x86 hardware it passes with or without what it tests.
 #[test]
 fn a_translation_copied_after_code_ran_in_the_code_cache_loads() {
     child_or!();
@@ -957,7 +971,9 @@ fn a_translation_copied_while_a_block_is_translated_leaves_both_runnable() {
 }
 
 /// Code mapped by the guest over an image whose translation was loaded (as a library loaded where an unloaded one was) runs
-/// as the new code, not as the old translation. In both modes. The control: the old block ran from the translation first.
+/// as the new code, not as the old translation, and a JIT unit whose exit was chained into the old translation's block goes
+/// back to the dispatcher there. In both modes. The controls: the old block ran from the translation first, and the unit's
+/// chain ran it.
 #[test]
 fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
     child_or!();
@@ -969,6 +985,9 @@ fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
         assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: control: its load line: {r:?}");
         assert_eq!(num(&r, "same_host"), 0, "{what}: the old translation is not the block's any more: {r:?}");
         assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{what}: the new code runs: {r:?}");
+        assert_eq!(num(&r, "chained_to_old"), 1, "{what}: control: the unit's slot was chained into the old block: {r:?}");
+        assert_eq!((num(&r, "x0_chain_before"), get(&r, "pc_chain_before")), (42, "0x55550000"), "{what}: control: the chain ran the old block: {r:?}");
+        assert_eq!((num(&r, "x0_chain_after"), get(&r, "pc_chain_after")), (0, "0x7e1000000000"), "{what}: the unit's exit now goes to the dispatcher at the replaced code: {r:?}");
     }
 }
 
