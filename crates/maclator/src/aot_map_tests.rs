@@ -65,6 +65,11 @@ fn guest_call(n: u64, args: &[u64]) -> i64 {
 /// with the engine's reads of the list refused (as under a policy that refuses mach_vm_read_overwrite); none: no file
 /// actions (it runs).
 fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
+    guest_spawn_of("/usr/bin/true", kind, fd, free)
+}
+
+/// guest_spawn of the program at `path`.
+fn guest_spawn_of(path: &str, kind: &str, fd: i32, free: i32) -> i64 {
     let mut fa: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
     assert_eq!(unsafe { libc::posix_spawn_file_actions_init(&mut fa) }, 0, "the file actions");
     let null = std::ffi::CString::new("/dev/null").unwrap();
@@ -96,7 +101,7 @@ fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
         adesc[2] = 8 + count * 1040;
         adesc[3] = fa as u64;
     }
-    let path = std::ffi::CString::new("/usr/bin/true").unwrap();
+    let path = std::ffi::CString::new(path).unwrap();
     let argv = [path.as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
     let mut pid: libc::pid_t = 0;
@@ -1006,6 +1011,72 @@ fn spawn_no_lock_in_child() {
     write_report(&report, &format!("asked={}\nanswered_while_held={}\nanswer={answer}\nrefusals={refusals}\n", asked as u8, early.is_some() as u8));
 }
 
+/// The spawn-fifo role: a guest posix_spawn of a FIFO with no writer (mode 755), made on another thread, with the file
+/// actions MCL_MAP_SPAWN_KIND names (guest_spawn_of): a dup2 from a free number, for which the spawn holds the engine's
+/// descriptor lock across its host call, or none. Reported: whether the spawn asked for the lock, whether it answered within
+/// 10 s, whether this thread could then take the lock to write (within 5 s), the spawn's answer (if it had not answered, a
+/// writer is opened on the FIFO and closed, which lets an open of it go on, and the answer awaited 10 s more; "none" if it
+/// still did not come), and the same spawn's answer natively (this process's libSystem posix_spawn, its error as minus the
+/// errno, or 0).
+fn spawn_fifo_in_child() {
+    use std::os::unix::io::IntoRawFd;
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let kind = std::env::var("MCL_MAP_SPAWN_KIND").unwrap();
+    let dir = std::env::temp_dir().join(format!("mcl-map-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("f").to_string_lossy().into_owned();
+    let fc = std::ffi::CString::new(fifo.as_str()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fc.as_ptr(), 0o755) }, 0, "mkfifo");
+    let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+    let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+    unsafe { libc::close(free) };
+    let asking = crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (path, k) = (fifo.clone(), kind.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(guest_spawn_of(&path, &k, fd, free));
+    });
+    let mut answer = rx.recv_timeout(Duration::from_secs(10)).ok();
+    let in_time = answer.is_some();
+    let (ltx, lrx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(crate::syscalls::own_descriptor_section());
+        let _ = ltx.send(());
+    });
+    let lock_free = lrx.recv_timeout(Duration::from_secs(5)).is_ok();
+    if answer.is_none() {
+        let w = unsafe { libc::open(fc.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+        std::thread::sleep(Duration::from_millis(200));
+        if w >= 0 {
+            unsafe { libc::close(w) };
+        }
+        answer = rx.recv_timeout(Duration::from_secs(10)).ok();
+    }
+    let asked = crate::syscalls::TEST_CALLS_ASKING.load(Ordering::SeqCst) != asking;
+    // Natively: the same file actions, made by this process's libSystem.
+    let mut fa: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    assert_eq!(unsafe { libc::posix_spawn_file_actions_init(&mut fa) }, 0, "the file actions");
+    if kind == "dup2-from-free" {
+        assert_eq!(unsafe { libc::posix_spawn_file_actions_adddup2(&mut fa, free, fd) }, 0);
+    }
+    let argv = [fc.as_ptr() as *mut libc::c_char, std::ptr::null_mut()];
+    let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+    let mut pid: libc::pid_t = 0;
+    let n = unsafe { libc::posix_spawn(&mut pid, fc.as_ptr(), &fa, std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
+    if n == 0 {
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+    }
+    unsafe { libc::posix_spawn_file_actions_destroy(&mut fa) };
+    let _ = std::fs::remove_file(&fifo);
+    let _ = std::fs::remove_dir(&dir);
+    let answer = answer.map_or("none".to_string(), |r| r.to_string());
+    write_report(
+        &report,
+        &format!("asked={}\nanswered_in_time={}\nlock_free={}\nanswer={answer}\nnative={}\n", asked as u8, in_time as u8, lock_free as u8, -n),
+    );
+}
+
 /// The mach-map-unaligned role: a block translated at the start of a page of the guest's, then that page mapped over by the
 /// guest's mach_vm_map trap (fixed, overwriting, VM_PROT_ALL) whose address out-parameter is 4 bytes past an 8-byte
 /// boundary, as a packed structure of the guest's can place it. Reported: whether the block had its translation, the call's
@@ -1209,6 +1280,10 @@ macro_rules! child_or {
             }
             Ok("mach-map-unaligned") => {
                 mach_map_unaligned_in_child();
+                return;
+            }
+            Ok("spawn-fifo") => {
+                spawn_fifo_in_child();
                 return;
             }
             _ => {}
@@ -1831,6 +1906,27 @@ fn a_guest_posix_spawn_whose_file_actions_read_no_number_does_not_wait_for_the_d
     assert_eq!(num(&r, "asked"), 1, "control: a spawn that reads a free number asked for the lock: {r:?}");
     assert_eq!(num(&r, "answered_while_held"), 0, "control: and waited while it was held: {r:?}");
     assert_eq!(get(&r, "answer"), (-libc::EBADF).to_string(), "control: then failed with EBADF, as natively: {r:?}");
+}
+
+/// A guest posix_spawn of a FIFO with no writer answers as natively, within 10 s, and leaves the engine's descriptor lock
+/// free: with a dup2 from a free number (natively EBADF: the kernel applies the file actions before it looks at the
+/// program), for which the spawn holds that lock to read across its host call; and with no file actions (natively EACCES:
+/// the kernel execs only a regular file). Before, the translator opened the FIFO to read its slices and waited there for a
+/// writer, so the spawn did not answer, and with the dup2 it held the lock meanwhile, which no load, save or fork of the
+/// process could then take. The controls: the spawn with the dup2 asked for the lock and the one without did not, and the
+/// native answer is an error.
+#[test]
+fn a_guest_posix_spawn_of_a_fifo_answers_as_natively_without_holding_the_descriptor_lock() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_guest_posix_spawn_of_a_fifo_answers_as_natively_without_holding_the_descriptor_lock", "spawnfifo");
+    for kind in ["dup2-from-free", "none"] {
+        let r = run.run_role("spawn-fifo", 44, SMALL_AT, false, &[("MCL_MAP_SPAWN_KIND", kind)]);
+        assert_eq!(num(&r, "asked"), (kind != "none") as u64, "{kind}: control: the spawn asked for the lock only for the dup2: {r:?}");
+        assert!(get(&r, "native").starts_with('-'), "{kind}: control: natively the spawn fails: {r:?}");
+        assert_eq!(num(&r, "answered_in_time"), 1, "{kind}: the spawn answered within 10 s: {r:?}");
+        assert_eq!(get(&r, "answer"), get(&r, "native"), "{kind}: as natively: {r:?}");
+        assert_eq!(num(&r, "lock_free"), 1, "{kind}: the descriptor lock could then be taken to write: {r:?}");
+    }
 }
 
 /// A request to this task whose header is readable and whose body is not (a buffer shorter than its send size) is refused

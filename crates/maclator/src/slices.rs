@@ -85,8 +85,31 @@ fn parse<R: Read + Seek>(file: &mut R, len: u64) -> io::Result<Vec<Slice>> {
     Ok(slices)
 }
 
+/// Open the file `path` names to read it as a program: only a regular file, as the kernel's exec takes only one. Anything
+/// else (a FIFO, a directory, a socket, a device) is not opened, and is an error (EACCES, the kernel's answer to an exec of
+/// it): an open of a FIFO waits for a writer, and a read of a terminal for its input, where the kernel answers the exec at
+/// once; an open can also release a FIFO's waiting writer. The file is opened without waiting (it may have been replaced
+/// since it was looked at) and kept only if it is still a regular file; it then reads as one File::open gives.
+pub fn open_program(path: &str) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let not_regular = || io::Error::from_raw_os_error(libc::EACCES);
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
 pub fn arm64_only(path: &str) -> bool {
-    let Ok(mut f) = File::open(path) else { return false };
+    let Ok(mut f) = open_program(path) else { return false };
     let Ok(s) = read_slices(&mut f) else { return false };
     s.iter().any(|a| a.cpu == CPU_TYPE_ARM64)
         && !s.iter().any(|a| a.cpu == CPU_TYPE_X86_64)
@@ -151,5 +174,72 @@ mod tests {
         b[36..40].copy_from_slice(&first);
         let len = b.len() as u64;
         assert!(parse(&mut Cursor::new(&b), len).is_err());
+    }
+
+    /// open_program opens a regular file, which then reads as File::open's does (not in non-blocking mode), and refuses
+    /// anything else with EACCES without opening it: a directory, a FIFO (with a writer waiting in its open, which is not
+    /// let go: an open for reading would let it go), /dev/null. A missing path is stat's own error (ENOENT). Each
+    /// answer within 10 s; a probe that has not answered by then is left on its thread, so the test fails, not hangs.
+    #[test]
+    fn a_program_is_opened_only_when_it_is_a_regular_file() {
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+        use std::time::Duration;
+        let d = std::env::temp_dir().join(format!("mcl-slices-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        let (file, fifo) = (d.join("file"), d.join("fifo"));
+        std::fs::write(&file, b"\xcf\xfa\xed\xfe").unwrap();
+        let fc = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fc.as_ptr(), 0o755) }, 0, "mkfifo");
+        let f = open_program(file.to_str().unwrap()).expect("a regular file opens");
+        let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0, "it reads as File::open's does, not in non-blocking mode: {flags:#x}");
+        let mut head = [0u8; 4];
+        assert!((&f).read_exact(&mut head).is_ok() && head == [0xcf, 0xfa, 0xed, 0xfe], "and reads its bytes");
+        // A writer waiting in its open of the FIFO: an open of it for reading would let it go.
+        let (wtx, wrx) = std::sync::mpsc::channel();
+        let wc = fc.clone();
+        std::thread::spawn(move || {
+            let w = unsafe { libc::open(wc.as_ptr(), libc::O_WRONLY) };
+            let _ = wtx.send(w);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(wrx.try_recv().is_err(), "control: the writer waits in its open for a reader");
+        let mut rows = Vec::new();
+        for p in [d.join("dir"), fifo.clone(), std::path::PathBuf::from("/dev/null"), d.join("missing")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let q = p.to_str().unwrap().to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send(open_program(&q).map(|_| ()).map_err(|e| e.raw_os_error()));
+            });
+            let got = rx.recv_timeout(Duration::from_secs(10));
+            if got.is_err() {
+                // No answer: a reader of the test's own lets the waiting writer go. (No probe can wait in an open of
+                // the FIFO while that writer waits in its own; one that waits in a read is left on its thread.)
+                let r = unsafe { libc::open(fc.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+                std::thread::sleep(Duration::from_millis(200));
+                if r >= 0 {
+                    unsafe { libc::close(r) };
+                }
+            }
+            rows.push((p, got.ok()));
+        }
+        let writer_waits = wrx.recv_timeout(Duration::from_millis(300)).is_err();
+        // Let the writer go (a reader of the test's own), and close what it opened.
+        let r = unsafe { libc::open(fc.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        if let Ok(w) = wrx.recv_timeout(Duration::from_secs(10)) {
+            if w >= 0 {
+                unsafe { libc::close(w) };
+            }
+        }
+        if r >= 0 {
+            unsafe { libc::close(r) };
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        let want = [Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::ENOENT)))];
+        let got: Vec<_> = rows.iter().map(|(_, g)| *g).collect();
+        assert_eq!(got, want, "directory, FIFO, /dev/null, missing (None: no answer within 10 s): {rows:?}");
+        assert!(writer_waits, "the FIFO's writer still waits: the probe did not open it");
     }
 }

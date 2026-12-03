@@ -1,7 +1,6 @@
 //! Minimal Mach-O parsing: fat/thin headers, segments, entry points and
 //! function starts (used by the AOT translator to discover code).
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -85,7 +84,7 @@ impl MachO {
     /// Open `path` and select the arm64 (preferring arm64e when `prefer_e`)
     /// slice.
     pub fn open_arm64(path: &str, prefer_e: bool) -> io::Result<MachO> {
-        let mut f = File::open(path)?;
+        let mut f = crate::slices::open_program(path)?;
         let slices = crate::slices::read_slices(&mut f)?;
         let slice = slices.iter().filter(|s| s.cpu == CPU_TYPE_ARM64)
             .min_by_key(|s| slice_rank(s.subtype, prefer_e))

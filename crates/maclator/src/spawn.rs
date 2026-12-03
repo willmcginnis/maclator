@@ -98,7 +98,7 @@ pub(crate) fn kernel_started(kernel_route: bool, exe: &str) -> bool {
 
 /// Whether the file `p` holds an arm64 slice.
 fn has_arm64(p: &str) -> bool {
-    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let Ok(mut f) = crate::slices::open_program(p) else { return false };
     crate::slices::read_slices(&mut f).is_ok_and(|s| s.iter().any(|a| a.cpu == CPU_TYPE_ARM64))
 }
 
@@ -226,7 +226,7 @@ fn kept_for_call(n: u64, args: &[u64; 8], path: &str) -> Option<&'static str> {
         return Some("a set-user-ID or set-group-ID program");
     }
     let mut magic = [0u8; 4];
-    let Ok(mut f) = std::fs::File::open(path) else { return Some("the path does not resolve") };
+    let Ok(mut f) = crate::slices::open_program(path) else { return Some("the path does not resolve") };
     if f.read_exact(&mut magic).is_err() || !matches!(magic, [0xca, 0xfe, 0xba, 0xbe] | [0xcf, 0xfa, 0xed, 0xfe]) {
         return Some("a file the kernel does not exec");
     }
@@ -1065,6 +1065,168 @@ int main(int argc, char **argv) {
         let mut l = text.lines();
         assert_eq!(l.next(), Some(c), "the kernel's main image of the child");
         assert_eq!(l.next(), Some("given-argv0"), "the child's argv[0]");
+    }
+
+    /// `call` on a thread of its own: its answer if it came within 10 s; else None, after `release` (which lets a call that
+    /// waits go on, so that its thread ends) and up to 10 s more for it to end.
+    fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static, release: &dyn Fn()) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(call());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                release();
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+                None
+            }
+        }
+    }
+
+    /// The errno of a native execve of `path` (made in a forked child, which exits with it); if the exec ran, the
+    /// program's exit status as `wait` gives it.
+    fn native_execve(path: &str) -> i32 {
+        let c = CString::new(path).unwrap();
+        let argv = [c.as_ptr(), std::ptr::null()];
+        let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::execve(c.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                libc::_exit(*libc::__error() & 0x7f);
+            }
+        }
+        assert!(pid > 0, "fork");
+        wait(pid)
+    }
+
+    /// The errno of a native posix_spawn of `path` (0 if it ran: its child is reaped).
+    fn native_spawn(path: &str) -> i32 {
+        let c = CString::new(path).unwrap();
+        let argv = [c.as_ptr() as *mut libc::c_char, std::ptr::null_mut()];
+        let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+        let mut pid = 0;
+        let r = unsafe { libc::posix_spawn(&mut pid, c.as_ptr(), std::ptr::null(), std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
+        if r == 0 {
+            wait(pid);
+        }
+        r
+    }
+
+    /// A FIFO with no writer, a directory, a socket, /dev/null and a terminal with no input (a pseudo-terminal's other end):
+    /// the kernel execs none of them, as none is a regular file, and says so at once. An exec and a spawn of each through
+    /// exec_with answer as natively (the errno of a native execve, made in a forked child, and of a native posix_spawn), each
+    /// within 10 s; and the probes of the route (arm64_only, has_arm64, route_from, kept_for_call, open_arm64) answer within
+    /// 10 s, none taking the file for a program. Before, the translator opened the FIFO to read its slices and waited there
+    /// for a writer. Each call runs on a thread of its own; one that has not answered within 10 s is let go (a writer opened
+    /// on the FIFO, a line written to the terminal), so the test fails rather than hangs. A FIFO and a terminal are made for
+    /// each call, so one let go leaves nothing for the next. The controls: every native answer is an error, and the
+    /// fixture's arm64 program still reads as one. A socket whose path is too long to bind here is not read (said).
+    #[test]
+    fn an_exec_or_spawn_of_a_file_that_is_not_regular_answers_as_natively_without_waiting() {
+        let f = fx("nr");
+        assert!(arm64_only(&f.child) && has_arm64(&f.child), "control: the fixture's arm64 program reads as one");
+        let me = me();
+        let dir = f.dir.join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock_path = f.made(f.dir.join("s"));
+        let _sock = match std::os::unix::net::UnixListener::bind(&sock_path) {
+            Ok(l) => {
+                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                Some(l)
+            }
+            Err(e) => {
+                eprintln!("NOTE: no socket could be bound at {sock_path:?} ({e}): that kind is not read here");
+                None
+            }
+        };
+        let mut kinds = vec!["fifo", "directory", "/dev/null", "terminal"];
+        if _sock.is_some() {
+            kinds.push("socket");
+        }
+        let calls = ["execve", "posix_spawn", "arm64_only", "has_arm64", "route_from", "kept_for_call", "open_arm64"];
+        let mut rows = Vec::new();
+        let mut made = 0;
+        for kind in kinds {
+            for call in calls {
+                // The file, made for this call where a call let go would leave something behind, and how to let a call go.
+                made += 1;
+                let mut master = -1;
+                let path = match kind {
+                    "fifo" => {
+                        let p = f.made(f.dir.join(format!("fifo{made}")));
+                        let c = CString::new(p.to_str().unwrap()).unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o755) }, 0, "mkfifo");
+                        p.to_string_lossy().into_owned()
+                    }
+                    "terminal" => unsafe {
+                        master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                        assert!(master >= 0 && libc::grantpt(master) == 0 && libc::unlockpt(master) == 0, "a pseudo-terminal");
+                        std::ffi::CStr::from_ptr(libc::ptsname(master)).to_string_lossy().into_owned()
+                    },
+                    "directory" => dir.to_string_lossy().into_owned(),
+                    "socket" => sock_path.to_string_lossy().into_owned(),
+                    other => other.to_string(),
+                };
+                let p = path.clone();
+                let release = move || match kind {
+                    "fifo" => {
+                        let c = CString::new(p.as_str()).unwrap();
+                        let w = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if w >= 0 {
+                            unsafe { libc::close(w) };
+                        }
+                    }
+                    "terminal" => {
+                        let line = b"let the read go on\n";
+                        unsafe { libc::write(master, line.as_ptr() as *const libc::c_void, line.len()) };
+                    }
+                    _ => {}
+                };
+                let q = path.clone();
+                let m = me.clone();
+                let (got, want): (Option<String>, String) = match call {
+                    "execve" => {
+                        let got = within_10s(
+                            move || {
+                                let c = CString::new(q.as_str()).unwrap();
+                                let (_a, av) = cstrings(&[q.as_str()]);
+                                let (_e, ev) = cstrings(&[]);
+                                let args = [c.as_ptr() as u64, av.as_ptr() as u64, ev.as_ptr() as u64, 0, 0, 0, 0, 0];
+                                let r = exec_with(SYS_EXECVE, &args, false, || None);
+                                if r.carry { r.rax as i32 } else { 0 }
+                            },
+                            &release,
+                        );
+                        (got.map(|e| e.to_string()), native_execve(&path).to_string())
+                    }
+                    "posix_spawn" => {
+                        let got = within_10s(move || spawn(&q, &[q.as_str()], &[], false).err().unwrap_or(0), &release);
+                        (got.map(|e| e.to_string()), native_spawn(&path).to_string())
+                    }
+                    "arm64_only" => (within_10s(move || arm64_only(&q).to_string(), &release), "false".into()),
+                    "has_arm64" => (within_10s(move || has_arm64(&q).to_string(), &release), "false".into()),
+                    "route_from" => (within_10s(move || route_from(Some(&q), Some(&m)).to_string(), &release), "false".into()),
+                    "kept_for_call" => {
+                        let got = within_10s(move || kept_for_call(SYS_EXECVE, &[0; 8], &q).is_some().to_string(), &release);
+                        (got, "true".into())
+                    }
+                    _ => (within_10s(move || crate::macho::MachO::open_arm64(&q, false).is_err().to_string(), &release), "true".into()),
+                };
+                if master >= 0 {
+                    unsafe { libc::close(master) };
+                }
+                rows.push((kind, call, got, want));
+            }
+        }
+        let natives: Vec<_> = rows.iter().filter(|r| r.1 == "execve" || r.1 == "posix_spawn").collect();
+        assert!(natives.iter().all(|r| r.3 != "0"), "control: natively each exec and spawn fails: {natives:?}");
+        let wrong: Vec<_> = rows.iter().filter(|r| r.2.as_deref() != Some(r.3.as_str())).collect();
+        assert!(wrong.is_empty(), "(kind, call, the translator's answer (None: none within 10 s), the native or wanted one): {wrong:?}");
     }
 
     /// exec_like itself: the gate it reads, and this process's own reasons. Each case runs in a fresh process (this test
