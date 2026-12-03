@@ -370,7 +370,7 @@ fn main() {
             fwd.push("--no-aot".into());
         }
         // MACLATOR_AOT_MAP does not reach a re-launched child (it is not among the few MACLATOR_ settings the guest's
-        // environment keeps, below), so the setting goes as the option.
+        // environment keeps, exec_env::PASSED), so the setting goes as the option.
         if let Some(opt) = aot::map_option_for_child() {
             fwd.push(opt.into());
         }
