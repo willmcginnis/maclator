@@ -245,6 +245,7 @@ mod tests {
         ("commpage", "maclator/src/commpage.rs", include_str!("commpage.rs")),
         ("engine", "maclator/src/engine.rs", include_str!("engine.rs")),
         ("engine::crash_tests", "maclator/src/engine_crash_tests.rs", include_str!("engine_crash_tests.rs")),
+        ("exec_env", "maclator/src/exec_env.rs", include_str!("exec_env.rs")),
         ("forksafe", "maclator/src/forksafe.rs", include_str!("forksafe.rs")),
         ("forksafe::adapt", "maclator/src/forksafe_adapt.rs", include_str!("forksafe_adapt.rs")),
         ("forksafe::v4tests", "maclator/src/forksafe_v4tests.rs", include_str!("forksafe_v4tests.rs")),
