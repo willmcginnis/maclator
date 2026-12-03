@@ -486,6 +486,21 @@ pub fn ensure_loaded() {
     }
 }
 
+/// The ranges of the images whose translation was loaded and that overlap [addr, end): new code was mapped there, or code
+/// there changed, so their translations are not this process's to run any more (jit::invalidate_range drops their blocks).
+/// Each is marked as running from no translation (`cached`), so it is named once, and its next save treats it as an image
+/// this run did not load a translation for.
+pub(crate) fn take_translated_overlapping(addr: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut imgs = IMAGES.lock().unwrap();
+    imgs.iter_mut()
+        .filter(|i| i.cached && i.start < end && addr < i.end)
+        .map(|i| {
+            i.cached = false;
+            (i.start, i.end)
+        })
+        .collect()
+}
+
 const CODE_ALIGN: usize = 0x4000;
 
 fn code_offset(n: usize) -> usize {

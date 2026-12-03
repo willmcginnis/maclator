@@ -2392,6 +2392,11 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             args[2] &= !PROT_EXEC;
             args[3] &= !MAP_JIT;
             let r = mmap_16k(&args);
+            // Code mapped executable where translated code was (a library loaded where an unloaded one was): the range's
+            // translations, a translation file's included, are not this code's.
+            if !r.carry && was_exec {
+                crate::engine::invalidate_range(r.rax, args[1]);
+            }
             // dyld maps a library's __TEXT (file offset 0, executable) at its final address:
             // register it with the AOT cache so translations persist across runs.
             if !r.carry && was_exec && args[5] == 0 && (args[4] as i64) >= 0 && args[1] >= 0x1000 {

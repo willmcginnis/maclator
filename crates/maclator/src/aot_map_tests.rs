@@ -353,6 +353,49 @@ fn race_in_child() {
     write_report(&report, &format!("hook_ran={}\nx0_aot={x0_aot}\npc_aot={pc_aot:#x}\nx0_jit={x0_jit}\npc_jit={pc_jit:#x}\n", hook_ran as u8));
 }
 
+/// The replace role: an image's translation loaded (ensure_loaded) and its first block run; then the guest maps other code
+/// over the image's first 16 KiB, executable, from a file (MAP_FIXED, as a library loaded where an unloaded one was), through
+/// its own mmap system call: `movz x0, #7` / `ret`. Then the block at that address is looked up and run, as the dispatcher
+/// would (translated now if it has no translation).
+fn replace_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
+    let at = u64::from_str_radix(&std::env::var("MCL_MAP_AT").unwrap(), 16).unwrap();
+    let (start, end, entries) = map_image(at, false);
+    register_main(&path_of(tag), [tag; 16], start, end, entries);
+    ensure_loaded();
+    let before = crate::jit::lookup(start).expect("the translation was loaded");
+    let (x0_before, _) = run_block(start, before);
+    let code = report.with_extension("code");
+    let mut bytes = vec![0u8; 0x4000];
+    bytes[..4].copy_from_slice(&0xd280_00e0u32.to_le_bytes()); // movz x0, #7
+    bytes[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+    std::fs::write(&code, &bytes).unwrap();
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(&code).unwrap();
+    let mut cpu = maclator_core::cpu::Cpu::new();
+    cpu.x[16] = 197; // mmap
+    cpu.x[0] = start;
+    cpu.x[1] = 0x4000;
+    cpu.x[2] = (libc::PROT_READ | libc::PROT_EXEC) as u64;
+    cpu.x[3] = (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64;
+    cpu.x[4] = f.as_raw_fd() as u64;
+    cpu.x[5] = 0;
+    crate::syscalls::handle_svc(&mut cpu);
+    assert!(cpu.cf == 0 && cpu.x[0] == start, "the guest's mmap: cf {} x0 {:#x}", cpu.cf, cpu.x[0]);
+    let after = crate::jit::lookup(start);
+    let host = after.or_else(|| crate::jit::translate_for_tests(start)).expect("the new code's block is translated");
+    let (x0_after, pc_after) = run_block(start, host);
+    write_report(
+        &report,
+        &format!(
+            "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n",
+            after.map_or("none".into(), |h| format!("{h:#x}")),
+            (after == Some(before)) as u8
+        ),
+    );
+}
+
 type Report = HashMap<String, String>;
 
 fn parse(text: &str) -> Report {
@@ -492,6 +535,10 @@ macro_rules! child_or {
             }
             Ok("race") => {
                 race_in_child();
+                return;
+            }
+            Ok("replace") => {
+                replace_in_child();
                 return;
             }
             _ => {}
@@ -858,4 +905,20 @@ fn a_translation_copied_while_a_block_is_translated_leaves_both_runnable() {
     assert_eq!(num(&r, "hook_ran"), 1, "control: the copy was made while the block was being translated: {r:?}");
     assert_eq!((num(&r, "x0_aot"), get(&r, "pc_aot")), (42, "0x55550000"), "the copied block runs: {r:?}");
     assert_eq!((num(&r, "x0_jit"), get(&r, "pc_jit")), (37, "0x55550000"), "the translated block runs: {r:?}");
+}
+
+/// Code mapped by the guest over an image whose translation was loaded (as a library loaded where an unloaded one was) runs
+/// as the new code, not as the old translation. In both modes. The control: the old block ran from the translation first.
+#[test]
+fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::code_mapped_over_a_translated_image_runs_as_the_new_code", "replace");
+    run.build(18, SMALL_AT, false);
+    for (what, env) in [("copied", vec![]), ("mapped", vec![MAP_ON])] {
+        let r = run.run_role("replace", 18, SMALL_AT, false, &env);
+        assert_eq!(num(&r, "x0_before"), 42, "{what}: control: the translation ran before: {r:?}");
+        assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: control: its load line: {r:?}");
+        assert_eq!(num(&r, "same_host"), 0, "{what}: the old translation is not the block's any more: {r:?}");
+        assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{what}: the new code runs: {r:?}");
+    }
 }

@@ -478,8 +478,9 @@ fn lookup_or_translate(pc: u64) -> u64 {
 pub fn invalidate_range(addr: u64, len: u64) {
     let _g = TRANSLATE.lock().unwrap();
     let mut ix_guard = INDEX.lock().unwrap();
-    let Some(ix) = ix_guard.as_mut() else { return };
     let end = addr.saturating_add(len.max(1));
+    drop_translation_files_in(ix_guard.as_mut(), addr, end);
+    let Some(ix) = ix_guard.as_mut() else { return };
     let (p0, p1) = (addr >> 14, (end - 1) >> 14);
     let mut victims: Vec<u32> = Vec::new();
     if p1 - p0 < ix.pages.len() as u64 {
@@ -534,6 +535,41 @@ pub fn invalidate_range(addr: u64, len: u64) {
             let units = &ix.units;
             v.retain(|&id| units[id as usize].alive);
         }
+    }
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Drop the blocks of every translation file whose image overlaps [addr, end) (aot::take_translated_overlapping), under
+/// TRANSLATE and INDEX: all of each such image's blocks, since a file's blocks jump straight to one another inside its
+/// code, where no single link can be undone. A chained slot into a dropped block goes back to the dispatcher.
+fn drop_translation_files_in(ix: Option<&mut JitIndex>, addr: u64, end: u64) {
+    let images = crate::aot::take_translated_overlapping(addr, end);
+    if images.is_empty() {
+        return;
+    }
+    let mut gone = Vec::new();
+    if let Some(m) = BLOCKS.write().unwrap().as_mut() {
+        m.retain(|&pc, &mut host| {
+            let stale = images.iter().any(|&(s, e)| pc >= s && pc < e);
+            if stale {
+                gone.push(host);
+            }
+            !stale
+        });
+    }
+    if let Some(ix) = ix {
+        for host in gone {
+            if let Some(slots) = ix.incoming.remove(&host) {
+                for slot in slots {
+                    if let Some(cont) = ix.slot_cont.get(&slot) {
+                        unsafe { std::ptr::write_volatile(slot as *mut u64, *cont) };
+                    }
+                }
+            }
+        }
+    }
+    if std::env::var_os("MACLATOR_TRACE").is_some() || std::env::var_os("MACLATOR_STATS").is_some() {
+        eprintln!("[maclator] aot: dropped the translations of {} image(s) at {addr:#x}+{:#x}: code was mapped or changed there", images.len(), end - addr);
     }
     EPOCH.fetch_add(1, Ordering::SeqCst);
 }
