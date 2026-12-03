@@ -2000,8 +2000,9 @@ fn a_translation_is_synced_with_fsync_where_f_fullfsync_is_refused() {
 }
 
 /// Where F_FULLFSYNC fails for any other reason than ENOTSUP (EIO: the data may not have reached the disk; a test hook makes
-/// it fail so), the translation is not published, and its temporary file is removed: a published file must be on the disk,
-/// and the store keeps what it had. The control: the build came as far as the sync.
+/// it fail so; an interrupted call, EINTR, is made again and is not a failure), the translation is not published, and its
+/// temporary file is removed: a published file must be on the disk, and the store keeps what it had. The control: the
+/// build came as far as the sync.
 #[test]
 fn a_translation_whose_sync_fails_is_not_published() {
     child_or!();

@@ -205,8 +205,9 @@ pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::Ha
 /// (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest call that names a
 /// number not open then waits until the engine has closed its own, so the engine's open cannot land on that number in
 /// between: a close or dup2 would lose the engine its file, and a dup2 or dup from it would hand the guest a store file
-/// where natively it gets EBADF. A call whose numbers are all open goes on at once (none is a store file of the engine's:
-/// those are open only within the section). Natively the engine's descriptors are not there at all. Besides the wait, the
+/// where natively it gets EBADF. A call whose numbers are all open lets the lock go before its host call (none is a store
+/// file of the engine's: those are open only within the section); it still takes the read side first, so it waits while
+/// a load or a save holds the write side. Natively the engine's descriptors are not there at all. Besides the wait, the
 /// guest can still see them in one way, as before this lock (the table is shared): a descriptor the guest makes while a
 /// store file is open gets another number than it would natively, or EMFILE at the table's limit. Other calls on a number
 /// not open (read, write, fstat) are not held either.

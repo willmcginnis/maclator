@@ -996,8 +996,9 @@ pub fn save_profile() {
     if pid != 0 {
         return;
     }
-    // An image whose code changed after this save chose it (another thread patched it meanwhile) is not built: what this
-    // builder reads is the changed code. In a forked builder the record is the parent's at the fork, as the memory is.
+    // An image marked changed after this save chose it (another thread changed its code meanwhile, and the invalidation
+    // marked it) is not built: what this builder reads is the changed code. In a forked builder the record is the
+    // parent's at the fork, as the memory is, so a change made but not yet marked when the fork came is not seen.
     rebuild.retain(|(img, _)| !changed_since(img));
     if rebuild.is_empty() {
         if !sync {
