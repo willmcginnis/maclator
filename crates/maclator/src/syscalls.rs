@@ -250,6 +250,15 @@ fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'sta
     held
 }
 
+/// The guest pages (16 KiB, as arm64 macOS has them) that [addr, addr + len) touches, as (start, length): what a change of
+/// that range's protection or mapping changes, whatever bytes it named, and so what its invalidation must cover.
+fn guest_pages(addr: u64, len: u64) -> (u64, u64) {
+    const PAGE: u64 = 0x4000;
+    let start = addr & !(PAGE - 1);
+    let end = addr.saturating_add(len.max(1)).saturating_add(PAGE - 1) & !(PAGE - 1);
+    (start, end.saturating_sub(start))
+}
+
 /// The write side of GUEST_DESCRIPTOR_CHANGES, held while the engine has store files open; what opens one asks for it. A type
 /// of its own, so no other lock's guard can stand for it.
 pub(crate) struct OwnDescriptors {
@@ -2332,7 +2341,7 @@ fn bsd_read(cpu: &mut Cpu, n: u64, mut args: [u64; 8], read: impl FnOnce(u64) ->
                 FD_VPATHS.lock().unwrap().get_or_insert_with(Default::default).insert(cpu.x[0] as i32, g);
             }
         }
-    } else if cpu.cf == 0 && (matches!(n, 41 | 90) || (matches!(n, 92 | 406) && matches!(args[1], 0 | 67))) {
+    } else if cpu.cf == 0 && (matches!(n, 41 | 90) || (matches!(n, 92 | 406) && matches!(args[1] as u32, 0 | 67))) {
         let source = fd_guest_path(args[0] as i32);
         let target = if n == 90 { args[1] as i32 } else { cpu.x[0] as i32 };
         let mut paths = FD_VPATHS.lock().unwrap();
@@ -2446,7 +2455,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Code mapped executable where translated code was (a library loaded where an unloaded one was): the range's
             // translations, a translation file's included, are not this code's.
             if !r.carry && was_exec {
-                crate::engine::invalidate_range(r.rax, args[1]);
+                let (at, len) = guest_pages(r.rax, args[1]);
+                crate::engine::invalidate_range(at, len);
             }
             // dyld maps a library's __TEXT (file offset 0, executable) at its final address:
             // register it with the AOT cache so translations persist across runs.
@@ -2460,7 +2470,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             args[2] &= !PROT_EXEC;
             let r = hostsys::unix(n, &args);
             if !r.carry && exec {
-                crate::engine::invalidate_range(args[0], args[1]);
+                let (at, len) = guest_pages(args[0], args[1]);
+                crate::engine::invalidate_range(at, len);
             }
             set_res(cpu, r);
         }
@@ -2611,8 +2622,9 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             set_res(cpu, r);
         }
         // dup, and fcntl's F_DUPFD and F_DUPFD_CLOEXEC: from a number not open, natively EBADF; not while the engine has a
-        // store file open, which could be at that number and would be handed to the guest.
-        41 | 92 | 406 if n == 41 || matches!(args[1], 0 | 67) => {
+        // store file open, which could be at that number and would be handed to the guest. fcntl's command is an int: the
+        // kernel reads its low 32 bits only.
+        41 | 92 | 406 if n == 41 || matches!(args[1] as u32, 0 | 67) => {
             let changing = guest_descriptor_call(&[args[0] as i32]);
             let r = hostsys::unix(n, &args);
             drop(changing);
@@ -3310,17 +3322,21 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         }
     }
     let r = hostsys::mach(n, &args);
-    // Code made executable in this task by mach_vm_protect or mach_vm_map, as by mprotect or mmap (bsd_inner): the range's
-    // translations, a translation file's included, are not this code's. (The same calls sent as messages, and
+    // Code made executable in this task by mach_vm_protect or mach_vm_map, as by mprotect or mmap (bsd_inner): the
+    // translations of the pages it touches, a translation file's included, are not this code's. (The same calls sent as messages, and
     // mach_vm_remap, which is only a message, are not seen here.)
     if r.rax == 0 && args[0] as u32 == crate::guestmem::task() {
         const VM_PROT_EXECUTE: u64 = 4;
         match n {
             // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
-            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => crate::engine::invalidate_range(args[1], args[2]),
+            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => {
+                let (at, len) = guest_pages(args[1], args[2]);
+                crate::engine::invalidate_range(at, len);
+            }
             // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address.
             15 if args[5] & VM_PROT_EXECUTE != 0 && args[1] != 0 => {
-                crate::engine::invalidate_range(unsafe { *(args[1] as *const u64) }, args[2])
+                let (at, len) = guest_pages(unsafe { *(args[1] as *const u64) }, args[2]);
+                crate::engine::invalidate_range(at, len);
             }
             _ => {}
         }

@@ -498,6 +498,11 @@ pub fn ensure_loaded() {
     }
 }
 
+/// Whether the registered image `img` was copied from has been marked changed since (take_translated_overlapping).
+fn changed_since(img: &Image) -> bool {
+    IMAGES.lock().unwrap().iter().any(|i| i.key == img.key && i.start == img.start && i.changed)
+}
+
 /// New code was mapped over [addr, end), or code there changed (jit::invalidate_range). Every image that overlaps it is
 /// marked `changed`: this process's copy of its code is not the image's any more, so its save neither builds it nor writes
 /// its profile (a build reads the code from this process's memory, and would publish the changed code under the image's
@@ -976,10 +981,21 @@ pub fn save_profile() {
     #[cfg(test)]
     once_tests::save_section_end_hook();
     drop(own);
+    #[cfg(test)]
+    once_tests::before_fork_hook();
     // Fork: the child still has the guest's memory mapped, so it can read
     // the code it needs to translate.
     let pid = if sync { 0 } else { crate::forksafe::fork() };
     if pid != 0 {
+        return;
+    }
+    // An image whose code changed after this save chose it (another thread patched it meanwhile) is not built: what this
+    // builder reads is the changed code. In a forked builder the record is the parent's at the fork, as the memory is.
+    rebuild.retain(|(img, _)| !changed_since(img));
+    if rebuild.is_empty() {
+        if !sync {
+            unsafe { libc::_exit(0) };
+        }
         return;
     }
     if !sync {
@@ -1550,11 +1566,15 @@ fn sweep_stale_tmps(dir: &std::path::Path) -> usize {
     gone
 }
 
-/// A failure that passes: no space, no descriptors, no memory, interrupted, a file gone. Such a build is deferred, not
-/// failed.
+/// A failure that passes: no space, no descriptors, no memory, interrupted, a file gone, a write the volume could not
+/// complete. Such a build is deferred, not failed.
 fn is_transient(e: &std::io::Error) -> bool {
-    // ENOENT: the temporary file was removed before its rename (the store cleared under the builder).
-    matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR | libc::ENOENT))
+    // ENOENT: the temporary file was removed before its rename (the store cleared under the builder). EIO: the volume could
+    // not write the file back (a sync refused with it, say); a later run may find it well.
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR | libc::ENOENT | libc::EIO)
+    )
 }
 
 /// Build the images this builder can claim, in its turn. None: it claimed none, or its turn did not come.
@@ -2826,7 +2846,7 @@ mod build_record_tests {
 
     #[test]
     fn a_failure_that_passes_is_deferred_and_one_that_stays_is_failed() {
-        for e in [libc::ENOSPC, libc::EDQUOT, libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EAGAIN, libc::EINTR, libc::ENOENT] {
+        for e in [libc::ENOSPC, libc::EDQUOT, libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EAGAIN, libc::EINTR, libc::ENOENT, libc::EIO] {
             assert!(is_transient(&std::io::Error::from_raw_os_error(e)), "errno {e}");
         }
         for e in [libc::EISDIR, libc::EACCES, libc::EINVAL] {

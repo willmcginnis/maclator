@@ -270,13 +270,14 @@ fn load_in_child() {
         let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
         ret();
     }
-    // MCL_MAP_SLOW_CALL=close|dup2|dup2-from-free|dup|dupfd|dupfd-cloexec: a guest call stopped between its check and its host call
+    // MCL_MAP_SLOW_CALL=close|dup2|dup2-from-free|dup|dupfd|dupfd-cloexec|dupfd-highbits: a guest call stopped between its check and its host call
     // (syscalls::TEST_CALL_BARRIER), as a call that blocks would be, while this thread asks whether it holds the engine's
     // descriptor section (whether a writer could take it now) and, if it does not, loads now, while the call is stopped;
     // then the call goes on, and the load follows if it was not made. The calls: a close of a descriptor of the guest's
     // own (open: it must let the section go, or a close that blocks would hold up the load); a dup2 of that descriptor onto
     // the number that is free now (the lowest, which the load's open would take); a dup2 from that free number onto the
-    // open descriptor; a dup, an fcntl F_DUPFD and an fcntl F_DUPFD_CLOEXEC of the free number.
+    // open descriptor; a dup, an fcntl F_DUPFD and an fcntl F_DUPFD_CLOEXEC of the free number (and F_DUPFD with bits set
+    // above the command's 32).
     let slow = std::env::var("MCL_MAP_SLOW_CALL").ok().map(|what| {
         use std::os::unix::io::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
@@ -289,6 +290,8 @@ fn load_in_child() {
             "dup" => (41, [free as u64, 0]),
             "dupfd" => (92, [free as u64, libc::F_DUPFD as u64]),
             "dupfd-cloexec" => (92, [free as u64, libc::F_DUPFD_CLOEXEC as u64]),
+            // The command is an int: the upper half of its register is whatever the caller left there.
+            "dupfd-highbits" => (92, [free as u64, (1u64 << 32) | libc::F_DUPFD as u64]),
             other => panic!("MCL_MAP_SLOW_CALL={other}"),
         };
         crate::syscalls::TEST_CALL_BARRIER.store(1, Ordering::SeqCst);
@@ -1036,11 +1039,11 @@ fn a_guest_dup2_from_a_free_number_holds_up_a_load() {
 
 /// A guest dup, or fcntl F_DUPFD or F_DUPFD_CLOEXEC, of a number that is free keeps the engine's descriptor lock across its
 /// host call: a store file the engine opened in between could take that number and be handed to the guest, where natively
-/// the call fails with EBADF.
+/// the call fails with EBADF. F_DUPFD too when the command's register has bits set above its 32 (the kernel reads an int).
 #[test]
 fn a_guest_dup_of_a_free_number_holds_up_a_load() {
     child_or!();
-    for (call, tag) in [("dup", 25), ("dupfd", 26), ("dupfd-cloexec", 28)] {
+    for (call, tag) in [("dup", 25), ("dupfd", 26), ("dupfd-cloexec", 28), ("dupfd-highbits", 29)] {
         let r = load_with_call_stopped("aot::map_tests::a_guest_dup_of_a_free_number_holds_up_a_load", call, tag, call);
         assert_eq!(num(&r, "slow_holds"), 1, "{call}: the call kept the engine's descriptor lock: {r:?}");
         assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "{call}: it failed with EBADF, as natively: {r:?}");
@@ -1124,6 +1127,40 @@ fn code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_co
     }
 }
 
+/// A change of the protection or mapping of one byte makes the whole guest page it touches executable (16 KiB, as arm64
+/// macOS rounds it): a block translated anywhere in that page loses its translation, not only one in the bytes named. Here
+/// a block at the page's offset 0x800, then the page's first byte made executable by the guest's mprotect or
+/// mach_vm_protect, or mapped over by its mach_vm_map. The control: the block had its translation before.
+#[test]
+fn a_change_of_one_byte_of_a_page_drops_the_translations_of_the_whole_page() {
+    let task = crate::guestmem::task() as u64;
+    for how in ["mprotect", "mach-protect", "mach-map"] {
+        let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+        let page = guest_call(197, &[0, 0x4000, rw, (libc::MAP_PRIVATE | libc::MAP_ANON) as u64, (-1i64) as u64, 0]);
+        assert!(page > 0 && page & 0x3fff == 0, "{how}: control: the guest's mmap gave a page: {page:#x}");
+        let page = page as u64;
+        let pc = page + 0x800;
+        unsafe {
+            (pc as *mut u32).write(0xd280_00e0); // movz x0, #7
+            ((pc + 4) as *mut u32).write(0xd65f_03c0); // ret
+        }
+        let host = crate::jit::translate_for_tests(pc).expect("the block is translated");
+        assert_eq!(crate::jit::lookup(pc), Some(host), "{how}: control: the block has its translation");
+        let r = match how {
+            "mprotect" => guest_call(74, &[page, 1, (libc::PROT_READ | libc::PROT_EXEC) as u64]),
+            // mach_vm_protect(task, page, 1, set_maximum = FALSE, VM_PROT_READ | VM_PROT_EXECUTE)
+            "mach-protect" => guest_call((-14i64) as u64, &[task, page, 1, 0, 5]),
+            // mach_vm_map(task, &page, 1, mask 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, VM_PROT_ALL)
+            _ => {
+                let mut at = page;
+                guest_call((-15i64) as u64, &[task, &mut at as *mut u64 as u64, 1, 0, 0x4000, 7])
+            }
+        };
+        assert_eq!(r, 0, "{how}: the guest's call");
+        assert_eq!(crate::jit::lookup(pc), None, "{how}: the block's translation was dropped");
+    }
+}
+
 /// A translation is published only once its data was flushed to the disk: its temporary file is synced (F_FULLFSYNC, which
 /// the test's local volume takes), then renamed into place, so a crash of the system after the rename cannot leave a
 /// published file whose code was never written. The test reads the order of the two steps from a hook, not the disk.
@@ -1186,4 +1223,6 @@ fn a_translation_whose_sync_fails_is_not_published() {
     assert!(!run.aot(23, SMALL_AT).exists(), "no translation was published");
     let left: Vec<String> = std::fs::read_dir(run.store()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp")).collect();
     assert!(left.is_empty(), "the temporary file was removed: {left:?}");
+    let records: Vec<String> = std::fs::read_dir(run.store()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".build")).map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect();
+    assert!(records.len() == 1 && records[0].starts_with("state=deferred "), "the build was deferred, to be made again later, not failed for good: {records:?}");
 }

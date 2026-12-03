@@ -22,7 +22,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
-    "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE",
+    "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK",
     "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
     "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
     "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_REPLACE_HOW", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY",
@@ -132,6 +132,18 @@ pub(super) fn save_section_hook() {
     }
     std::thread::sleep(Duration::from_millis(300));
     SAVE_DUP2_BEFORE.store(SAVE_DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN, Ordering::SeqCst);
+}
+
+/// Called by save_profile once it has chosen what to build and let its descriptor section go, just before its fork (or,
+/// under MACLATOR_AOT_SYNC, its build in this process), holding nothing: with MCL_ONCE_CHANGE_BEFORE_FORK set, the image at
+/// CODE_AT changes its first instruction and the instruction cache is invalidated over it, as another thread of the program
+/// patching that code while the save ran would.
+pub(super) fn before_fork_hook() {
+    if std::env::var_os("MCL_ONCE_CHANGE_BEFORE_FORK").is_none() {
+        return;
+    }
+    unsafe { (CODE_AT as *mut u32).write(0xd280_00e0) }; // movz x0, #7
+    crate::jit::invalidate_range(CODE_AT & !63, 64);
 }
 
 /// Called in the builder child right after the fork: a "forked" line, so a test can tell an exit that forked nothing.
@@ -1145,6 +1157,19 @@ fn a_run_that_changed_its_code_builds_and_profiles_nothing_of_it() {
     assert_eq!(std::fs::read_to_string(&report).unwrap(), "before false after false", "control: no translation was in use");
     assert_eq!(r.count("start"), 0, "an image changed in its first run was built: {:?}", r.builds());
     assert!(!r.cache().join(format!("{}.profile", key_of(55))).exists(), "an image changed in its first run was profiled");
+}
+
+/// An image whose code changes after its save chose to build it (another thread patching it while the save reads and
+/// writes the store) is not built: the builder would read the changed code. The control: the same exit, unchanged, builds.
+#[test]
+fn an_image_changed_while_its_save_runs_is_not_built() {
+    child_or!();
+    let r = Run::new("aot::once_tests::an_image_changed_while_its_save_runs_is_not_built", "changedsave");
+    r.exit(56, 0, &[("MACLATOR_AOT_SYNC", "1")]);
+    assert_eq!(r.count("start"), 1, "control: the exit with no change built: {:?}", r.builds());
+    let r = Run::new("aot::once_tests::an_image_changed_while_its_save_runs_is_not_built", "changedsave2");
+    r.exit(57, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_CHANGE_BEFORE_FORK", "1")]);
+    assert_eq!(r.count("start"), 0, "an image changed after its save chose it was built: {:?}", r.builds());
 }
 
 /// Every test setting an exit can read (an MCL_ name given to std::env::var or var_os in the store's code, these tests or
