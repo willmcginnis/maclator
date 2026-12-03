@@ -215,13 +215,17 @@ pub(crate) static TEST_CLOSE_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync:
 #[cfg(test)]
 pub(crate) static TEST_CLOSE_PAUSING: AtomicBool = AtomicBool::new(false);
 
-/// The write side of GUEST_DESCRIPTOR_CHANGES, held while the engine has store files open; what opens one asks for it.
-pub(crate) type OwnDescriptors = crate::forksync::FWriteGuard<'static, ()>;
+/// The write side of GUEST_DESCRIPTOR_CHANGES, held while the engine has store files open; what opens one asks for it. A type
+/// of its own, so no other lock's guard can stand for it.
+pub(crate) struct OwnDescriptors {
+    _held: crate::forksync::FWriteGuard<'static, ()>,
+}
 
 /// Held while the engine has descriptors of its own open in the guest's table (GUEST_DESCRIPTOR_CHANGES); dropped once they
-/// are closed. It must not be held at a fork (forksafe::hold_all takes it) or taken twice on one thread.
+/// are closed. It must not be held at a fork (forksafe::hold_all takes it) or taken twice on one thread. (A build record
+/// claimed in this process, under MACLATOR_AOT_SYNC, stays open after its claim: a test and development mode.)
 pub(crate) fn own_descriptor_section() -> OwnDescriptors {
-    GUEST_DESCRIPTOR_CHANGES.write().unwrap()
+    OwnDescriptors { _held: GUEST_DESCRIPTOR_CHANGES.write().unwrap() }
 }
 
 fn vpath_join(base: &str, rel: &str) -> String {

@@ -23,7 +23,7 @@
 //! The others are leaves. forksync::LAZY_GATE is taken last, and then the fork waits until no
 //! FOnceLock initialiser is in flight (an initialiser takes no translator lock). The caller must
 //! hold none of them (the guest's syscall path holds none; its close, close_nocancel and dup2 hold
-//! syscalls::GUEST_DESCRIPTOR_CHANGES to read across their host call only). stdout and stderr are not taken: the
+//! syscalls::GUEST_DESCRIPTOR_CHANGES to read, across their host call only for a number not open). stdout and stderr are not taken: the
 //! translator writes its own output without them, and a thread holding a lock keeps its output
 //! until it releases it (forksync::write_out).
 //!

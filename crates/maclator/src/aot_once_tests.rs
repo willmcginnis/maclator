@@ -62,10 +62,20 @@ pub(super) fn build_hook(img: &Image, what: &str) {
 }
 
 /// The number save_section_hook aimed the guest's dup2 at (-1: not yet), the dup2's answer (the new number, or minus the
-/// errno; i64::MIN: none yet), and whether it had answered before the save went on.
+/// errno; i64::MIN: none yet), whether it had answered before the save went on, and whether it had answered by the end of
+/// the save's section (save_section_end_hook; -1: not reached).
 static SAVE_DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 static SAVE_DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 static SAVE_DUP2_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAVE_DUP2_AT_END: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+/// Called by save_profile just before it lets its section go (before its fork): whether save_section_hook's dup2 has
+/// answered by then.
+pub(super) fn save_section_end_hook() {
+    if SAVE_DUP2_TARGET.load(Ordering::SeqCst) >= 0 {
+        SAVE_DUP2_AT_END.store((SAVE_DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
+    }
+}
 
 /// Called by save_profile once it holds the engine's descriptor section, before it opens the store's files: with
 /// MCL_ONCE_DUP2_DURING_SAVE set, a guest thread's dup2 (the guest's own system call) of /dev/null onto the number that is
@@ -378,10 +388,11 @@ fn exit_in_child() {
         std::fs::write(
             report,
             format!(
-                "target {target} answered-before {} answer {} null-at-target {}",
+                "target {target} answered-before {} answer {} null-at-target {} answered-at-end {}",
                 SAVE_DUP2_BEFORE.load(Ordering::SeqCst),
                 SAVE_DUP2_ANSWER.load(Ordering::SeqCst),
-                at_target.is_some() && at_target == null
+                at_target.is_some() && at_target == null,
+                SAVE_DUP2_AT_END.load(Ordering::SeqCst)
             ),
         )
         .unwrap();
@@ -535,7 +546,7 @@ impl Run {
             "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT", "MCL_ONCE_DUP2_DURING_SAVE",
             "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
             "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
-            "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CLOSE", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY", "MCL_MAP_WHY_OUT",
+            "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY", "MCL_MAP_WHY_OUT",
             "MCL_AOT_DONE", "MCL_AOT_PROFILE", "MCL_AOT_SBX", "MCL_AOT_TMP_LEFT", "MCL_AOT_UMASK",
         ] {
             c.env_remove(k);
@@ -1093,16 +1104,18 @@ fn every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command() {
 }
 
 /// A guest thread's dup2 onto a number that is free while a save has the store's files open waits until the save has closed
-/// them (the save's next open would take that number, and lose its file to the guest's call), then takes effect.
+/// them (the save's next open would take that number, and lose its file to the guest's call): through the whole save, up
+/// to its fork of a builder; then it takes effect.
 #[test]
 fn a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open() {
     child_or!();
     let r = Run::new("aot::once_tests::a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open", "savedup2");
     let report = r.dir.join("save-dup2.txt");
-    r.exit(51, 0, &[("MCL_ONCE_DUP2_DURING_SAVE", report.to_str().unwrap()), ("MACLATOR_NO_AOT_BUILD", "1")]);
+    r.exit(51, 0, &[("MCL_ONCE_DUP2_DURING_SAVE", report.to_str().unwrap())]);
     let text = std::fs::read_to_string(&report).unwrap();
     let f: Vec<&str> = text.split(' ').collect();
-    assert!(f.len() == 8 && f[1].parse::<i64>().is_ok_and(|t| t >= 3), "control: the dup2 was aimed at a free number: {text}");
+    assert!(f.len() == 10 && f[1].parse::<i64>().is_ok_and(|t| t >= 3), "control: the dup2 was aimed at a free number: {text}");
+    assert_eq!(f[9], "0", "control and claim: the save reached its fork, the dup2 still waiting: {text}");
     assert_eq!(f[3], "false", "the guest's dup2 waited while the save had the store open: {text}");
     assert_eq!((f[5], f[7]), (f[1], "true"), "and then took effect, /dev/null at that number: {text}");
 }

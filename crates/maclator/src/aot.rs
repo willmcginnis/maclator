@@ -963,6 +963,8 @@ pub fn save_profile() {
     }
     let sync = std::env::var_os("MACLATOR_AOT_SYNC").is_some();
     // Not held at the fork (forksafe::hold_all takes it); the builder takes it for its own reads of the store (claim).
+    #[cfg(test)]
+    once_tests::save_section_end_hook();
     drop(own);
     // Fork: the child still has the guest's memory mapped, so it can read
     // the code it needs to translate.

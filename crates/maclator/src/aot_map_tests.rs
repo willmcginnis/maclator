@@ -264,33 +264,44 @@ fn load_in_child() {
         let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
         ret();
     }
-    // MCL_MAP_SLOW_CLOSE: a guest close of a descriptor of its own, under way when the load begins, that takes 2 s between
-    // its check and its host call (syscalls::TEST_CLOSE_PAUSE_MS), as a close that blocks does.
-    let slow_close = std::env::var_os("MCL_MAP_SLOW_CLOSE").map(|_| {
+    // MCL_MAP_SLOW_CALL=close|dup2: a guest call under way when the load begins that takes 2 s between its check and its
+    // host call (syscalls::TEST_CLOSE_PAUSE_MS), as a call that blocks does: a close of a descriptor of the guest's own, or a
+    // dup2 of /dev/null onto the number that is free now (the lowest, which the load's open would take). Times in ms from
+    // one origin.
+    let t0 = Instant::now();
+    let slow = std::env::var("MCL_MAP_SLOW_CALL").ok().map(|what| {
         use std::os::unix::io::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        unsafe { libc::close(free) };
+        let (n, args) = if what == "dup2" { (90, [fd as u64, free as u64]) } else { (6, [fd as u64, 0]) };
         crate::syscalls::TEST_CLOSE_PAUSE_MS.store(2000, Ordering::SeqCst);
         let t = std::thread::spawn(move || {
-            let t0 = Instant::now();
-            (guest_call(6, &[fd as u64]), t0.elapsed().as_millis())
+            let begun = t0.elapsed().as_millis();
+            let answer = guest_call(n, &args);
+            (answer, begun, t0.elapsed().as_millis())
         });
         let until = Instant::now() + Duration::from_secs(5);
         while !crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
         }
-        t
+        (t, free)
     });
     let fp0 = footprint();
-    let t_load = Instant::now();
     ensure_loaded();
-    let load_ms = t_load.elapsed().as_millis();
+    let load_done = t0.elapsed().as_millis();
     let fp1 = footprint();
     let registered = index.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count();
-    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\nload_ms={load_ms}\n");
-    if let Some(t) = slow_close {
+    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\nload_done={load_done}\n");
+    if let Some((t, free)) = slow {
         let paused = crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst);
-        let (answer, close_ms) = t.join().unwrap();
-        r += &format!("slow_close_paused={}\nclose_answer={answer}\nclose_ms={close_ms}\n", paused as u8);
+        let (answer, begun, done) = t.join().unwrap();
+        let null = path_identity(std::path::Path::new("/dev/null"));
+        r += &format!(
+            "slow_paused={}\nslow_answer={answer}\nslow_begun={begun}\nslow_done={done}\nfree={free}\nnull_at_free={}\n",
+            paused as u8,
+            (fd_identity(free) == Some(null)) as u8
+        );
     }
     // MCL_MAP_DUP2_AFTER_CHECKS: the guest's dup2 made during the load, its answer (waited for, at most 10 s) and what is
     // at its target number afterwards.
@@ -494,7 +505,7 @@ impl MapRun {
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
             "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
-            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CLOSE",
+            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CALL",
             "MCL_ONCE_DUP2_DURING_SAVE",
         ] {
             c.env_remove(k);
@@ -923,18 +934,35 @@ fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
 
 /// A guest close of a descriptor of its own that is slow (here 2 s between its check and its host call, as a close that
 /// blocks on a terminal's unread output would be) does not hold up a load that begins meanwhile: a close of a number that is
-/// open does not keep the engine's descriptor lock across its host call. The control: the close did take 2 s.
+/// open does not keep the engine's descriptor lock across its host call. The control: the close did take its 2 s.
 #[test]
 fn a_slow_guest_close_does_not_hold_up_a_load() {
     child_or!();
     let run = MapRun::new("aot::map_tests::a_slow_guest_close_does_not_hold_up_a_load", "slowclose");
     run.build(20, SMALL_AT, false);
-    let r = run.load(20, SMALL_AT, false, &[("MCL_MAP_SLOW_CLOSE", "1")]);
-    assert_eq!(num(&r, "slow_close_paused"), 1, "control: the close was under way when the load began: {r:?}");
-    assert!(num(&r, "close_ms") >= 2000, "control: the close took its 2 s: {r:?}");
-    assert_eq!(get(&r, "close_answer"), "0", "the close succeeded: {r:?}");
+    let r = run.load(20, SMALL_AT, false, &[("MCL_MAP_SLOW_CALL", "close")]);
+    assert_eq!(num(&r, "slow_paused"), 1, "control: the close was under way when the load began: {r:?}");
+    assert!(num(&r, "slow_done") >= num(&r, "slow_begun") + 2000, "control: the close took its 2 s: {r:?}");
+    assert_eq!(get(&r, "slow_answer"), "0", "the close succeeded: {r:?}");
     assert_eq!(num(&r, "registered"), num(&r, "blocks"), "the translation loaded: {r:?}");
-    assert!(num(&r, "load_ms") < 1000, "the load did not wait for the close: {r:?}");
+    assert!(num(&r, "load_done") < num(&r, "slow_done"), "the load finished while the close was still under way: {r:?}");
+}
+
+/// A guest dup2 onto a number that is free, slow in the same way, keeps the engine's descriptor lock across its host call:
+/// a load that begins meanwhile waits for it (its open would otherwise take that number and lose its file to the dup2),
+/// then loads, and the dup2's file is at that number. The control: the dup2 did take its 2 s.
+#[test]
+fn a_slow_guest_dup2_onto_a_free_number_holds_up_a_load() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_slow_guest_dup2_onto_a_free_number_holds_up_a_load", "slowdup2");
+    run.build(21, SMALL_AT, false);
+    let r = run.load(21, SMALL_AT, false, &[("MCL_MAP_SLOW_CALL", "dup2")]);
+    assert_eq!(num(&r, "slow_paused"), 1, "control: the dup2 was under way when the load began: {r:?}");
+    assert!(num(&r, "slow_done") >= num(&r, "slow_begun") + 2000, "control: the dup2 took its 2 s: {r:?}");
+    assert_eq!((get(&r, "slow_answer"), num(&r, "null_at_free")), (get(&r, "free"), 1), "the dup2 took effect: {r:?}");
+    assert!(num(&r, "load_done") >= num(&r, "slow_done"), "the load waited for the dup2: {r:?}");
+    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "then the translation loaded: {r:?}");
+    assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "and runs: {r:?}");
 }
 
 /// A translation copied into the code cache right after code that has run there (so its first page holds that code) loads
