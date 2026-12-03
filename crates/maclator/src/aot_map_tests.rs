@@ -250,6 +250,8 @@ pub(super) fn note_xattr_read() {
 /// Where the images are mapped: each at one address every time, so a build and a later load register one key.
 const SMALL_AT: u64 = 0x7e10_0000_0000;
 const SMALL_AT_2: u64 = 0x7e10_0001_0000;
+/// Where the replace role maps the source of a remap or memory entry sent as a message (a 16 KiB boundary).
+const SOURCE_AT: u64 = 0x7e10_0002_0000;
 const BIG_AT: u64 = 0x7e10_0010_0000;
 /// The big image: BLOCK, then this many blocks of `movz x0, #k` / `ret`.
 const BIG_BLOCKS: usize = 40_000;
@@ -583,7 +585,9 @@ fn race_in_child() {
 /// and, from a 64-bit libsyscall, vm_remap) of the file's mapping elsewhere over it, copied; `msg-remap-new` (4821, the same
 /// by mach_vm_remap_new and vm_remap_new); `msg-map` (4811, mach_vm_map with a memory object, and vm_map) of a memory entry
 /// for the file's mapping, executable; `msg-protect` (4802), mapped from the file readable only, then made executable. Their
-/// reply's RetCode is reported (rpc_ret). Then the block at that
+/// reply's RetCode is reported (rpc_ret). A message changes two pages (32 KiB), not one: the page after the image's and the
+/// page after that are mapped first, each with a block translated at its start, so the report says whether the block on
+/// the request's last page lost its translation and the one past its end kept its own. Then the block at that
 /// address is looked up and run, as the dispatcher would (translated now if it has no translation), and the JIT unit is run
 /// again.
 fn replace_in_child() {
@@ -603,14 +607,34 @@ fn replace_in_child() {
     let unit = crate::jit::translate_for_tests(SMALL_AT_2).expect("the branch is translated");
     let chained = crate::jit::chain_first_slot_for_tests(unit, start);
     let (x0_chain_before, pc_chain_before) = run_block(SMALL_AT_2, unit);
+    let how = std::env::var("MCL_MAP_REPLACE_HOW").unwrap_or_else(|_| "mmap".into());
+    // A message's range: two guest pages. The page after the image's (the request's last) and the one after it (past the
+    // request's end), each with a block (`movz x0, #8` / `ret`) translated at its start.
+    let two_pages = how.starts_with("msg-");
+    let size: u64 = if two_pages { 0x8000 } else { 0x4000 };
+    let (last, past) = (start + 0x4000, start + 0x8000);
+    let mut pages = String::new();
+    let mut past_host = None;
+    if two_pages {
+        let p = unsafe { libc::mmap(last as *mut _, 0x8000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+        assert_eq!(p as u64, last, "the two pages after the image could not be mapped at their address");
+        for pc in [last, past] {
+            unsafe {
+                (pc as *mut u32).write(0xd280_0100); // movz x0, #8
+                ((pc + 4) as *mut u32).write(0xd65f_03c0); // ret
+            }
+        }
+        let last_host = crate::jit::translate_for_tests(last).expect("the block on the request's last page is translated");
+        past_host = Some(crate::jit::translate_for_tests(past).expect("the block past the request is translated"));
+        pages = format!("pages_translated={}\n", (crate::jit::lookup(last) == Some(last_host) && crate::jit::lookup(past) == past_host) as u8);
+    }
     let code = report.with_extension("code");
-    let mut bytes = vec![0u8; 0x4000];
+    let mut bytes = vec![0u8; size as usize];
     bytes[..4].copy_from_slice(&0xd280_00e0u32.to_le_bytes()); // movz x0, #7
     bytes[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
     std::fs::write(&code, &bytes).unwrap();
     use std::os::unix::io::AsRawFd;
     let f = std::fs::File::open(&code).unwrap();
-    let how = std::env::var("MCL_MAP_REPLACE_HOW").unwrap_or_else(|_| "mmap".into());
     let task = crate::guestmem::task() as u64;
     let mut rpc = String::new();
     match how.as_str() {
@@ -634,16 +658,17 @@ fn replace_in_child() {
             const FIXED_OVERWRITE: u32 = 0x4000;
             let (id, req, descriptors) = match how.as_str() {
                 "msg-protect" => {
-                    let r = guest_call(197, &[start, 0x4000, libc::PROT_READ as u64, (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64, f.as_raw_fd() as u64, 0]);
+                    let r = guest_call(197, &[start, size, libc::PROT_READ as u64, (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64, f.as_raw_fd() as u64, 0]);
                     assert_eq!(r, start as i64, "the guest's mmap, readable only");
                     // NDR, address, size, set_maximum FALSE, VM_PROT_READ | VM_PROT_EXECUTE
-                    (4802, body(&[&NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u32.to_le_bytes()[..], &5u32.to_le_bytes()[..]]), 0)
+                    (4802, body(&[&NDR[..], &start.to_le_bytes()[..], &size.to_le_bytes()[..], &0u32.to_le_bytes()[..], &5u32.to_le_bytes()[..]]), 0)
                 }
                 _ => {
                     // The file's code mapped elsewhere by the host (not the guest: that mapping is only a source), readable
-                    // and executable for the map's memory entry.
-                    let src = unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
-                    assert!(src != libc::MAP_FAILED, "the source mapping: {}", std::io::Error::last_os_error());
+                    // and executable for the map's memory entry; at a 16 KiB boundary, as a guest's own mapping is, since a
+                    // remap from a source inside a guest page reaches further (data_size) than the two pages tested here.
+                    let src = unsafe { libc::mmap(SOURCE_AT as *mut _, size as usize, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+                    assert_eq!(src as u64, SOURCE_AT, "the source mapping: {}", std::io::Error::last_os_error());
                     let src = src as u64;
                     let tail: Vec<u8> = match how.as_str() {
                         // ..., copy TRUE, VM_INHERIT_DEFAULT
@@ -657,18 +682,18 @@ fn replace_in_child() {
                             extern "C" {
                                 fn mach_make_memory_entry_64(target: u32, size: *mut u64, offset: u64, permission: i32, handle: *mut u32, parent: u32) -> i32;
                             }
-                            let (mut size, mut entry) = (0x4000u64, 0u32);
-                            let kr = unsafe { mach_make_memory_entry_64(task as u32, &mut size, src, 5, &mut entry, 0) };
+                            let (mut entry_size, mut entry) = (size, 0u32);
+                            let kr = unsafe { mach_make_memory_entry_64(task as u32, &mut entry_size, src, 5, &mut entry, 0) };
                             assert_eq!(kr, 0, "the memory entry for the code");
                             let id = 4811;
                             // object, NDR, address, size, mask 0, flags, offset 0, copy FALSE, cur and max R|X, VM_INHERIT_DEFAULT
-                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(entry)[..], &NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u64.to_le_bytes()[..],
+                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(entry)[..], &NDR[..], &start.to_le_bytes()[..], &size.to_le_bytes()[..], &0u64.to_le_bytes()[..],
                                 &FIXED_OVERWRITE.to_le_bytes()[..], &0u64.to_le_bytes()[..], &0u32.to_le_bytes()[..], &5u32.to_le_bytes()[..], &5u32.to_le_bytes()[..], &1u32.to_le_bytes()[..]]), 1)
                         }
                         _ => {
                             let id = if how == "msg-remap" { 4813 } else { 4821 };
                             // src_task, NDR, target_address, size, mask 0, flags, src_address, then the tail above
-                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(task as u32)[..], &NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u64.to_le_bytes()[..],
+                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(task as u32)[..], &NDR[..], &start.to_le_bytes()[..], &size.to_le_bytes()[..], &0u64.to_le_bytes()[..],
                                 &FIXED_OVERWRITE.to_le_bytes()[..], &src.to_le_bytes()[..], &tail[..]]), 1)
                         }
                     }
@@ -683,6 +708,9 @@ fn replace_in_child() {
     // The JIT unit at SMALL_AT_2 is outside the changed range: kept by a change read from the request, dropped with every
     // other translation where the request could not be read.
     let unit_kept = crate::jit::lookup(SMALL_AT_2) == Some(unit);
+    if two_pages {
+        pages += &format!("last_page_dropped={}\npast_page_kept={}\n", crate::jit::lookup(last).is_none() as u8, (crate::jit::lookup(past) == past_host) as u8);
+    }
     let host = after.or_else(|| crate::jit::translate_for_tests(start)).expect("the new code's block is translated");
     let (x0_after, pc_after) = run_block(start, host);
     let (x0_chain_after, pc_chain_after) = run_block(SMALL_AT_2, unit);
@@ -691,7 +719,7 @@ fn replace_in_child() {
         &format!(
             "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n\
              chained_to_old={}\nx0_chain_before={x0_chain_before}\npc_chain_before={pc_chain_before:#x}\n\
-             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\nunit_kept={}\n{rpc}",
+             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\nunit_kept={}\n{rpc}{pages}",
             after.map_or("none".into(), |h| format!("{h:#x}")),
             (after == Some(before)) as u8,
             (chained == Some(before)) as u8,
@@ -1725,9 +1753,13 @@ fn an_isb_after_another_thread_changed_the_code_runs_the_new_instruction() {
 /// (code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_code), and the chained JIT unit goes back to
 /// the dispatcher there: mach_vm_remap (4813) of the code mapped elsewhere, mach_vm_remap_new (4821) the same, mach_vm_map
 /// (4811) of a memory entry for it, executable, and mach_vm_protect (4802) making it executable where it was mapped readable
-/// only. Copied mode (the mapped mode's drop is the same). Each twice: with the engine's reads of the request allowed, so
-/// the range is read from it and the JIT unit outside it is kept; and refused (as under a policy), so every translation is
-/// dropped, that unit's too. The controls: the kernel's reply said it did it (RetCode 0), and that test's.
+/// only. Copied mode (the mapped mode's drop is the same). Each request changes two pages (32 KiB): a block translated on
+/// its last page loses its translation, and one on the page past its end keeps it, so a range a page short or a page long
+/// is seen. Each twice: with the engine's reads of the request allowed, so the range is read from it and the JIT unit
+/// outside it is kept; and refused (as under a policy), so every translation is dropped, that unit's and the block's past
+/// the range too. The controls: the kernel's reply said it did it (RetCode 0), both blocks had their translations, and
+/// that test's. The allowed arm needs a host whose policy lets the engine read its own memory (mach_vm_read_overwrite):
+/// where that is refused, its control fails.
 #[test]
 fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
     child_or!();
@@ -1740,6 +1772,9 @@ fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
         }
         let how = &format!("{how}{}", if refused { " (reads refused)" } else { "" });
         let r = run.run_role("replace", 33, SMALL_AT, false, &env);
+        assert_eq!(num(&r, "pages_translated"), 1, "{how}: control: the blocks on the last page and past it were translated: {r:?}");
+        assert_eq!(num(&r, "last_page_dropped"), 1, "{how}: the block on the request's last page lost its translation: {r:?}");
+        assert_eq!(num(&r, "past_page_kept"), (!refused) as u64, "{how}: the block past the request's end: {r:?}");
         assert_eq!(num(&r, "unit_kept"), (!refused) as u64, "{how}: the unit outside the range: {r:?}");
         assert_eq!(num(&r, "x0_before"), 42, "{how}: control: the translation ran before: {r:?}");
         assert_eq!((get(&r, "rpc_answer"), get(&r, "rpc_ret")), ("0", "0"), "{how}: control: the kernel did it: {r:?}");
