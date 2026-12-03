@@ -121,11 +121,12 @@ fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
 /// A MIG request with id `id` and `body` (what follows the 24-byte header) sent to this task's own port through the
 /// guest's mach_msg2 trap (-47), as a 64-bit libsyscall's MIG stub sends one: options MACH_SEND_MSG | MACH_RCV_MSG |
 /// MACH64_SEND_KOBJECT_CALL, not vector mode, the header's fields in the registers as well as in the buffer, a reply port
-/// of this thread's (mig_get_reply_port), `descriptors` port descriptors (a complex message when not 0). The engine's own
-/// reads of guest memory (guestmem::read, mach_vm_read_overwrite) are refused over the buffer meanwhile, as a process whose
-/// policy refuses that call has them: the message route must not depend on them. The trap's answer, and the reply's
-/// RetCode (None: no reply with the request's id plus 100 came back).
-fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32) -> (i64, Option<i32>) {
+/// of this thread's (mig_get_reply_port), `descriptors` port descriptors (a complex message when not 0). With `refused`, the
+/// engine's own reads of guest memory (guestmem::read, mach_vm_read_overwrite) are refused over the buffer meanwhile, as a
+/// process whose policy refuses that call has them (the engine cannot read what the request changes); without, they are
+/// read (the control: they can be). The trap's answer, and the reply's RetCode (None: no reply with the request's id plus
+/// 100 came back).
+fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32, refused: bool) -> (i64, Option<i32>) {
     extern "C" {
         fn mig_get_reply_port() -> u32;
     }
@@ -150,8 +151,12 @@ fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32) -> (i64, Option<i32>) {
         0,
     ];
     let (lo, hi) = (buf.as_ptr() as u64, buf.as_ptr() as u64 + buf.len() as u64);
-    crate::guestmem::REFUSE_READS_IN.with(|c| c.set((lo, hi)));
-    assert!(!crate::guestmem::read(lo, &mut [0u8; 8]), "control: the engine's reads of the buffer are refused");
+    if refused {
+        crate::guestmem::REFUSE_READS_IN.with(|c| c.set((lo, hi)));
+        assert!(!crate::guestmem::read(lo, &mut [0u8; 8]), "control: the engine's reads of the buffer are refused");
+    } else {
+        assert!(crate::guestmem::read(lo, &mut [0u8; 8]), "control: the engine's reads of the buffer are not refused");
+    }
     let r = guest_call((-47i64) as u64, &args);
     crate::guestmem::REFUSE_READS_IN.with(|c| c.set((0, 0)));
     let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
@@ -664,12 +669,15 @@ fn replace_in_child() {
                     }
                 }
             };
-            let (r, ret) = guest_vm_rpc(id, &req, descriptors);
+            let (r, ret) = guest_vm_rpc(id, &req, descriptors, std::env::var_os("MCL_MAP_RPC_REFUSED").is_some());
             rpc = format!("rpc_answer={r}\nrpc_ret={}\n", ret.map_or("none".into(), |v| v.to_string()));
         }
         other => panic!("MCL_MAP_REPLACE_HOW={other}"),
     }
     let after = crate::jit::lookup(start);
+    // The JIT unit at SMALL_AT_2 is outside the changed range: kept by a change read from the request, dropped with every
+    // other translation where the request could not be read.
+    let unit_kept = crate::jit::lookup(SMALL_AT_2) == Some(unit);
     let host = after.or_else(|| crate::jit::translate_for_tests(start)).expect("the new code's block is translated");
     let (x0_after, pc_after) = run_block(start, host);
     let (x0_chain_after, pc_chain_after) = run_block(SMALL_AT_2, unit);
@@ -678,10 +686,11 @@ fn replace_in_child() {
         &format!(
             "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n\
              chained_to_old={}\nx0_chain_before={x0_chain_before}\npc_chain_before={pc_chain_before:#x}\n\
-             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\n{rpc}",
+             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\nunit_kept={}\n{rpc}",
             after.map_or("none".into(), |h| format!("{h:#x}")),
             (after == Some(before)) as u8,
-            (chained == Some(before)) as u8
+            (chained == Some(before)) as u8,
+            unit_kept as u8
         ),
     );
 }
@@ -1626,15 +1635,22 @@ fn an_isb_after_another_thread_changed_the_code_runs_the_new_instruction() {
 /// (code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_code), and the chained JIT unit goes back to
 /// the dispatcher there: mach_vm_remap (4813) of the code mapped elsewhere, mach_vm_remap_new (4821) the same, mach_vm_map
 /// (4811) of a memory entry for it, executable, and mach_vm_protect (4802) making it executable where it was mapped readable
-/// only. Copied mode (the mapped mode's drop is the same). The controls: the kernel's reply said it did it (RetCode 0), and
-/// that test's.
+/// only. Copied mode (the mapped mode's drop is the same). Each twice: with the engine's reads of the request allowed, so
+/// the range is read from it and the JIT unit outside it is kept; and refused (as under a policy), so every translation is
+/// dropped, that unit's too. The controls: the kernel's reply said it did it (RetCode 0), and that test's.
 #[test]
 fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
     child_or!();
     let run = MapRun::new("aot::map_tests::code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code", "msgreplace");
     run.build(33, SMALL_AT, false);
-    for how in ["msg-remap", "msg-remap-new", "msg-map", "msg-protect"] {
-        let r = run.run_role("replace", 33, SMALL_AT, false, &[("MCL_MAP_REPLACE_HOW", how)]);
+    for (how, refused) in ["msg-remap", "msg-remap-new", "msg-map", "msg-protect"].into_iter().flat_map(|h| [(h, false), (h, true)]) {
+        let mut env = vec![("MCL_MAP_REPLACE_HOW", how)];
+        if refused {
+            env.push(("MCL_MAP_RPC_REFUSED", "1"));
+        }
+        let how = &format!("{how}{}", if refused { " (reads refused)" } else { "" });
+        let r = run.run_role("replace", 33, SMALL_AT, false, &env);
+        assert_eq!(num(&r, "unit_kept"), (!refused) as u64, "{how}: the unit outside the range: {r:?}");
         assert_eq!(num(&r, "x0_before"), 42, "{how}: control: the translation ran before: {r:?}");
         assert_eq!((get(&r, "rpc_answer"), get(&r, "rpc_ret")), ("0", "0"), "{how}: control: the kernel did it: {r:?}");
         assert_eq!(num(&r, "same_host"), 0, "{how}: the old translation is not the block's any more: {r:?}");
