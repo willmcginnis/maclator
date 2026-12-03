@@ -79,8 +79,9 @@ pub(super) fn build_hook(img: &Image, what: &str) {
                         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&log) {
                             let _ = f.write_all(format!("hold-timeout pid={} key={} t={ns}\n", std::process::id(), img.key).as_bytes());
                         }
-                        // The exit fails, whether or not the line could be written: the test reads it as a failure.
-                        std::process::abort();
+                        // The exit fails, whether or not the line could be written: the test reads it as a failure
+                        // (an _exit, so no crash report is written for it).
+                        unsafe { libc::_exit(134) };
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }

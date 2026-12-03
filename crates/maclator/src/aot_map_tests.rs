@@ -1134,35 +1134,50 @@ fn code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_co
 
 /// A change of the protection or mapping of one byte makes the whole guest page it touches executable (16 KiB, as arm64
 /// macOS rounds it): a block translated anywhere in that page loses its translation, not only one in the bytes named. Here
-/// a block at the page's offset 0x800, then the page's first byte made executable by the guest's mprotect or
-/// mach_vm_protect, or mapped over by its mach_vm_map. The control: the block had its translation before.
+/// a block at the page's offset 0x100 and one at 0x3000, then the byte at the page's offset 0x2000 made executable by the
+/// guest's mprotect or mach_vm_protect, or mapped over by its mach_vm_map (so both ends of the range are rounded: one block
+/// lies before the byte, one after it). And an mprotect of no bytes, which natively succeeds and changes nothing, keeps
+/// both translations. The control: the blocks had their translations before.
 #[test]
 fn a_change_of_one_byte_of_a_page_drops_the_translations_of_the_whole_page() {
     let task = crate::guestmem::task() as u64;
-    for how in ["mprotect", "mach-protect", "mach-map"] {
+    for how in ["mprotect", "mach-protect", "mach-map", "mprotect-nothing"] {
         let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
         let page = guest_call(197, &[0, 0x4000, rw, (libc::MAP_PRIVATE | libc::MAP_ANON) as u64, (-1i64) as u64, 0]);
         assert!(page > 0 && page & 0x3fff == 0, "{how}: control: the guest's mmap gave a page: {page:#x}");
         let page = page as u64;
-        let pc = page + 0x800;
+        let pc = page + 0x100;
+        let byte = page + 0x2000;
+        let after = page + 0x3000;
         unsafe {
             (pc as *mut u32).write(0xd280_00e0); // movz x0, #7
             ((pc + 4) as *mut u32).write(0xd65f_03c0); // ret
+            (after as *mut u32).write(0xd280_0100); // movz x0, #8
+            ((after + 4) as *mut u32).write(0xd65f_03c0); // ret
         }
         let host = crate::jit::translate_for_tests(pc).expect("the block is translated");
         assert_eq!(crate::jit::lookup(pc), Some(host), "{how}: control: the block has its translation");
+        let host_after = crate::jit::translate_for_tests(after).expect("the block after the byte is translated");
+        assert_eq!(crate::jit::lookup(after), Some(host_after), "{how}: control: the block after the byte has its translation");
         let r = match how {
-            "mprotect" => guest_call(74, &[page, 1, (libc::PROT_READ | libc::PROT_EXEC) as u64]),
-            // mach_vm_protect(task, page, 1, set_maximum = FALSE, VM_PROT_READ | VM_PROT_EXECUTE)
-            "mach-protect" => guest_call((-14i64) as u64, &[task, page, 1, 0, 5]),
-            // mach_vm_map(task, &page, 1, mask 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, VM_PROT_ALL)
+            "mprotect" => guest_call(74, &[byte, 1, (libc::PROT_READ | libc::PROT_EXEC) as u64]),
+            "mprotect-nothing" => guest_call(74, &[page, 0, (libc::PROT_READ | libc::PROT_EXEC) as u64]),
+            // mach_vm_protect(task, byte, 1, set_maximum = FALSE, VM_PROT_READ | VM_PROT_EXECUTE)
+            "mach-protect" => guest_call((-14i64) as u64, &[task, byte, 1, 0, 5]),
+            // mach_vm_map(task, &byte, 1, mask 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, VM_PROT_ALL)
             _ => {
-                let mut at = page;
+                let mut at = byte;
                 guest_call((-15i64) as u64, &[task, &mut at as *mut u64 as u64, 1, 0, 0x4000, 7])
             }
         };
         assert_eq!(r, 0, "{how}: the guest's call");
-        assert_eq!(crate::jit::lookup(pc), None, "{how}: the block's translation was dropped");
+        if how == "mprotect-nothing" {
+            assert_eq!(crate::jit::lookup(pc), Some(host), "{how}: the block's translation is kept");
+            assert_eq!(crate::jit::lookup(after), Some(host_after), "{how}: the block after the byte keeps its translation");
+        } else {
+            assert_eq!(crate::jit::lookup(pc), None, "{how}: the block's translation was dropped");
+            assert_eq!(crate::jit::lookup(after), None, "{how}: the block after the byte lost its translation too");
+        }
     }
 }
 

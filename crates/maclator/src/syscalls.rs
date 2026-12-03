@@ -250,6 +250,16 @@ fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'sta
     held
 }
 
+/// Invalidate the translations of the guest pages [addr, addr + len) touches (guest_pages); a change of no bytes (an mprotect
+/// of length 0, which succeeds and does nothing) invalidates nothing.
+fn invalidate_guest_pages(addr: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let (at, n) = guest_pages(addr, len);
+    crate::engine::invalidate_range(at, n);
+}
+
 /// The guest pages (16 KiB, as arm64 macOS has them) that [addr, addr + len) touches, as (start, length): what a change of
 /// that range's protection or mapping changes, whatever bytes it named, and so what its invalidation must cover.
 fn guest_pages(addr: u64, len: u64) -> (u64, u64) {
@@ -2455,8 +2465,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Code mapped executable where translated code was (a library loaded where an unloaded one was): the range's
             // translations, a translation file's included, are not this code's.
             if !r.carry && was_exec {
-                let (at, len) = guest_pages(r.rax, args[1]);
-                crate::engine::invalidate_range(at, len);
+                invalidate_guest_pages(r.rax, args[1]);
             }
             // dyld maps a library's __TEXT (file offset 0, executable) at its final address:
             // register it with the AOT cache so translations persist across runs.
@@ -2470,8 +2479,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             args[2] &= !PROT_EXEC;
             let r = hostsys::unix(n, &args);
             if !r.carry && exec {
-                let (at, len) = guest_pages(args[0], args[1]);
-                crate::engine::invalidate_range(at, len);
+                invalidate_guest_pages(args[0], args[1]);
             }
             set_res(cpu, r);
         }
@@ -3329,14 +3337,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         const VM_PROT_EXECUTE: u64 = 4;
         match n {
             // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
-            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => {
-                let (at, len) = guest_pages(args[1], args[2]);
-                crate::engine::invalidate_range(at, len);
-            }
+            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => invalidate_guest_pages(args[1], args[2]),
             // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address.
             15 if args[5] & VM_PROT_EXECUTE != 0 && args[1] != 0 => {
-                let (at, len) = guest_pages(unsafe { *(args[1] as *const u64) }, args[2]);
-                crate::engine::invalidate_range(at, len);
+                invalidate_guest_pages(unsafe { *(args[1] as *const u64) }, args[2]);
             }
             _ => {}
         }
