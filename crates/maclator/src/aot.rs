@@ -1751,8 +1751,14 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
     let published = create_private(&tmp).and_then(|mut f| {
         f.write_all(&hdr)?;
         f.write_all(&code)?;
+        // On the disk before it is published: renamed first, a crash of the system could leave a published file whose
+        // code was never written, and a load checks a file's header and index, not its code.
+        synced(&f, &tmp)?;
         drop(f);
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, &path)?;
+        #[cfg(test)]
+        map_tests::publish_hook("published", &tmp);
+        Ok(())
     });
     // A file that was not published is removed: nothing else ever removes a temporary file (retirement leaves every
     // write in flight alone), so one left by a failed write or rename stayed in the store for good, and on a full
@@ -1765,6 +1771,17 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
     // again is dead weight. Without this the store grows by one entry per slid exec, for ever.
     retire_superseded(&cache_dir(), &img.key, "build");
     Ok(true)
+}
+
+/// Flush the temporary file `tmp`, open as `f`, to the disk: File::sync_all, which Rust's std makes F_FULLFSYNC on
+/// Apple's systems, the call fsync(2) names for data that must reach permanent storage.
+fn synced(f: &std::fs::File, tmp: &std::path::Path) -> std::io::Result<()> {
+    f.sync_all()?;
+    #[cfg(test)]
+    map_tests::publish_hook("synced", tmp);
+    #[cfg(not(test))]
+    let _ = tmp;
+    Ok(())
 }
 
 /// Whether a library is still the one its key names. It was registered when dyld mapped it (`register_image_at`), and

@@ -83,6 +83,16 @@ fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     DUP2_ANSWERED_BEFORE_LOAD.store((DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
 }
 
+/// Called by `build_image` as it publishes a translation (MCL_MAP_PUBLISH_LOG): a line "<what> <temporary file's name>"
+/// appended to that file, so a test sees what was done to the temporary file, and in which order.
+pub(super) fn publish_hook(what: &str, tmp: &std::path::Path) {
+    let Some(log) = std::env::var_os("MCL_MAP_PUBLISH_LOG") else { return };
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&log) {
+        let _ = f.write_all(format!("{what} {}\n", tmp.file_name().unwrap_or_default().to_string_lossy()).as_bytes());
+    }
+}
+
 /// Called by `map_code` after its mmap, with mmap's result and the errno it took: with MCL_TEST_MMAP_ERRNO=<n> the
 /// mapping is undone and map_code sees mmap fail with errno n, so a test can drive any errno through the code that reads
 /// it; otherwise both are handed back as they were.
@@ -449,7 +459,7 @@ impl MapRun {
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
             "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
-            "MCL_MAP_RUN_IN_CACHE_FIRST",
+            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG",
         ] {
             c.env_remove(k);
         }
@@ -921,4 +931,24 @@ fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
         assert_eq!(num(&r, "same_host"), 0, "{what}: the old translation is not the block's any more: {r:?}");
         assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{what}: the new code runs: {r:?}");
     }
+}
+
+/// A translation is published only once its data was flushed to the disk: its temporary file is synced, then renamed into
+/// place, so a crash of the system after the rename cannot leave a published file whose code was never written.
+#[test]
+fn a_translation_is_flushed_to_disk_before_it_is_published() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_is_flushed_to_disk_before_it_is_published", "fsync");
+    let log = run.dir.join("publish.log");
+    let out = run.cmd("build", 19, SMALL_AT, false, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_MAP_PUBLISH_LOG", log.to_str().unwrap())]).output().unwrap();
+    assert!(out.status.success(), "the build failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(run.aot(19, SMALL_AT).is_file(), "control: the build published its translation");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let published: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("published ")).collect();
+    assert_eq!(published.len(), 1, "control: one translation was published: {lines:?}");
+    let tmp = published[0];
+    let synced = lines.iter().position(|l| *l == format!("synced {tmp}"));
+    let renamed = lines.iter().position(|l| *l == format!("published {tmp}"));
+    assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "its temporary file was synced before it was renamed: {lines:?}");
 }
