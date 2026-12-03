@@ -978,6 +978,42 @@ fn spawn_no_lock_in_child() {
     write_report(&report, &format!("asked={}\nanswered_while_held={}\nanswer={answer}\nrefusals={refusals}\n", asked as u8, early.is_some() as u8));
 }
 
+/// The mach-map-unaligned role: a block translated at the start of a page of the guest's, then that page mapped over by the
+/// guest's mach_vm_map trap (fixed, overwriting, VM_PROT_ALL) whose address out-parameter is 4 bytes past an 8-byte
+/// boundary, as a packed structure of the guest's can place it. Reported: whether the block had its translation, the call's
+/// answer, the address the kernel wrote back, whether the page's old instruction is gone (the new anonymous memory reads
+/// 0), and whether the block's translation was dropped.
+fn mach_map_unaligned_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let task = crate::guestmem::task() as u64;
+    let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+    let page = guest_call(197, &[0, 0x4000, rw, (libc::MAP_PRIVATE | libc::MAP_ANON) as u64, (-1i64) as u64, 0]);
+    assert!(page > 0 && page & 0x3fff == 0, "the guest's mmap gave a page: {page:#x}");
+    let page = page as u64;
+    unsafe {
+        (page as *mut u32).write(0xd280_00e0); // movz x0, #7
+        ((page + 4) as *mut u32).write(0xd65f_03c0); // ret
+    }
+    let host = crate::jit::translate_for_tests(page).expect("the block is translated");
+    let translated = crate::jit::lookup(page) == Some(host);
+    let mut slot = [0u64; 2];
+    let at = slot.as_mut_ptr() as u64 + 4;
+    unsafe { (at as *mut u64).write_unaligned(page) };
+    // mach_vm_map(task, at, size, mask 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, VM_PROT_ALL)
+    let r = guest_call((-15i64) as u64, &[task, at, 0x4000, 0, 0x4000, 7]);
+    let mapped = unsafe { (at as *const u64).read_unaligned() };
+    let erased = unsafe { (page as *const u32).read_volatile() } == 0;
+    write_report(
+        &report,
+        &format!(
+            "translated={}\nanswer={r}\nmapped_at={mapped:#x}\npage={page:#x}\nerased={}\ndropped={}\n",
+            translated as u8,
+            erased as u8,
+            crate::jit::lookup(page).is_none() as u8
+        ),
+    );
+}
+
 type Report = HashMap<String, String>;
 
 fn parse(text: &str) -> Report {
@@ -1141,6 +1177,10 @@ macro_rules! child_or {
             }
             Ok("spawn-no-lock") => {
                 spawn_no_lock_in_child();
+                return;
+            }
+            Ok("mach-map-unaligned") => {
+                mach_map_unaligned_in_child();
                 return;
             }
             _ => {}
@@ -1862,6 +1902,23 @@ fn a_change_of_one_byte_of_a_page_drops_the_translations_of_the_whole_page() {
             assert_eq!(crate::jit::lookup(after), None, "{how}: the block after the byte lost its translation too");
         }
     }
+}
+
+/// The guest's mach_vm_map trap reads the address it mapped at from its out-parameter wherever the guest put it, here 4
+/// bytes past an 8-byte boundary (the kernel writes it there as it is): code mapped over a translated block that way drops
+/// the block's translation, and the process goes on. In a process built with debug assertions, an aligned read of that
+/// pointer stops it (a misaligned pointer dereference), so run this test in such a build too (`cargo test` without
+/// `--release` has them). The controls: the block had its translation, and the call mapped at the address it asked
+/// for, replacing the page's code.
+#[test]
+fn a_mach_vm_map_whose_address_is_not_8_byte_aligned_drops_the_code_it_mapped_over() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_mach_vm_map_whose_address_is_not_8_byte_aligned_drops_the_code_it_mapped_over", "mapunaligned");
+    let r = run.run_role("mach-map-unaligned", 44, SMALL_AT, false, &[]);
+    assert_eq!(num(&r, "translated"), 1, "control: the block had its translation: {r:?}");
+    assert_eq!((get(&r, "answer"), get(&r, "mapped_at")), ("0", get(&r, "page")), "control: the call mapped where it asked: {r:?}");
+    assert_eq!(num(&r, "erased"), 1, "control: the map replaced the page's code: {r:?}");
+    assert_eq!(num(&r, "dropped"), 1, "the block's translation was dropped: {r:?}");
 }
 
 /// A translation is published only once its data was flushed to the disk: its temporary file is synced (F_FULLFSYNC, which

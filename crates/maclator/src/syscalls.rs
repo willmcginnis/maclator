@@ -3758,9 +3758,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         match n {
             // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
             14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => invalidate_guest_pages(args[1], args[2]),
-            // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address.
+            // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address,
+            // which the guest need not have aligned to 8 bytes.
             15 if args[5] & VM_PROT_EXECUTE != 0 && args[1] != 0 => {
-                invalidate_guest_pages(unsafe { *(args[1] as *const u64) }, args[2]);
+                invalidate_guest_pages(unsafe { std::ptr::read_unaligned(args[1] as *const u64) }, args[2]);
             }
             _ => {}
         }
