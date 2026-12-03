@@ -413,13 +413,15 @@ fn exec_with(n: u64, args: &[u64; 8], kernel_route: bool, kept: impl FnOnce() ->
     }
     let _env = scrub_shim(n, &mut args);
     let args = &args;
-    if !arm64_only(&path) || !may_exec(&path) {
-        // A program this process may not execute goes to the kernel too, which refuses it as natively. A native
-        // (x86-64 or universal) program starts where the
+    if !may_exec(&path) || !arm64_only(&path) {
+        // A program this process may not execute goes to the kernel too, which refuses it as natively. That is asked
+        // first, so such a file is never opened to read its slices: /dev/fd/N (no execute bits unless N was opened for
+        // execution) is the guest's descriptor N opened again, sharing its open file, and the probe's open and read
+        // would clear N's O_NONBLOCK and move N's offset. A native (x86-64 or universal) program starts where the
         // calling thread stands: for a guest working directory under a cache prefix, the sysroot's directory, so its
-        // relative names inside reach the sysroot's files, as the guest's do. H v9 moved the thread to the guest path
-        // on the host first (native_cwd), which gave the right parent for `..` but the host cache's files (or none)
-        // for every relative name inside; no one host directory gives both.
+        // relative names inside reach the sysroot's files, as the guest's do. Moving the thread to the guest path on
+        // the host first (native_cwd), as an earlier version did, gave the right parent for `..` but the host cache's
+        // files (or none) for every relative name inside; no one host directory gives both.
         return hostsys::unix(n, args);
     }
     let how = route(kernel_route, || kept().or_else(|| kept_for_call(n, args, &path)));
@@ -1284,6 +1286,39 @@ int main(int argc, char **argv) {
         let pid = spawn(ps, &[ps, "--exact", MARKER], &[&format!("MCL_SPAWN_MARK={}", mark.display())], false).expect("control: with mode 0755 it is re-launched");
         assert_eq!(wait(pid), 0, "control: the re-launch ran the marker test");
         assert!(std::fs::read_to_string(&mark).is_ok_and(|a| a.lines().any(|l| l == ps)), "control: the re-launch was given the program");
+    }
+
+    /// A spawn of /dev/fd/N, N the guest's descriptor of an arm64 program, leaves that descriptor as it was and answers as
+    /// natively (EACCES: /dev/fd/N of a descriptor opened only for reading has no execute bits, here mode 0444, so the
+    /// kernel refuses it at once). Before, the translator read the file's slices before it asked whether it may execute
+    /// the file: its open of /dev/fd/N shares N's open file, so it cleared N's O_NONBLOCK and moved N's offset. A spawn
+    /// only, made here: an exec re-launched by mistake would replace this process. Both descriptors are close-on-exec, so
+    /// no child another test starts meanwhile holds N's open file. The control: another open of /dev/fd/N does share N's
+    /// open file (clearing O_NONBLOCK there clears N's), so the checks can see the change.
+    #[test]
+    fn a_spawn_of_dev_fd_n_leaves_the_guests_descriptor_n_as_it_was() {
+        let f = fx("devfd");
+        let c = CString::new(f.child.as_str()).unwrap();
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "open the arm64 program");
+        assert_eq!(unsafe { libc::lseek(fd, 3, libc::SEEK_SET) }, 3, "lseek");
+        let p = format!("/dev/fd/{fd}");
+        let got = spawn(&p, &[p.as_str()], &[], false).map(wait);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let off = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        let native = native_spawn(&p);
+        let pc = CString::new(p.as_str()).unwrap();
+        let again = unsafe { libc::open(pc.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        let shared = again >= 0
+            && unsafe { libc::fcntl(again, libc::F_SETFL, 0) } == 0
+            && unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
+        unsafe {
+            libc::close(again);
+            libc::close(fd);
+        }
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0 && off == 3, "the guest's descriptor changed: flags {flags:#x} (O_NONBLOCK wanted), offset {off} (3 wanted)");
+        assert_eq!((got.err(), native), (Some(libc::EACCES), libc::EACCES), "the translator's errno (None: a child was started) and the native one");
+        assert!(shared, "control: another open of /dev/fd/N does not share N's open file");
     }
 
     /// exec_like itself: the gate it reads, and this process's own reasons. Each case runs in a fresh process (this test
