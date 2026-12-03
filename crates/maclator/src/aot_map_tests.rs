@@ -58,9 +58,11 @@ fn guest_call(n: u64, args: &[u64]) -> i64 {
 
 /// A guest posix_spawn of /usr/bin/true, no attributes, with the file actions `kind` names, made as the guest's libSystem
 /// makes it: the kernel's file-action list, built here by this process's own libSystem, which lays it out as the guest's
-/// does (syscalls::spawn_sources); its answer, the child reaped. dup2-from-free: a dup2 from the number `free` onto `fd`
-/// (natively EBADF); open-then-dup2: an open of /dev/null at `free`, then a dup2 from it onto `fd` (it runs); none: no
-/// file actions (it runs).
+/// does (syscalls::spawn_sources); its answer, and where it ran, the child reaped (an answer of 0 whose child could not be
+/// reaped or did not exit 0 is given as i64::MIN). dup2-from-free: a dup2 from the number `free` onto `fd` (natively
+/// EBADF); close-free: a close of `free` (natively EBADF); open-then-dup2: an open of /dev/null at `free`, then a dup2 from
+/// it onto `fd` (it runs); refused-open-then-dup2: the same with the engine's reads of the list refused (as under a policy
+/// that refuses mach_vm_read_overwrite); none: no file actions (it runs).
 fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
     let mut fa: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
     assert_eq!(unsafe { libc::posix_spawn_file_actions_init(&mut fa) }, 0, "the file actions");
@@ -70,7 +72,11 @@ fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
             assert_eq!(unsafe { libc::posix_spawn_file_actions_adddup2(&mut fa, free, fd) }, 0);
             1
         }
-        "open-then-dup2" => {
+        "close-free" => {
+            assert_eq!(unsafe { libc::posix_spawn_file_actions_addclose(&mut fa, free) }, 0);
+            1
+        }
+        "open-then-dup2" | "refused-open-then-dup2" => {
             assert_eq!(unsafe { libc::posix_spawn_file_actions_addopen(&mut fa, free, null.as_ptr(), libc::O_RDONLY, 0) }, 0);
             assert_eq!(unsafe { libc::posix_spawn_file_actions_adddup2(&mut fa, free, fd) }, 0);
             2
@@ -89,10 +95,24 @@ fn guest_spawn(kind: &str, fd: i32, free: i32) -> i64 {
     let argv = [path.as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
     let mut pid: libc::pid_t = 0;
+    if kind.starts_with("refused-") {
+        // The descriptor's file-action pair (its size at 16, its address at 24), which only the list's reader reads.
+        crate::guestmem::REFUSE_READS_IN.with(|c| c.set((adesc.as_ptr() as u64 + 16, adesc.as_ptr() as u64 + 32)));
+    }
     let r = guest_call(244, &[&mut pid as *mut libc::pid_t as u64, path.as_ptr() as u64, adesc.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+    crate::guestmem::REFUSE_READS_IN.with(|c| c.set((0, 0)));
+    let mut r = r;
     if r == 0 {
         let mut st = 0;
-        while unsafe { libc::waitpid(pid, &mut st, 0) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+        let w = loop {
+            let w = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if w >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break w;
+            }
+        };
+        if w != pid || !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {
+            r = i64::MIN;
+        }
     }
     unsafe { libc::posix_spawn_file_actions_destroy(&mut fa) };
     r
@@ -1624,21 +1644,24 @@ fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
     }
 }
 
-/// A guest posix_spawn whose file actions read a number free in the guest's own view (a dup2 from it) keeps the engine's
-/// descriptor lock across its host call: the kernel applies the actions in the child, from a copy of this table, where a
-/// store file the engine opened in between could be at that number and be handed to the child, where natively the spawn
-/// fails with EBADF. One whose actions read no free number (an open at that number, then a dup2 from it), or that has no
-/// file actions, holds nothing, so an action that blocks (an open of a FIFO whose writer this process has yet to start)
-/// cannot hold up a load or a fork. The controls: the spawn stopped at its check (load_with_call_stopped), and each
-/// answered as natively.
+/// A guest posix_spawn whose file actions read a number free in the guest's own view (a dup2 from it, a close of it) keeps
+/// the engine's descriptor lock across its host call: the kernel applies the actions in the child, from a copy of this
+/// table, where a store file the engine opened in between could be at that number and be handed to the child (or closed
+/// there, the spawn going on), where natively the spawn fails with EBADF. One whose actions read no free number (an open at
+/// that number, then a dup2 from it), or that has no file actions, or whose list the engine may not read (a policy), holds
+/// nothing, so an action that blocks (an open of a FIFO whose writer this process has yet to start) cannot hold up a load
+/// or a fork. The controls: the spawn stopped at its check (load_with_call_stopped), and each answered as natively (one
+/// that ran: its child reaped, exit 0).
 #[test]
 fn a_guest_posix_spawn_holds_the_descriptor_lock_only_for_a_free_number_its_file_actions_read() {
     child_or!();
     const T: &str = "aot::map_tests::a_guest_posix_spawn_holds_the_descriptor_lock_only_for_a_free_number_its_file_actions_read";
-    let r = load_with_call_stopped(T, "spawnfree", 36, "spawn-dup2-from-free");
-    assert_eq!(num(&r, "slow_holds"), 1, "a dup2 from a free number: the spawn kept the engine's descriptor lock: {r:?}");
-    assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "and failed with EBADF, as natively: {r:?}");
-    for (call, name, tag) in [("spawn-open-then-dup2", "spawnopen", 37), ("spawn-none", "spawnnone", 38)] {
+    for (call, name, tag) in [("spawn-dup2-from-free", "spawnfree", 36), ("spawn-close-free", "spawnclose", 40)] {
+        let r = load_with_call_stopped(T, name, tag, call);
+        assert_eq!(num(&r, "slow_holds"), 1, "{call}: the spawn kept the engine's descriptor lock: {r:?}");
+        assert_eq!(get(&r, "slow_answer"), (-libc::EBADF).to_string(), "{call}: and failed with EBADF, as natively: {r:?}");
+    }
+    for (call, name, tag) in [("spawn-open-then-dup2", "spawnopen", 37), ("spawn-none", "spawnnone", 38), ("spawn-refused-open-then-dup2", "spawnrefused", 41)] {
         let r = load_with_call_stopped(T, name, tag, call);
         assert_eq!(num(&r, "slow_holds"), 0, "{call}: the spawn held nothing: {r:?}");
         assert_eq!(num(&r, "slow_loaded_while_stopped"), 1, "{call}: the load was made while it was stopped: {r:?}");

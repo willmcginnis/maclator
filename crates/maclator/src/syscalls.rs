@@ -251,17 +251,21 @@ fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'sta
     held
 }
 
-/// The numbers of this process's table a guest posix_spawn's file actions read: the source of a dup2, the number an
-/// inherit or an fchdir names, each unless an earlier action of the list opened, made or closed that number in the child
-/// (the kernel applies them in order, in the child, from a copy of this table). The list is the kernel's
+/// The numbers of this process's table a guest posix_spawn's file actions read: the source of a dup2, the number a close,
+/// an inherit or an fchdir names (each fails the spawn with EBADF where that number is not open), each unless an earlier
+/// action of the list opened, made or closed that number in the child (the kernel applies them in order, in the child,
+/// from a copy of this table). The list is the kernel's
 /// _posix_spawn_file_actions, which libSystem passes as it built it (XNU bsd/sys/spawn_internal.h): two ints (allocated,
 /// count), then `count` actions of 1,040 bytes, each with its type at 0, its number at 4 and a dup2's new number at 8
 /// (measured on macOS 27.0.1, for arm64e, arm64 and x86_64 alike). The argument descriptor at `adesc` names it: its size at
 /// 16 and its address at 24, after attr_size and attrp (spawn::binary_preference). None where the list cannot be read or is
-/// not of that shape (the kernel then refuses the spawn: its size must be that of its count).
+/// not of that shape (the kernel then refuses the spawn: its size must be that of its count), or has more than
+/// MAX_ACTIONS (65,536) actions (not walked; the kernel bounds a list by the descriptor soft limit, RLIMIT_NOFILE, which
+/// can be higher).
 fn spawn_sources(adesc: u64) -> Option<Vec<i32>> {
     const HEAD: u64 = 8;
     const ACTION: u64 = 1040;
+    const MAX_ACTIONS: i32 = 1 << 16;
     const OPEN: i32 = 0;
     const CLOSE: i32 = 1;
     const DUP2: i32 = 2;
@@ -282,7 +286,7 @@ fn spawn_sources(adesc: u64) -> Option<Vec<i32>> {
         return None;
     }
     let count = i32::from_le_bytes(head[4..8].try_into().unwrap());
-    if count < 0 || size != HEAD + count as u64 * ACTION {
+    if !(0..=MAX_ACTIONS).contains(&count) || size != HEAD + count as u64 * ACTION {
         return None;
     }
     // Numbers an earlier action made in the child: opened there (an open, a dup2's target) or closed.
@@ -296,7 +300,13 @@ fn spawn_sources(adesc: u64) -> Option<Vec<i32>> {
         let w = |o: usize| i32::from_le_bytes(a[o..o + 4].try_into().unwrap());
         let (kind, fd, to) = (w(0), w(4), w(8));
         match kind {
-            OPEN | CLOSE => made.push(fd),
+            OPEN => made.push(fd),
+            CLOSE => {
+                if !made.contains(&fd) {
+                    sources.push(fd);
+                }
+                made.push(fd);
+            }
             DUP2 => {
                 if !made.contains(&fd) {
                     sources.push(fd);
@@ -2653,14 +2663,16 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
             // crash waits only for the exec or spawn itself.
             let _start = crate::engine::child_start();
-            // A spawn's file actions are applied by the kernel in the child, from a copy of this process's table: a dup2,
-            // an inherit or an fchdir from a number free in the guest's own view must not find a store file of the
-            // engine's there. So a spawn whose actions read such a number holds the descriptor lock across its host call,
+            // A spawn's file actions are applied by the kernel in the child, from a copy of this process's table: a dup2
+            // from, a close, an inherit or an fchdir of a number free in the guest's own view must not find a store file
+            // of the engine's there. So a spawn whose actions read such a number holds the descriptor lock across its host call,
             // as a guest dup2 from a free number does (guest_descriptor_call); one whose numbers are all open, or that has
             // no file actions, holds nothing, so an action that blocks (an open of a FIFO whose writer this process has
-            // yet to start) holds up no fork or load. A list that cannot be read counts as reading a free number.
+            // yet to start) holds up no fork or load. A list that cannot be read is taken as reading none: the kernel refuses
+            // a list it cannot read or of another shape, and where only the engine's read is refused (a policy), holding
+            // the lock across an action that blocks would hang a program that natively runs.
             let _fds = if n == SYS_POSIX_SPAWN {
-                guest_descriptor_call(&spawn_sources(args[2]).unwrap_or_else(|| vec![-1]))
+                guest_descriptor_call(&spawn_sources(args[2]).unwrap_or_default())
             } else {
                 None
             };
@@ -3457,9 +3469,9 @@ mod spawn_sources_tests {
         r
     }
 
-    /// A spawn's file actions read a number of this process's table where a dup2 copies from it, an inherit keeps it or an
-    /// fchdir changes to it, unless an earlier action of the list opened, made (a dup2's target) or closed that number in
-    /// the child; a list that is not the kernel's shape (its size not its count's) is not read. The controls: no
+    /// A spawn's file actions read a number of this process's table where a dup2 copies from it, a close closes it, an
+    /// inherit keeps it or an fchdir changes to it, unless an earlier action of the list opened, made (a dup2's target) or
+    /// closed that number in the child; a list that is not the kernel's shape (its size not its count's) is not read. The controls: no
     /// descriptor and no list read nothing.
     #[test]
     fn a_spawns_file_actions_read_the_numbers_no_earlier_action_made() {
@@ -3469,9 +3481,10 @@ mod spawn_sources_tests {
         assert_eq!(sources(&[A::Dup2(40, 1)], None), Some(vec![40]), "a dup2 reads its source");
         assert_eq!(sources(&[A::Inherit(41), A::Fchdir(42)], None), Some(vec![41, 42]), "an inherit and an fchdir read theirs");
         assert_eq!(sources(&[A::Open(43), A::Dup2(43, 1)], None), Some(vec![]), "a number an earlier open made");
-        assert_eq!(sources(&[A::Close(44), A::Dup2(44, 1)], None), Some(vec![]), "a number an earlier close closed");
+        assert_eq!(sources(&[A::Close(44), A::Dup2(44, 1)], None), Some(vec![44]), "a close reads its number; a dup2 after it does not");
+        assert_eq!(sources(&[A::Open(48), A::Close(48)], None), Some(vec![]), "a close of a number an earlier open made");
         assert_eq!(sources(&[A::Dup2(45, 46), A::Dup2(46, 1), A::Inherit(46)], None), Some(vec![45]), "a number an earlier dup2 made");
-        assert_eq!(sources(&[A::Dup2(1, 47), A::Close(2)], None), Some(vec![1]), "a dup2's target is not read");
+        assert_eq!(sources(&[A::Dup2(1, 47), A::Close(47)], None), Some(vec![1]), "a dup2's target is not read");
         assert_eq!(sources(&[A::Dup2(40, 1)], Some(8 + 1032)), None, "a list whose size is not its count's");
     }
 }
