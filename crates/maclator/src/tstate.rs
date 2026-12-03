@@ -26,10 +26,10 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 use crate::forksync::FMutex;
 
 /// Where every engine process maps its table: clear of the engine's other fixed regions (main 0x5_0000_0000, dyld
-/// 0x5_8000_0000, shared cache 0x6_0000_0000, the arena's candidates 0x8_0000_0000..0x50_0000_0000, the commpage
-/// 0xf_ffff_4000, guest thread stacks from 0x7000_0000_0000), far above where the host places anything it is not told
-/// where to put, and outside the range an arm64 kernel reserves in every process (0x10_0000_0000..0x70_0000_0000), so
-/// the same address serves an engine run under Rosetta 2.
+/// 0x5_8000_0000, shared cache 0x6_0000_0000, the arena's candidates 0x8_0000_0000..0x50_0000_0000 and
+/// 0x80_0000_0000..0x1010_0000_0000, the commpage 0xf_ffff_4000, guest thread stacks from 0x7000_0000_0000), far
+/// above where the host places anything it is not told where to put, and outside the range an arm64 kernel reserves in
+/// every process (0x10_0000_0000..0x70_0000_0000), so the same address serves an engine run under Rosetta 2.
 pub(crate) const TABLE_AT: u64 = 0x1fff_0000_0000;
 pub(crate) const TABLE_SIZE: u64 = 2 << 20;
 pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"MCLTSTA1");
