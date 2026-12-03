@@ -972,8 +972,9 @@ fn code_mapped_over_a_translated_image_runs_as_the_new_code() {
     }
 }
 
-/// A translation is published only once its data was flushed to the disk: its temporary file is synced, then renamed into
-/// place, so a crash of the system after the rename cannot leave a published file whose code was never written.
+/// A translation is published only once its data was flushed to the disk: its temporary file is synced (F_FULLFSYNC, which
+/// the test's local volume takes), then renamed into place, so a crash of the system after the rename cannot leave a
+/// published file whose code was never written. The test reads the order of the two steps from a hook, not the disk.
 #[test]
 fn a_translation_is_flushed_to_disk_before_it_is_published() {
     child_or!();
@@ -987,7 +988,7 @@ fn a_translation_is_flushed_to_disk_before_it_is_published() {
     let published: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("published ")).collect();
     assert_eq!(published.len(), 1, "control: one translation was published: {lines:?}");
     let tmp = published[0];
-    let synced = lines.iter().position(|l| *l == format!("synced {tmp}"));
+    let synced = lines.iter().position(|l| *l == format!("synced F_FULLFSYNC {tmp}"));
     let renamed = lines.iter().position(|l| *l == format!("published {tmp}"));
     assert!(synced.is_some_and(|s| renamed.is_some_and(|p| s < p)), "its temporary file was synced before it was renamed: {lines:?}");
 }

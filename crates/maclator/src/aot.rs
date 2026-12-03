@@ -1792,14 +1792,22 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Flush the temporary file `tmp`, open as `f`, to the disk: File::sync_all, which Rust's std makes F_FULLFSYNC on
-/// Apple's systems, the call fsync(2) names for data that must reach permanent storage.
+/// Flush the temporary file `tmp`, open as `f`, to the disk: fcntl F_FULLFSYNC, the call fsync(2) names for data that must
+/// reach permanent storage, or, where the file system does not take it, fsync, as SQLite does on Apple's systems.
 fn synced(f: &std::fs::File, tmp: &std::path::Path) -> std::io::Result<()> {
-    f.sync_all()?;
+    use std::os::unix::io::AsRawFd;
+    let fd = f.as_raw_fd();
+    let how = if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+        "F_FULLFSYNC"
+    } else if unsafe { libc::fsync(fd) } == 0 {
+        "fsync"
+    } else {
+        return Err(std::io::Error::last_os_error());
+    };
     #[cfg(test)]
-    map_tests::publish_hook("synced", tmp);
+    map_tests::publish_hook(&format!("synced {how}"), tmp);
     #[cfg(not(test))]
-    let _ = tmp;
+    let _ = (tmp, how);
     Ok(())
 }
 
