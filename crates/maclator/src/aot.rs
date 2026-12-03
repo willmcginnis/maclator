@@ -998,7 +998,9 @@ pub fn save_profile() {
     }
     // An image marked changed after this save chose it (another thread changed its code meanwhile, and the invalidation
     // marked it) is not built: what this builder reads is the changed code. In a forked builder the record is the
-    // parent's at the fork, as the memory is, so a change made but not yet marked when the fork came is not seen.
+    // parent's at the fork, as the memory is, so a change made but not yet marked when the fork came is not seen. The
+    // in-process build (MACLATOR_AOT_SYNC, a test and development mode) checks only here and reads live memory, so an
+    // image marked changed after this check is still built, from its code as the build reads it.
     rebuild.retain(|(img, _)| !changed_since(img));
     if rebuild.is_empty() {
         if !sync {
