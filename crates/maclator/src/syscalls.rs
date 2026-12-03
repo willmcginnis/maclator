@@ -3215,6 +3215,160 @@ fn vm_map_args_16k(mut a: [u64; 8]) -> [u64; 8] {
     a
 }
 
+/// A Mach VM request sent as a message to this task's own port that can put code at an address: read from the request
+/// before it is sent (the reply overwrites it). xnu's libsyscall sends every remap, every vm_map, and a mach_vm_map with a
+/// memory object, a max_protection other than VM_PROT_ALL or an inheritance other than the default, only as these messages
+/// (there is no remap trap), so the trap cases in mach_trap never see them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VmMessage {
+    /// The id its reply carries (MIG: the request's plus 100).
+    reply_id: u32,
+    /// Where the request itself says the change is (protect; map and remap with a fixed address), if it says.
+    at: Option<u64>,
+    size: u64,
+    /// Whether the reply carries the address (map and remap: their address argument is in and out).
+    address_in_reply: bool,
+}
+
+/// The change a VM request to this task's port makes, by its id and its bytes (`msg`, as sent: header, then body; offsets as
+/// MIG lays them out for a 64-bit process under #pragma pack(4)); None for a request that cannot put executable code
+/// anywhere. mach_vm_protect (4802): the current protection gaining execute. mach_vm_map (4811): mapped with execute in
+/// cur_protection. mach_vm_remap (4813) and mach_vm_remap_new (4821): whatever the protection, since a remap's protection
+/// comes from its source, and the host's protection of guest code is not the guest's (mmap and mprotect take execute off
+/// it: bsd_inner). A 64-bit libsyscall sends these ids for vm_protect, vm_map, vm_remap and vm_remap_new too (its
+/// vm_map.defs is mach_vm.defs under another name). The vm_map subsystem's own ids (3803, 3812, 3814, 3832) come only from
+/// stubs a program builds itself, and are not laid out as these (the kernel answers a 3814 laid out as 4813 with
+/// MIG_BAD_ARGUMENTS), so they are not read.
+fn vm_message(id: u32, msg: &[u8]) -> Option<VmMessage> {
+    const VM_PROT_EXECUTE: u32 = 4;
+    const VM_FLAGS_ANYWHERE: u32 = 1;
+    let u32_at = |o: usize| msg.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64_at = |o: usize| msg.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    match id {
+        // NDR@24, address@32, size@40, set_maximum@48, new_protection@52.
+        4802 => {
+            if u32_at(48)? != 0 || u32_at(52)? & VM_PROT_EXECUTE == 0 {
+                return None;
+            }
+            Some(VmMessage { reply_id: id + 100, at: Some(u64_at(32)?), size: u64_at(40)?, address_in_reply: false })
+        }
+        // One port descriptor (the memory object) @28, NDR@40, address@48, size@56, mask@64, flags@72, offset@76, copy@84,
+        // cur_protection@88, max_protection@92, inheritance@96.
+        4811 => {
+            if u32_at(88)? & VM_PROT_EXECUTE == 0 {
+                return None;
+            }
+            let fixed = u32_at(72)? & VM_FLAGS_ANYWHERE == 0;
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: u64_at(56)?, address_in_reply: true })
+        }
+        // One port descriptor (the source task) @28, NDR@40, target_address@48, size@56, mask@64, flags@72, src_address@76,
+        // copy@84, then the protections (remap_new) and inheritance.
+        4813 | 4821 => {
+            let fixed = u32_at(72)? & VM_FLAGS_ANYWHERE == 0;
+            Some(VmMessage { reply_id: id + 100, at: if fixed { Some(u64_at(48)?) } else { None }, size: u64_at(56)?, address_in_reply: true })
+        }
+        _ => None,
+    }
+}
+
+/// The range a VM request (`m`) changed, given whether its send was done (`sent`) and the bytes now in its buffer (`reply`:
+/// its reply when one came back in the same call). A reply with RetCode 0 names the change (map and remap: its address;
+/// protect: the request's); a reply with another RetCode, none. With no reply in this call (a send without a receive, or a
+/// receive that failed after the send), a request that names its own range is taken at its word: the kernel may have made
+/// the change, and dropping translations of code that did not change costs only a retranslation.
+fn vm_message_changed(m: &VmMessage, sent: bool, reply: &[u8]) -> Option<(u64, u64)> {
+    if !sent {
+        return None;
+    }
+    let u32_at = |o: usize| reply.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let u64_at = |o: usize| reply.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    if u32_at(20) == Some(m.reply_id) {
+        if u32_at(32)? != 0 {
+            return None;
+        }
+        if m.address_in_reply {
+            return Some((u64_at(36)?, m.size));
+        }
+    }
+    m.at.map(|a| (a, m.size))
+}
+
+/// Whether a mach_msg2 call's answer says its send was done: MACH_MSG_SUCCESS, or a receive error (MACH_RCV_*, 0x10004000
+/// and up: the send before it went through).
+fn msg2_sent(rax: u64) -> bool {
+    rax == 0 || (rax as u32) & 0xffff_c000 == 0x1000_4000
+}
+
+#[cfg(test)]
+mod vm_message_tests {
+    use super::*;
+
+    /// A request's bytes: `fields` (offset, little-endian bytes) over a buffer of `len` bytes.
+    fn bytes(len: usize, fields: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        for (o, v) in fields {
+            b[*o..*o + v.len()].copy_from_slice(v);
+        }
+        b
+    }
+
+    fn remap(id: u32, flags: u32, at: u64) -> Vec<u8> {
+        bytes(100, &[(20, &id.to_le_bytes()[..]), (48, &at.to_le_bytes()[..]), (56, &0x4000u64.to_le_bytes()[..]), (72, &flags.to_le_bytes()[..])])
+    }
+
+    fn reply(id: u32, ret: u32, at: u64) -> Vec<u8> {
+        bytes(52, &[(20, &id.to_le_bytes()[..]), (32, &ret.to_le_bytes()[..]), (36, &at.to_le_bytes()[..])])
+    }
+
+    /// A remap anywhere changes the range its reply names, and only when its RetCode is 0; a fixed one whose reply did
+    /// not come back in the call changes the range its request names; a send that was not done changes nothing.
+    #[test]
+    fn a_remap_changes_the_range_its_reply_names() {
+        for id in [4813, 4821] {
+            let m = vm_message(id, &remap(id, 1, 0x1000_0000)).expect("a remap is a change");
+            assert_eq!(m.at, None, "{id}: anywhere: the request names no range");
+            assert_eq!(vm_message_changed(&m, true, &reply(id + 100, 0, 0x7000_4000)), Some((0x7000_4000, 0x4000)), "{id}");
+            assert_eq!(vm_message_changed(&m, true, &reply(id + 100, 3, 0x7000_4000)), None, "{id}: a failed remap");
+            assert_eq!(vm_message_changed(&m, true, &remap(id, 1, 0x1000_0000)), None, "{id}: no reply, no range");
+            let f = vm_message(id, &remap(id, 0x4000, 0x2000_0000)).expect("a fixed remap is a change");
+            assert_eq!(vm_message_changed(&f, true, &reply(id + 100, 0, 0x2000_0000)), Some((0x2000_0000, 0x4000)), "{id}");
+            assert_eq!(vm_message_changed(&f, true, &remap(id, 0x4000, 0x2000_0000)), Some((0x2000_0000, 0x4000)), "{id}: no reply");
+            assert_eq!(vm_message_changed(&f, false, &reply(id + 100, 0, 0x2000_0000)), None, "{id}: not sent");
+        }
+    }
+
+    /// A map counts only with execute in its current protection; a protect only with execute, and not for the maximum.
+    #[test]
+    fn a_map_or_a_protect_changes_code_only_when_it_makes_it_executable() {
+        for id in [4811] {
+            let x = bytes(100, &[(48, &0x3000_0000u64.to_le_bytes()[..]), (56, &0x8000u64.to_le_bytes()[..]), (72, &0x4000u32.to_le_bytes()[..]), (88, &5u32.to_le_bytes()[..])]);
+            let m = vm_message(id, &x).expect("an executable map is a change");
+            assert_eq!(vm_message_changed(&m, true, &reply(id + 100, 0, 0x3000_0000)), Some((0x3000_0000, 0x8000)), "{id}");
+            let rw = bytes(100, &[(48, &0x3000_0000u64.to_le_bytes()[..]), (56, &0x8000u64.to_le_bytes()[..]), (88, &3u32.to_le_bytes()[..])]);
+            assert_eq!(vm_message(id, &rw), None, "{id}: a map without execute");
+        }
+        for id in [4802] {
+            let p = |max: u32, prot: u32| bytes(56, &[(32, &0x4000_0000u64.to_le_bytes()[..]), (40, &0x10u64.to_le_bytes()[..]), (48, &max.to_le_bytes()[..]), (52, &prot.to_le_bytes()[..])]);
+            let m = vm_message(id, &p(0, 5)).expect("a protect to execute is a change");
+            assert_eq!(vm_message_changed(&m, true, &reply(id + 100, 0, 0)), Some((0x4000_0000, 0x10)), "{id}");
+            assert_eq!(vm_message_changed(&m, true, &reply(id + 100, 2, 0)), None, "{id}: a failed protect");
+            assert_eq!(vm_message(id, &p(1, 5)), None, "{id}: the maximum protection only");
+            assert_eq!(vm_message(id, &p(0, 3)), None, "{id}: no execute");
+        }
+        assert_eq!(vm_message(4800, &bytes(56, &[])), None, "an allocate is not one");
+        assert_eq!(vm_message(3814, &remap(3814, 0x4000, 0x2000_0000)), None, "the vm_map subsystem's own remap is not read");
+        assert_eq!(vm_message(4813, &bytes(60, &[])), None, "control: a request too short to read is not one");
+    }
+
+    #[test]
+    fn a_receive_error_still_means_the_send_was_done() {
+        assert!(msg2_sent(0));
+        assert!(msg2_sent(0x1000_4003), "MACH_RCV_TIMED_OUT");
+        assert!(!msg2_sent(0x1000_0003), "MACH_SEND_INVALID_DEST");
+        assert!(!msg2_sent(0x1000_0004), "MACH_SEND_TIMED_OUT");
+    }
+}
+
 #[cfg(test)]
 mod vm_map_16k_tests {
     use super::vm_map_args_16k;
@@ -3309,6 +3463,23 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     let req_id = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 20) as *const u32) } } else { 0 };
     // ...and the port it was sent to (for task_threads, the task its thread ports belong to).
     let req_port = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 8) as *const u32) } } else { 0 };
+    // A VM request to this task sent as a message (not vector mode: then x0 is not the message), its id and port read
+    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it.
+    const MACH_SEND_MSG: u64 = 1;
+    const MACH64_MSG_VECTOR: u64 = 1 << 32;
+    let msg_id = (args[4] >> 32) as u32;
+    let vm_msg = if n == 47
+        && matches!(msg_id, 4802 | 4811 | 4813 | 4821)
+        && args[0] != 0
+        && args[1] & MACH_SEND_MSG != 0
+        && args[1] & MACH64_MSG_VECTOR == 0
+        && args[3] as u32 == crate::guestmem::task()
+    {
+        let mut b = vec![0u8; ((args[2] >> 32) as usize).min(128)];
+        if crate::guestmem::read(args[0], &mut b) { vm_message(msg_id, &b) } else { None }
+    } else {
+        None
+    };
     if trace && n == 47 && args[0] != 0 {
         unsafe {
             let h = args[0] as *const u32;
@@ -3330,9 +3501,23 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         }
     }
     let r = hostsys::mach(n, &args);
+    // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
+    // that are no longer its code's, as for the traps below.
+    if let Some(m) = vm_msg {
+        let mut reply = vec![0u8; (args[6] as u32 as usize).min(64)];
+        if !crate::guestmem::read(args[0], &mut reply) {
+            reply.clear();
+        }
+        if let Some((at, len)) = vm_message_changed(&m, msg2_sent(r.rax), &reply) {
+            if trace {
+                eprintln!("[mach] msg2 to this task changed code at {at:#x}+{len:#x} (reply id {}): its translations are dropped", m.reply_id);
+            }
+            invalidate_guest_pages(at, len);
+        }
+    }
     // Code made executable in this task by mach_vm_protect or mach_vm_map, as by mprotect or mmap (bsd_inner): the
-    // translations of the pages it touches, a translation file's included, are not this code's. (The same calls sent as messages, and
-    // mach_vm_remap, which is only a message, are not seen here.)
+    // translations of the pages it touches, a translation file's included, are not this code's. (The same calls sent as
+    // messages, and every remap, which is only a message, are taken above.)
     if r.rax == 0 && args[0] as u32 == crate::guestmem::task() {
         const VM_PROT_EXECUTE: u64 = 4;
         match n {

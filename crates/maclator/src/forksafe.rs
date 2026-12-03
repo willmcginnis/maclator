@@ -25,8 +25,9 @@
 //! FOnceLock initialiser is in flight (an initialiser takes no translator lock). The caller must
 //! hold none of them (the guest's syscall path holds none; its close, close_nocancel, dup2, dup and F_DUPFD hold
 //! syscalls::GUEST_DESCRIPTOR_CHANGES to read, across their host call only when a number they name is not open; its
-//! mach_vm_protect and mach_vm_map trap, when they make code executable, invalidate as mprotect does, holding nothing
-//! across the host call). stdout and stderr are not taken: the
+//! mach_vm_protect and mach_vm_map trap, when they make code executable, invalidate as mprotect does, and so do the VM
+//! requests it sends as messages (a remap, a map, a protect), each holding nothing across the host call). stdout and
+//! stderr are not taken: the
 //! translator writes its own output without them, and a thread holding a lock keeps its output
 //! until it releases it (forksync::write_out).
 //!

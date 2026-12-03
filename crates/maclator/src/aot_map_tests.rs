@@ -56,6 +56,55 @@ fn guest_call(n: u64, args: &[u64]) -> i64 {
     if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }
 }
 
+/// A MIG request with id `id` and `body` (what follows the 24-byte header) sent to this task's own port through the
+/// guest's mach_msg2 trap (-47), as a 64-bit libsyscall's MIG stub sends one: options MACH_SEND_MSG | MACH_RCV_MSG |
+/// MACH64_SEND_KOBJECT_CALL, not vector mode, the header's fields in the registers as well as in the buffer, a reply port
+/// of this thread's (mig_get_reply_port), `descriptors` port descriptors (a complex message when not 0). The trap's answer,
+/// and the reply's RetCode (None: no reply with the request's id plus 100 came back).
+fn guest_vm_rpc(id: u32, body: &[u8], descriptors: u32) -> (i64, Option<i32>) {
+    extern "C" {
+        fn mig_get_reply_port() -> u32;
+    }
+    let task = crate::guestmem::task();
+    let reply = unsafe { mig_get_reply_port() };
+    // MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE), MACH_MSGH_BITS_COMPLEX when it has descriptors.
+    let bits: u32 = 19 | (21 << 8) | if descriptors != 0 { 0x8000_0000 } else { 0 };
+    let size = (24 + body.len()) as u32;
+    let mut buf = vec![0u8; 512];
+    for (o, v) in [(0, bits), (4, size), (8, task), (12, reply), (16, 0), (20, id)] {
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes()[..]);
+    }
+    buf[24..24 + body.len()].copy_from_slice(body);
+    let args = [
+        buf.as_mut_ptr() as u64,
+        1 | 2 | (1u64 << 33),
+        bits as u64 | ((size as u64) << 32),
+        task as u64 | ((reply as u64) << 32),
+        (id as u64) << 32,
+        descriptors as u64 | ((reply as u64) << 32),
+        buf.len() as u64,
+        0,
+    ];
+    let r = guest_call((-47i64) as u64, &args);
+    let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+    (r, (u32_at(20) == id + 100).then(|| u32_at(32) as i32))
+}
+
+/// A body's bytes, little endian, in order.
+fn body(fields: &[&[u8]]) -> Vec<u8> {
+    fields.concat()
+}
+
+/// A port descriptor naming `port` with disposition MACH_MSG_TYPE_COPY_SEND (12 bytes: name, two pads, disposition, type 0).
+fn port_descriptor(port: u32) -> Vec<u8> {
+    let mut d = port.to_le_bytes().to_vec();
+    d.extend_from_slice(&[0, 0, 0, 0, 0, 0, 19, 0]);
+    d
+}
+
+/// NDR_record: little endian integers, IEEE floats, ASCII.
+const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+
 /// (device, inode) of the file open at descriptor `fd`, None when it is not open.
 fn fd_identity(fd: i32) -> Option<(u64, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -435,7 +484,12 @@ fn race_in_child() {
 /// image's first 16 KiB, `movz x0, #7` / `ret`, through its own system calls (MCL_MAP_REPLACE_HOW): `mmap` (the default),
 /// mapped executable from a file (MAP_FIXED, as a library loaded where an unloaded one was); `mach-protect`, mapped from
 /// the file readable only, then made executable by mach_vm_protect; `mach-map`, anonymous memory mapped over it by
-/// mach_vm_map (fixed, overwriting), readable, writable and executable, and the code written there. Then the block at that
+/// mach_vm_map (fixed, overwriting), readable, writable and executable, and the code written there; and the same Mach calls
+/// sent as messages to the task's port (`guest_vm_rpc`), which is the only way a remap goes: `msg-remap` (4813, mach_vm_remap
+/// and, from a 64-bit libsyscall, vm_remap) of the file's mapping elsewhere over it, copied; `msg-remap-new` (4821, the same
+/// by mach_vm_remap_new and vm_remap_new); `msg-map` (4811, mach_vm_map with a memory object, and vm_map) of a memory entry
+/// for the file's mapping, executable; `msg-protect` (4802), mapped from the file readable only, then made executable. Their
+/// reply's RetCode is reported (rpc_ret). Then the block at that
 /// address is looked up and run, as the dispatcher would (translated now if it has no translation), and the JIT unit is run
 /// again.
 fn replace_in_child() {
@@ -464,6 +518,7 @@ fn replace_in_child() {
     let f = std::fs::File::open(&code).unwrap();
     let how = std::env::var("MCL_MAP_REPLACE_HOW").unwrap_or_else(|_| "mmap".into());
     let task = crate::guestmem::task() as u64;
+    let mut rpc = String::new();
     match how.as_str() {
         "mmap" | "mach-protect" => {
             let prot = if how == "mmap" { libc::PROT_READ | libc::PROT_EXEC } else { libc::PROT_READ };
@@ -481,6 +536,53 @@ fn replace_in_child() {
             assert_eq!((r, at), (0, start), "the guest's mach_vm_map");
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start as *mut u8, 8) };
         }
+        "msg-remap" | "msg-remap-new" | "msg-map" | "msg-protect" => {
+            const FIXED_OVERWRITE: u32 = 0x4000;
+            let (id, req, descriptors) = match how.as_str() {
+                "msg-protect" => {
+                    let r = guest_call(197, &[start, 0x4000, libc::PROT_READ as u64, (libc::MAP_FIXED | libc::MAP_PRIVATE) as u64, f.as_raw_fd() as u64, 0]);
+                    assert_eq!(r, start as i64, "the guest's mmap, readable only");
+                    // NDR, address, size, set_maximum FALSE, VM_PROT_READ | VM_PROT_EXECUTE
+                    (4802, body(&[&NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u32.to_le_bytes()[..], &5u32.to_le_bytes()[..]]), 0)
+                }
+                _ => {
+                    // The file's code mapped elsewhere by the host (not the guest: that mapping is only a source), readable
+                    // and executable for the map's memory entry.
+                    let src = unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+                    assert!(src != libc::MAP_FAILED, "the source mapping: {}", std::io::Error::last_os_error());
+                    let src = src as u64;
+                    let tail: Vec<u8> = match how.as_str() {
+                        // ..., copy TRUE, VM_INHERIT_DEFAULT
+                        "msg-remap" => body(&[&1u32.to_le_bytes()[..], &1u32.to_le_bytes()[..]]),
+                        // ..., copy TRUE, cur and max VM_PROT_READ, VM_INHERIT_DEFAULT
+                        "msg-remap-new" => body(&[&1u32.to_le_bytes()[..], &1u32.to_le_bytes()[..], &1u32.to_le_bytes()[..], &1u32.to_le_bytes()[..]]),
+                        _ => vec![],
+                    };
+                    match how.as_str() {
+                        "msg-map" => {
+                            extern "C" {
+                                fn mach_make_memory_entry_64(target: u32, size: *mut u64, offset: u64, permission: i32, handle: *mut u32, parent: u32) -> i32;
+                            }
+                            let (mut size, mut entry) = (0x4000u64, 0u32);
+                            let kr = unsafe { mach_make_memory_entry_64(task as u32, &mut size, src, 5, &mut entry, 0) };
+                            assert_eq!(kr, 0, "the memory entry for the code");
+                            let id = 4811;
+                            // object, NDR, address, size, mask 0, flags, offset 0, copy FALSE, cur and max R|X, VM_INHERIT_DEFAULT
+                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(entry)[..], &NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u64.to_le_bytes()[..],
+                                &FIXED_OVERWRITE.to_le_bytes()[..], &0u64.to_le_bytes()[..], &0u32.to_le_bytes()[..], &5u32.to_le_bytes()[..], &5u32.to_le_bytes()[..], &1u32.to_le_bytes()[..]]), 1)
+                        }
+                        _ => {
+                            let id = if how == "msg-remap" { 4813 } else { 4821 };
+                            // src_task, NDR, target_address, size, mask 0, flags, src_address, then the tail above
+                            (id, body(&[&1u32.to_le_bytes()[..], &port_descriptor(task as u32)[..], &NDR[..], &start.to_le_bytes()[..], &0x4000u64.to_le_bytes()[..], &0u64.to_le_bytes()[..],
+                                &FIXED_OVERWRITE.to_le_bytes()[..], &src.to_le_bytes()[..], &tail[..]]), 1)
+                        }
+                    }
+                }
+            };
+            let (r, ret) = guest_vm_rpc(id, &req, descriptors);
+            rpc = format!("rpc_answer={r}\nrpc_ret={}\n", ret.map_or("none".into(), |v| v.to_string()));
+        }
         other => panic!("MCL_MAP_REPLACE_HOW={other}"),
     }
     let after = crate::jit::lookup(start);
@@ -492,7 +594,7 @@ fn replace_in_child() {
         &format!(
             "x0_before={x0_before}\nlookup_after={}\nsame_host={}\nx0_after={x0_after}\npc_after={pc_after:#x}\n\
              chained_to_old={}\nx0_chain_before={x0_chain_before}\npc_chain_before={pc_chain_before:#x}\n\
-             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\n",
+             x0_chain_after={x0_chain_after}\npc_chain_after={pc_chain_after:#x}\n{rpc}",
             after.map_or("none".into(), |h| format!("{h:#x}")),
             (after == Some(before)) as u8,
             (chained == Some(before)) as u8
@@ -1340,6 +1442,30 @@ fn an_isb_after_another_thread_changed_the_code_runs_the_new_instruction() {
         assert_eq!(num(&r, "dropped"), 1, "{round}: control: the invalidation dropped the loop's translation: {r:?}");
         assert_eq!(num(&r, "ended"), 1, "{round}: the loop ended: {r:?}");
         assert_eq!(num(&r, "x0"), 2, "{round}: after its ISB the loop ran the new instruction (1 is the old one's): {r:?}");
+    }
+}
+
+/// Code put over an image whose translation was loaded by the guest's Mach calls sent as messages to its task's port (the
+/// only route of every remap, of every vm_map, and of a mach_vm_map with a memory object or a protection or inheritance not
+/// the default; and of protect when sent so) runs as the new code, as by the traps
+/// (code_made_executable_over_a_translated_image_by_mach_calls_runs_as_the_new_code), and the chained JIT unit goes back to
+/// the dispatcher there: mach_vm_remap (4813) of the code mapped elsewhere, mach_vm_remap_new (4821) the same, mach_vm_map
+/// (4811) of a memory entry for it, executable, and mach_vm_protect (4802) making it executable where it was mapped readable
+/// only. Copied mode (the mapped mode's drop is the same). The controls: the kernel's reply said it did it (RetCode 0), and
+/// that test's.
+#[test]
+fn code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::code_put_over_a_translated_image_by_mach_messages_runs_as_the_new_code", "msgreplace");
+    run.build(33, SMALL_AT, false);
+    for how in ["msg-remap", "msg-remap-new", "msg-map", "msg-protect"] {
+        let r = run.run_role("replace", 33, SMALL_AT, false, &[("MCL_MAP_REPLACE_HOW", how)]);
+        assert_eq!(num(&r, "x0_before"), 42, "{how}: control: the translation ran before: {r:?}");
+        assert_eq!((get(&r, "rpc_answer"), get(&r, "rpc_ret")), ("0", "0"), "{how}: control: the kernel did it: {r:?}");
+        assert_eq!(num(&r, "same_host"), 0, "{how}: the old translation is not the block's any more: {r:?}");
+        assert_eq!((num(&r, "x0_after"), get(&r, "pc_after")), (7, "0x55550000"), "{how}: the new code runs: {r:?}");
+        assert_eq!(num(&r, "chained_to_old"), 1, "{how}: control: the unit's slot was chained into the old block: {r:?}");
+        assert_eq!((num(&r, "x0_chain_after"), get(&r, "pc_chain_after")), (0, "0x7e1000000000"), "{how}: the unit goes to the dispatcher: {r:?}");
     }
 }
 
