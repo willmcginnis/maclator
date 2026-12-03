@@ -91,13 +91,23 @@ fn parse<R: Read + Seek>(file: &mut R, len: u64) -> io::Result<Vec<Slice>> {
 /// once; an open can also release a FIFO's waiting writer. The file is opened without waiting (it may have been replaced
 /// since it was looked at) and kept only if it is still a regular file; it then reads as one File::open gives.
 pub fn open_program(path: &str) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    let not_regular = || io::Error::from_raw_os_error(libc::EACCES);
     if !std::fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    open_if_regular(path)
+}
+
+fn not_regular() -> io::Error {
+    io::Error::from_raw_os_error(libc::EACCES)
+}
+
+/// open_program's open, after its look: without waiting, and without taking a terminal as the controlling one (a file
+/// replaced by a terminal since the look reaches this open, and an open of a terminal by a session leader that has none
+/// would make it the process's); kept only if it is a regular file, then in blocking mode.
+fn open_if_regular(path: &str) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
     if !f.metadata()?.is_file() {
         return Err(not_regular());
     }
@@ -113,6 +123,17 @@ pub fn arm64_only(path: &str) -> bool {
     let Ok(s) = read_slices(&mut f) else { return false };
     s.iter().any(|a| a.cpu == CPU_TYPE_ARM64)
         && !s.iter().any(|a| a.cpu == CPU_TYPE_X86_64)
+}
+
+/// The path of the terminal at the other end of the pseudo-terminal `master` (ptsname_r: tests run on many threads).
+#[cfg(test)]
+pub(crate) fn pty_name(master: i32) -> String {
+    extern "C" {
+        fn ptsname_r(fd: libc::c_int, buf: *mut libc::c_char, buflen: libc::size_t) -> libc::c_int;
+    }
+    let mut buf = [0 as libc::c_char; 128];
+    assert_eq!(unsafe { ptsname_r(master, buf.as_mut_ptr(), buf.len()) }, 0, "ptsname_r");
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -185,6 +206,19 @@ mod tests {
         use std::io::Read;
         use std::os::unix::io::AsRawFd;
         use std::time::Duration;
+        // On every way out, a failed assertion's included: a reader of the test's own lets a writer still waiting in its
+        // open of the FIFO go, and the test's directory is removed.
+        struct Cleanup(std::path::PathBuf, std::ffi::CString);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let r = unsafe { libc::open(self.1.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+                if r >= 0 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    unsafe { libc::close(r) };
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let d = std::env::temp_dir().join(format!("mcl-slices-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("dir")).unwrap();
@@ -192,6 +226,7 @@ mod tests {
         std::fs::write(&file, b"\xcf\xfa\xed\xfe").unwrap();
         let fc = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fc.as_ptr(), 0o755) }, 0, "mkfifo");
+        let _cleanup = Cleanup(d.clone(), fc.clone());
         let f = open_program(file.to_str().unwrap()).expect("a regular file opens");
         let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0, "it reads as File::open's does, not in non-blocking mode: {flags:#x}");
@@ -213,17 +248,7 @@ mod tests {
             std::thread::spawn(move || {
                 let _ = tx.send(open_program(&q).map(|_| ()).map_err(|e| e.raw_os_error()));
             });
-            let got = rx.recv_timeout(Duration::from_secs(10));
-            if got.is_err() {
-                // No answer: a reader of the test's own lets the waiting writer go. (No probe can wait in an open of
-                // the FIFO while that writer waits in its own; one that waits in a read is left on its thread.)
-                let r = unsafe { libc::open(fc.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
-                std::thread::sleep(Duration::from_millis(200));
-                if r >= 0 {
-                    unsafe { libc::close(r) };
-                }
-            }
-            rows.push((p, got.ok()));
+            rows.push((p, rx.recv_timeout(Duration::from_secs(10)).ok()));
         }
         let writer_waits = wrx.recv_timeout(Duration::from_millis(300)).is_err();
         // Let the writer go (a reader of the test's own), and close what it opened.
@@ -236,10 +261,72 @@ mod tests {
         if r >= 0 {
             unsafe { libc::close(r) };
         }
-        let _ = std::fs::remove_dir_all(&d);
         let want = [Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::EACCES))), Some(Err(Some(libc::ENOENT)))];
         let got: Vec<_> = rows.iter().map(|(_, g)| *g).collect();
         assert_eq!(got, want, "directory, FIFO, /dev/null, missing (None: no answer within 10 s): {rows:?}");
         assert!(writer_waits, "the FIFO's writer still waits: the probe did not open it");
+    }
+
+    /// A terminal that reaches open_program's open (a file replaced by one between the look and the open) does not
+    /// become the controlling terminal of a session leader that has none, as an open without O_NOCTTY makes it; it is
+    /// refused (EACCES: not a regular file). In a fresh process (this test binary again, made a session leader by
+    /// setsid), as the controlling terminal is the process's. The control, in that process afterwards: an open of the
+    /// same terminal without O_NOCTTY does make it the controlling terminal (after a refused open without O_NOCTTY it
+    /// does not: that open took the terminal for the session, and its close let it go).
+    #[test]
+    fn a_terminal_reaching_the_open_does_not_become_the_controlling_terminal() {
+        if let Ok(tty) = std::env::var("MCL_SLICES_NOCTTY") {
+            std::process::exit(noctty_child(&tty));
+        }
+        let m = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(m >= 0 && unsafe { libc::grantpt(m) } == 0 && unsafe { libc::unlockpt(m) } == 0, "a pseudo-terminal");
+        let tty = pty_name(m);
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "slices::tests::a_terminal_reaching_the_open_does_not_become_the_controlling_terminal", "--test-threads=1"])
+            .env("MCL_SLICES_NOCTTY", &tty)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        unsafe { libc::close(m) };
+        assert_eq!(
+            st.code(),
+            Some(0),
+            "{tty}: 1 setsid failed, 2 a controlling terminal already, 3 the open was not refused with EACCES, 4 the open left \
+             it the controlling terminal, 5 a later open without O_NOCTTY did not make it one (as after a refused open that \
+             took it and then closed it), 6 that open failed"
+        );
+    }
+
+    /// The child of the test above: 0 as wanted, else the number of the step that went otherwise.
+    fn noctty_child(tty: &str) -> i32 {
+        let has_ctty = || {
+            let t = unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            if t >= 0 {
+                unsafe { libc::close(t) };
+            }
+            t >= 0
+        };
+        if unsafe { libc::setsid() } < 0 {
+            return 1;
+        }
+        if has_ctty() {
+            return 2;
+        }
+        if open_if_regular(tty).map(|_| ()).map_err(|e| e.raw_os_error()) != Err(Some(libc::EACCES)) {
+            return 3;
+        }
+        if has_ctty() {
+            return 4;
+        }
+        let c = std::ffi::CString::new(tty).unwrap();
+        let t = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if t < 0 {
+            return 6;
+        }
+        let made = has_ctty();
+        unsafe { libc::close(t) };
+        if made { 0 } else { 5 }
     }
 }

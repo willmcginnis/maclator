@@ -222,6 +222,9 @@ fn kept_for_call(n: u64, args: &[u64; 8], path: &str) -> Option<&'static str> {
         }
     }
     let Ok(meta) = std::fs::metadata(&real) else { return Some("the path does not resolve") };
+    if !meta.is_file() {
+        return Some("a file the kernel does not exec");
+    }
     if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o6000 != 0 {
         return Some("a set-user-ID or set-group-ID program");
     }
@@ -1118,11 +1121,13 @@ int main(int argc, char **argv) {
     /// the kernel execs none of them, as none is a regular file, and says so at once. An exec and a spawn of each through
     /// exec_with answer as natively (the errno of a native execve, made in a forked child, and of a native posix_spawn), each
     /// within 10 s; and the probes of the route (arm64_only, has_arm64, route_from, kept_for_call, open_arm64) answer within
-    /// 10 s, none taking the file for a program. Before, the translator opened the FIFO to read its slices and waited there
+    /// 10 s, none taking the file for a program (kept_for_call's reason: a file the kernel does not exec). Before, the
+    /// translator opened the FIFO to read its slices and waited there
     /// for a writer. Each call runs on a thread of its own; one that has not answered within 10 s is let go (a writer opened
     /// on the FIFO, a line written to the terminal), so the test fails rather than hangs. A FIFO and a terminal are made for
     /// each call, so one let go leaves nothing for the next. The controls: every native answer is an error, and the
-    /// fixture's arm64 program still reads as one. A socket whose path is too long to bind here is not read (said).
+    /// fixture's arm64 program still reads as one. A socket whose path under the temporary directory is too long for its
+    /// address is bound at a short path under /tmp instead.
     #[test]
     fn an_exec_or_spawn_of_a_file_that_is_not_regular_answers_as_natively_without_waiting() {
         let f = fx("nr");
@@ -1132,21 +1137,18 @@ int main(int argc, char **argv) {
         std::fs::create_dir_all(&dir).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sock_path = f.made(f.dir.join("s"));
+        let mut sock_path = f.made(f.dir.join("s"));
         let _sock = match std::os::unix::net::UnixListener::bind(&sock_path) {
-            Ok(l) => {
-                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-                Some(l)
-            }
-            Err(e) => {
-                eprintln!("NOTE: no socket could be bound at {sock_path:?} ({e}): that kind is not read here");
-                None
+            Ok(l) => l,
+            // A temporary directory whose path is too long for a socket's address: a short path of this process's own.
+            Err(_) => {
+                sock_path = f.made(PathBuf::from(format!("/tmp/mcl-spawn-{}-nr.s", std::process::id())));
+                let _ = std::fs::remove_file(&sock_path);
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("a socket at a short path")
             }
         };
-        let mut kinds = vec!["fifo", "directory", "/dev/null", "terminal"];
-        if _sock.is_some() {
-            kinds.push("socket");
-        }
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kinds = ["fifo", "directory", "/dev/null", "terminal", "socket"];
         let calls = ["execve", "posix_spawn", "arm64_only", "has_arm64", "route_from", "kept_for_call", "open_arm64"];
         let mut rows = Vec::new();
         let mut made = 0;
@@ -1165,7 +1167,7 @@ int main(int argc, char **argv) {
                     "terminal" => unsafe {
                         master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
                         assert!(master >= 0 && libc::grantpt(master) == 0 && libc::unlockpt(master) == 0, "a pseudo-terminal");
-                        std::ffi::CStr::from_ptr(libc::ptsname(master)).to_string_lossy().into_owned()
+                        crate::slices::pty_name(master)
                     },
                     "directory" => dir.to_string_lossy().into_owned(),
                     "socket" => sock_path.to_string_lossy().into_owned(),
@@ -1212,8 +1214,8 @@ int main(int argc, char **argv) {
                     "has_arm64" => (within_10s(move || has_arm64(&q).to_string(), &release), "false".into()),
                     "route_from" => (within_10s(move || route_from(Some(&q), Some(&m)).to_string(), &release), "false".into()),
                     "kept_for_call" => {
-                        let got = within_10s(move || kept_for_call(SYS_EXECVE, &[0; 8], &q).is_some().to_string(), &release);
-                        (got, "true".into())
+                        let got = within_10s(move || kept_for_call(SYS_EXECVE, &[0; 8], &q).unwrap_or("none").to_string(), &release);
+                        (got, "a file the kernel does not exec".into())
                     }
                     _ => (within_10s(move || crate::macho::MachO::open_arm64(&q, false).is_err().to_string(), &release), "true".into()),
                 };
