@@ -199,7 +199,7 @@ fn bsd_svc(cpu: &mut Cpu, num: i32) {
 pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::HashMap<i32, String>>> = crate::forksync::FMutex::new(None);
 
 /// The guest's calls that close the file open at a number, put another file there, or copy the file open at one (close,
-/// close_nocancel, dup2, dup, fcntl's F_DUPFD and F_DUPFD_CLOEXEC; and posix_spawn, for the numbers its file actions read in
+/// close_nocancel, dup2, dup, fcntl's F_DUPFD and F_DUPFD_CLOEXEC; and posix_spawn, when its file actions read a number in
 /// the child: `spawn_sources`) take this to read (`guest_descriptor_call`); the engine
 /// takes it to write while it has the AOT store's files open in the table it shares with the guest
 /// (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest call that names a
@@ -2665,14 +2665,22 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             let _start = crate::engine::child_start();
             // A spawn's file actions are applied by the kernel in the child, from a copy of this process's table: a dup2
             // from, a close, an inherit or an fchdir of a number free in the guest's own view must not find a store file
-            // of the engine's there. So a spawn whose actions read such a number holds the descriptor lock across its host call,
-            // as a guest dup2 from a free number does (guest_descriptor_call); one whose numbers are all open, or that has
-            // no file actions, holds nothing, so an action that blocks (an open of a FIFO whose writer this process has
-            // yet to start) holds up no fork or load. A list that cannot be read is taken as reading none: the kernel refuses
-            // a list it cannot read or of another shape, and where only the engine's read is refused (a policy), holding
-            // the lock across an action that blocks would hang a program that natively runs.
+            // of the engine's there. So a spawn whose actions read such a number holds the descriptor lock across its host
+            // call, as a guest dup2 from a free number does (guest_descriptor_call); one whose numbers are all open holds
+            // nothing, so an action that blocks (an open of a FIFO whose writer this process has yet to start) holds up no
+            // fork or load. One whose actions read no number (it has none, or each number it reads an earlier action made)
+            // does not ask for the lock at all, so it does not wait while the engine has a store file open. Nor does one
+            // whose list the engine cannot read or walk: where a policy refuses the engine's read, holding the lock across
+            // an action that blocks would hang a program that natively runs; a list of another shape the kernel refuses,
+            // and one with an action type not known here it fails (EINVAL) after the actions before it, so its child never
+            // runs (its error can differ from the native one only where an earlier action reads a free number). A list of
+            // more than MAX_ACTIONS actions, which the kernel takes where the descriptor soft limit allows, is not walked
+            // and holds nothing either.
             let _fds = if n == SYS_POSIX_SPAWN {
-                guest_descriptor_call(&spawn_sources(args[2]).unwrap_or_default())
+                match spawn_sources(args[2]) {
+                    Some(fds) if !fds.is_empty() => guest_descriptor_call(&fds),
+                    _ => None,
+                }
             } else {
                 None
             };
