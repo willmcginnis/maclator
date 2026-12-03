@@ -15,6 +15,14 @@ use std::time::{Duration, Instant};
 /// MCL_TEST_BUILD_DELAY_MS so a test can watch a builder that is building, or kill it there.
 pub(super) fn build_hook(img: &Image, what: &str) {
     let Some(log) = std::env::var_os("MCL_TEST_BUILD_LOG") else { return };
+    // The settings are read before the line is written: a test may fork once it sees a "start" line, and a fork while
+    // this thread reads the environment would leave std's environment lock held in the child, where a set_var would then
+    // wait for ever.
+    let (delay, release) = if what == "start" {
+        (std::env::var("MCL_TEST_BUILD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()), std::env::var_os("MCL_TEST_BUILD_HOLD_FILE"))
+    } else {
+        (None, None)
+    };
     let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let bg = unsafe { libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0) };
     let limit = |r| {
@@ -36,13 +44,13 @@ pub(super) fn build_hook(img: &Image, what: &str) {
         }
     }
     if what == "start" {
-        if let Some(ms) = std::env::var("MCL_TEST_BUILD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Some(ms) = delay {
             std::thread::sleep(Duration::from_millis(ms));
         }
         // MCL_TEST_BUILD_HOLD_FILE: the first build this process starts waits until that file exists (at most 30 s);
         // any later one goes ahead.
         static HELD_ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(release) = std::env::var_os("MCL_TEST_BUILD_HOLD_FILE") {
+        if let Some(release) = release {
             if !HELD_ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let until = Instant::now() + Duration::from_secs(30);
                 while !std::path::Path::new(&release).exists() && Instant::now() < until {
