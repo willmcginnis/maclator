@@ -228,6 +228,10 @@ fn exit_in_child() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let _ = std::fs::write(&waited_file, (TEST_SAVE_WAITS.load(Ordering::SeqCst) > 0).to_string());
+            // The build is let go only once the waiting save has waited longer than SAVE_WAIT: what the save does is
+            // then the wait this test gives it (MCL_TEST_SAVE_WAIT_MS), not the engine's own, which a loaded machine could
+            // run out.
+            std::thread::sleep(SAVE_WAIT + Duration::from_secs(1));
             let _ = std::fs::write(&release, "");
         });
         execve();
@@ -942,7 +946,9 @@ fn a_failed_exec_leaves_the_profile_to_the_next_save() {
 /// One save at a time: after a failed execve a thread may ask to save while another thread's save is still building in
 /// this process (MACLATOR_AOT_SYNC), where the image's lock, this process's own, would not keep a second build of the
 /// image out. That save waits for the other to end, then writes what its thread ran, before the guest's exit ends the
-/// process; and a fork child, where the parent's save is not under way, saves.
+/// process; and a fork child, where the parent's save is not under way, saves. The other save's build is held for longer
+/// than the engine's own wait (SAVE_WAIT), and the waiting save is given a wait of its own here, two minutes, so how long
+/// it waits is this test's to say and a loaded machine does not decide the result.
 #[test]
 fn a_save_asked_for_while_another_thread_saves_waits_for_the_next() {
     child_or!();
@@ -952,7 +958,17 @@ fn a_save_asked_for_while_another_thread_saves_waits_for_the_next() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&child_store, std::fs::Permissions::from_mode(0o700)).unwrap();
     let release = r.dir.join("release-build");
-    r.exit(49, 0, &[("MCL_ONCE_SAVE_RACE", "1"), ("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BUILD_HOLD_FILE", release.to_str().unwrap()), ("MCL_ONCE_CHILD_STORE", child_store.to_str().unwrap())]);
+    r.exit(
+        49,
+        0,
+        &[
+            ("MCL_ONCE_SAVE_RACE", "1"),
+            ("MACLATOR_AOT_SYNC", "1"),
+            ("MCL_TEST_BUILD_HOLD_FILE", release.to_str().unwrap()),
+            ("MCL_ONCE_CHILD_STORE", child_store.to_str().unwrap()),
+            ("MCL_TEST_SAVE_WAIT_MS", "120000"),
+        ],
+    );
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_else(|_| "no-file".into());
     assert_eq!(read(r.cache().join("a-save-waited")), "true", "control: the exit's save met the other thread's under way");
     assert_eq!(r.count("start"), 1, "builds begun: {:?}", r.builds());
