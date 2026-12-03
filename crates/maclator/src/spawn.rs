@@ -392,6 +392,12 @@ pub fn exec_like(n: u64, args: &[u64; 8]) -> SysResult {
     })
 }
 
+/// Whether this process may execute the file `path` names (execute permission for its effective IDs). A file it may not
+/// execute goes to the kernel with the call, which answers as natively (EACCES), whatever the file's architecture.
+fn may_exec(path: &str) -> bool {
+    CString::new(path).is_ok_and(|c| unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0)
+}
+
 /// exec_like with the gate and this process's kept reason given (tests give their own).
 fn exec_with(n: u64, args: &[u64; 8], kernel_route: bool, kept: impl FnOnce() -> Option<&'static str>) -> SysResult {
     let (pidx, aidx) = if n == SYS_EXECVE { (0, 1) } else { (1, 3) };
@@ -407,8 +413,9 @@ fn exec_with(n: u64, args: &[u64; 8], kernel_route: bool, kept: impl FnOnce() ->
     }
     let _env = scrub_shim(n, &mut args);
     let args = &args;
-    if !arm64_only(&path) {
-        // A native (x86-64 or universal) program starts where the
+    if !arm64_only(&path) || !may_exec(&path) {
+        // A program this process may not execute goes to the kernel too, which refuses it as natively. A native
+        // (x86-64 or universal) program starts where the
         // calling thread stands: for a guest working directory under a cache prefix, the sysroot's directory, so its
         // relative names inside reach the sysroot's files, as the guest's do. H v9 moved the thread to the guest path
         // on the host first (native_cwd), which gave the right parent for `..` but the host cache's files (or none)
@@ -1229,6 +1236,54 @@ int main(int argc, char **argv) {
         assert!(natives.iter().all(|r| r.3 != "0"), "control: natively each exec and spawn fails: {natives:?}");
         let wrong: Vec<_> = rows.iter().filter(|r| r.2.as_deref() != Some(r.3.as_str())).collect();
         assert!(wrong.is_empty(), "(kind, call, the translator's answer (None: none within 10 s), the native or wanted one): {wrong:?}");
+    }
+
+    /// An arm64-only program this process may not execute (mode 0644: no execute permission) is not run: natively the
+    /// kernel answers an exec or a spawn of it with EACCES, whatever its architecture. Through exec_with each goes to the
+    /// kernel and answers as natively (the errno of a native posix_spawn, and of a native execve made in a forked child).
+    /// Before, the probes read its slices as an arm64 program's and it was re-launched under the translator, so it ran. The
+    /// exec is made in a fresh process (this test binary again): a re-launch replaces the process that makes it. The
+    /// control: the same file with mode 0755 is re-launched (the marker test writes its arguments).
+    #[test]
+    fn an_arm64_program_without_execute_permission_answers_as_natively() {
+        if let Ok(p) = std::env::var("MCL_SPAWN_NOEXEC") {
+            let c = CString::new(p.as_str()).unwrap();
+            let (_a, av) = cstrings(&[p.as_str(), "--exact", MARKER]);
+            let mark = format!("MCL_SPAWN_MARK={}", std::env::var("MCL_SPAWN_NOEXEC_MARK").unwrap());
+            let (_e, ev) = cstrings(&[mark.as_str()]);
+            let args = [c.as_ptr() as u64, av.as_ptr() as u64, ev.as_ptr() as u64, 0, 0, 0, 0, 0];
+            let r = exec_with(SYS_EXECVE, &args, false, || None);
+            std::process::exit(if r.carry { 100 + r.rax as i32 } else { 99 });
+        }
+        if no_reading_without_arm64() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx("noexec");
+        let p = f.made(f.dir.join("arm64-0644"));
+        std::fs::copy(&f.child, &p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ps = p.to_str().unwrap();
+        assert!(arm64_only(ps), "control: it reads as an arm64 program");
+        let mark = report(&f, "noexec-spawn.mark");
+        let got = spawn(ps, &[ps, "--exact", MARKER], &[&format!("MCL_SPAWN_MARK={}", mark.display())], false);
+        let ran = got.map(wait);
+        assert_eq!(ran.err(), Some(native_spawn(ps)), "posix_spawn: the translator's errno (None: it started a child, which exited {ran:?}; the marker written: {}) and the native one", mark.exists());
+        let mark = report(&f, "noexec-exec.mark");
+        let st = std::process::Command::new(me())
+            .args(["--exact", "spawn::tests::an_arm64_program_without_execute_permission_answers_as_natively", "--test-threads=1"])
+            .env("MCL_SPAWN_NOEXEC", ps)
+            .env("MCL_SPAWN_NOEXEC_MARK", &mark)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(100 + native_execve(ps)), "execve: 100 + the translator's errno, as natively (0: re-launched; the marker written: {})", mark.exists());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mark = report(&f, "noexec-control.mark");
+        let pid = spawn(ps, &[ps, "--exact", MARKER], &[&format!("MCL_SPAWN_MARK={}", mark.display())], false).expect("control: with mode 0755 it is re-launched");
+        assert_eq!(wait(pid), 0, "control: the re-launch ran the marker test");
+        assert!(std::fs::read_to_string(&mark).is_ok_and(|a| a.lines().any(|l| l == ps)), "control: the re-launch was given the program");
     }
 
     /// exec_like itself: the gate it reads, and this process's own reasons. Each case runs in a fresh process (this test
