@@ -149,8 +149,8 @@ pub(crate) static INDEX: FMutex<Option<JitIndex>> = FMutex::new(None);
 /// words are atomics here; generated code reads them as plain words.
 struct Ibtc(Box<[[AtomicU64; 2]]>);
 
-/// Every live thread's indirect-branch table, by address (`forget_in_tables`). A fork's child keeps the entries of its
-/// parent's other threads, whose tables it keeps too (never freed there): clearing their keys does nothing.
+/// Every live thread's indirect-branch table, by address (`forget_in_tables`). In a fork's child only the forking
+/// thread's table is kept (`reset_in_child`).
 pub(crate) static TABLES: FMutex<Vec<usize>> = FMutex::new(Vec::new());
 
 impl Ibtc {
@@ -205,6 +205,14 @@ fn forget_in_tables(pcs: &[u64]) {
 
 /// See forget_in_tables.
 const FORGET_ALL: usize = IBTC_SIZE / 8;
+
+/// In a fork's child: only the forking thread's indirect-branch table is in use there (the parent's other threads are not
+/// in the child, and their tables, never freed there, are dead memory), so TABLES keeps only it, and an invalidation in the
+/// child writes to no other (each such write would copy a page of the parent's).
+pub(crate) fn reset_in_child() {
+    let mine = IBTC.with(|t| t.borrow().as_ref().map(|t| t.0.as_ptr() as usize));
+    TABLES.lock().unwrap().retain(|&t| Some(t) == mine);
+}
 static STATS_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static STATS_INSNS: AtomicU64 = AtomicU64::new(0);
 static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -1028,6 +1036,45 @@ mod forget_tests {
         let me = t.0.as_ptr() as usize;
         drop(t);
         assert!(!TABLES.lock().unwrap().contains(&me), "a table dropped is taken out of TABLES");
+    }
+
+    /// A fork's child keeps in TABLES only the forking thread's table, not that of another thread of the parent, which the
+    /// child does not have. The control: before the fork both are there.
+    #[test]
+    fn a_fork_child_keeps_only_the_forking_threads_branch_table() {
+        use std::sync::atomic::AtomicUsize;
+        static OTHER: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        let other = std::thread::spawn(|| {
+            let t = Ibtc::new();
+            OTHER.store(t.0.as_ptr() as usize, Ordering::SeqCst);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !RELEASE.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(t);
+        });
+        let mut cpu = Cpu::new();
+        setup_cpu(&mut cpu);
+        let mine = cpu.ibtc as usize;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while OTHER.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let theirs = OTHER.load(Ordering::SeqCst);
+        let before: Vec<usize> = TABLES.lock().unwrap().clone();
+        let pid = crate::forksafe::fork();
+        if pid == 0 {
+            let after: Vec<usize> = TABLES.lock().unwrap().clone();
+            unsafe { libc::_exit(if after == vec![mine] { 0 } else { 1 }) };
+        }
+        RELEASE.store(true, Ordering::SeqCst);
+        other.join().unwrap();
+        assert!(pid > 0, "fork");
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        assert!(theirs != 0 && before.contains(&mine) && before.contains(&theirs), "control: both tables before the fork: {before:?}");
+        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "the child kept a table other than the forking thread's (status {st:#x})");
     }
 }
 

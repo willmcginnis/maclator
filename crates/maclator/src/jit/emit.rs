@@ -2082,6 +2082,11 @@ impl<'a> E<'a> {
     /// the next instruction, so what runs from there is looked up again: not the old translation of the rest of this
     /// block, or of a block it jumps to directly (inside a unit, or inside a translation file's code).
     fn isb(&mut self) {
+        // MACLATOR_JIT_VERIFY runs each block once against the interpreter, which runs to the block's end: an ISB that left
+        // in the middle would show as a false difference there, so in that debugging mode it checks nothing.
+        if self.u.no_internal_jumps {
+            return;
+        }
         let mut same = self.new_label();
         a!(self, mov(rax, qword_ptr(r15 + off::EPOCH)));
         a!(self, mov(rax, qword_ptr(rax)));
