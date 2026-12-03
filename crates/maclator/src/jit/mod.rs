@@ -232,6 +232,17 @@ impl CodeCache {
         crate::memlimit::check();
         p
     }
+    /// Reserve `len` bytes of code space (16-byte aligned) at `at`, the cursor the caller read, if no other allocation has
+    /// moved the cursor since: `at`, or None.
+    pub fn alloc_at(&self, at: u64, len: u64) -> Option<u64> {
+        let len = (len + 15) & !15;
+        self.code_ptr.compare_exchange(at, at + len, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+        if at + len > self.slot_ptr.load(Ordering::SeqCst) {
+            panic!("maclator: JIT code cache exhausted");
+        }
+        crate::memlimit::check();
+        Some(at)
+    }
     pub fn cursor(&self) -> u64 {
         self.code_ptr.load(Ordering::SeqCst)
     }
@@ -399,25 +410,34 @@ fn translate_inner(pc: u64) -> Option<u64> {
         return None;
     }
     let cc = code_cache();
-    let ip = cc.cursor();
-    // Assemble; if the slot table isn't 8-byte aligned, redo with padding so
-    // slot patches are single aligned stores.
-    let mut u = emit_unit(pc, 0);
-    let mut res = u.a.assemble_options(ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).expect("assemble");
-    if let Some(first) = u.first_slot {
-        let at = res.label_ip(&first).expect("slot label");
-        if at % 8 != 0 {
-            let pad = (8 - (at % 8)) as usize;
-            u = emit_unit(pc, pad);
-            res = u.a.assemble_options(ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).expect("assemble");
+    // The unit is assembled for the address it will run at, the cache's cursor, and takes that space only if the cursor
+    // has not moved: a translation file's code copied into the cache by another thread (aot::load_file, which does not
+    // take this lock: it loads under aot::IMAGES, which is taken after it) may have moved it in between, and the unit is
+    // then assembled again at the new cursor.
+    let (u, res, at) = loop {
+        let ip = cc.cursor();
+        // Assemble; if the slot table isn't 8-byte aligned, redo with padding so
+        // slot patches are single aligned stores.
+        let mut u = emit_unit(pc, 0);
+        let mut res = u.a.assemble_options(ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).expect("assemble");
+        if let Some(first) = u.first_slot {
+            let at = res.label_ip(&first).expect("slot label");
+            if at % 8 != 0 {
+                let pad = (8 - (at % 8)) as usize;
+                u = emit_unit(pc, pad);
+                res = u.a.assemble_options(ip, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).expect("assemble");
+            }
         }
-    }
+        #[cfg(test)]
+        before_code_alloc();
+        if let Some(at) = cc.alloc_at(ip, res.inner.code_buffer.len() as u64) {
+            break (u, res, at);
+        }
+    };
     STATS_BLOCKS.fetch_add(1, Ordering::Relaxed);
     STATS_INSNS.fetch_add(u.insns_translated, Ordering::Relaxed);
     STATS_FALLBACK.fetch_add(u.insns_fallback, Ordering::Relaxed);
     let bytes = &res.inner.code_buffer;
-    let at = cc.alloc(bytes.len() as u64);
-    assert_eq!(at, ip, "code cache raced");
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
     let mut ix_guard = INDEX.lock().unwrap();
     let ix = ix_guard.get_or_insert_with(JitIndex::default);
@@ -1037,4 +1057,25 @@ pub(crate) fn enter_for_tests(cpu: &mut Cpu, host: u64) {
     setup_cpu(cpu);
     cpu.budget = JIT_BUDGET;
     unsafe { maclator_jit_enter(cpu, host) };
+}
+
+/// For the AOT tests: the host code for the block at `pc`, translated now if it has none, as the dispatcher asks.
+#[cfg(test)]
+pub(crate) fn translate_for_tests(pc: u64) -> Option<u64> {
+    translate(pc)
+}
+
+/// For the AOT tests: a function (`fn()`, as a usize; 0 for none) the next translation runs once, after it has read where
+/// in the code cache its code will go and before it takes that space, so a test can make another allocation at that
+/// instant.
+#[cfg(test)]
+pub(crate) static BEFORE_CODE_ALLOC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn before_code_alloc() {
+    let f = BEFORE_CODE_ALLOC.swap(0, Ordering::SeqCst);
+    if f != 0 {
+        let f: fn() = unsafe { std::mem::transmute::<usize, fn()>(f) };
+        f();
+    }
 }

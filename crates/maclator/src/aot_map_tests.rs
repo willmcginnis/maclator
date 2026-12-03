@@ -331,6 +331,28 @@ fn load_in_child() {
     }
 }
 
+/// The race role: an image registered, its translation in the store and not loaded yet. A block its translation lacks (the
+/// image's second instruction) is translated, and while that translation has read where in the code cache its code will go
+/// and has not yet taken the space, the image's translation is loaded (copied into the code cache) on another thread. Then
+/// both blocks run.
+fn race_in_child() {
+    let report = std::path::PathBuf::from(std::env::var_os("MCL_MAP_REPORT").unwrap());
+    let tag: u8 = std::env::var("MCL_MAP_TAG").unwrap().parse().unwrap();
+    let at = u64::from_str_radix(&std::env::var("MCL_MAP_AT").unwrap(), 16).unwrap();
+    let (start, end, entries) = map_image(at, false);
+    register_main(&path_of(tag), [tag; 16], start, end, entries);
+    fn load_now() {
+        std::thread::spawn(ensure_loaded).join().unwrap();
+    }
+    crate::jit::BEFORE_CODE_ALLOC.store(load_now as fn() as usize, Ordering::SeqCst);
+    let jit = crate::jit::translate_for_tests(start + 4).expect("the second instruction's block is translated");
+    let hook_ran = crate::jit::BEFORE_CODE_ALLOC.load(Ordering::SeqCst) == 0;
+    let aot = crate::jit::lookup(start).expect("the translation was loaded");
+    let (x0_aot, pc_aot) = run_block(start, aot);
+    let (x0_jit, pc_jit) = run_block(start + 4, jit);
+    write_report(&report, &format!("hook_ran={}\nx0_aot={x0_aot}\npc_aot={pc_aot:#x}\nx0_jit={x0_jit}\npc_jit={pc_jit:#x}\n", hook_ran as u8));
+}
+
 type Report = HashMap<String, String>;
 
 fn parse(text: &str) -> Report {
@@ -412,9 +434,14 @@ impl MapRun {
 
     /// One load, to its end; it must succeed. Its report (and its stderr, as `stderr`).
     fn load(&self, tag: u8, at: u64, big: bool, env: &[(&str, &str)]) -> Report {
+        self.run_role("load", tag, at, big, env)
+    }
+
+    /// One run of the child in `role`, to its end; it must succeed. Its report (and its stderr, as `stderr`).
+    fn run_role(&self, role: &str, tag: u8, at: u64, big: bool, env: &[(&str, &str)]) -> Report {
         let rp = self.report_path();
-        let out = self.cmd("load", tag, at, big, env).env("MCL_MAP_REPORT", &rp).env("MACLATOR_NO_AOT_BUILD", "1").output().unwrap();
-        assert!(out.status.success(), "a load failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        let out = self.cmd(role, tag, at, big, env).env("MCL_MAP_REPORT", &rp).env("MACLATOR_NO_AOT_BUILD", "1").output().unwrap();
+        assert!(out.status.success(), "a {role} failed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
         let mut r = parse(&std::fs::read_to_string(&rp).unwrap_or_else(|e| panic!("no report ({e}): {}", String::from_utf8_lossy(&out.stderr))));
         r.insert("stderr".into(), String::from_utf8_lossy(&out.stderr).replace('\n', " | "));
         r
@@ -461,6 +488,10 @@ macro_rules! child_or {
             }
             Ok("load") => {
                 load_in_child();
+                return;
+            }
+            Ok("race") => {
+                race_in_child();
                 return;
             }
             _ => {}
@@ -813,4 +844,18 @@ fn a_translation_copied_after_code_ran_in_the_code_cache_loads() {
     assert_eq!(num(&r, "registered"), num(&r, "blocks"), "every block of the copy is registered: {r:?}");
     assert_eq!((num(&r, "x0"), get(&r, "pc")), (42, "0x55550000"), "the copied block runs: {r:?}");
     assert!(get(&r, "stderr").contains("ms, copied"), "its load line: {r:?}");
+}
+
+/// A translation copied into the code cache while another thread is translating a block (between reading where in the
+/// cache that block's code will go and taking the space) leaves both in the cache, each where it was put: the translated
+/// block and the copied one both run.
+#[test]
+fn a_translation_copied_while_a_block_is_translated_leaves_both_runnable() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_translation_copied_while_a_block_is_translated_leaves_both_runnable", "race");
+    run.build(17, SMALL_AT, false);
+    let r = run.run_role("race", 17, SMALL_AT, false, &[]);
+    assert_eq!(num(&r, "hook_ran"), 1, "control: the copy was made while the block was being translated: {r:?}");
+    assert_eq!((num(&r, "x0_aot"), get(&r, "pc_aot")), (42, "0x55550000"), "the copied block runs: {r:?}");
+    assert_eq!((num(&r, "x0_jit"), get(&r, "pc_jit")), (37, "0x55550000"), "the translated block runs: {r:?}");
 }
