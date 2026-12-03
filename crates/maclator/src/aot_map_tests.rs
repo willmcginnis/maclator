@@ -45,6 +45,15 @@ static DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64:
 static DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 static DUP2_ANSWERED_BEFORE_LOAD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
+/// The guest's system call `n` with `args`, made now on this thread: its answer (x0, or minus the errno).
+fn guest_call(n: u64, args: &[u64]) -> i64 {
+    let mut cpu = maclator_core::cpu::Cpu::new();
+    cpu.x[16] = n;
+    cpu.x[..args.len()].copy_from_slice(args);
+    crate::syscalls::handle_svc(&mut cpu);
+    if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }
+}
+
 /// (device, inode) of the file open at descriptor `fd`, None when it is not open.
 fn fd_identity(fd: i32) -> Option<(u64, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -60,7 +69,7 @@ fn path_identity(path: &std::path::Path) -> (u64, u64) {
 
 /// A guest thread, on a thread of its own, makes the guest's dup2 system call of `decoy` (opened now) onto the number of the
 /// descriptor this process has `path` open at, as a program redirecting a descriptor on one thread while another loads a
-/// library would. The load goes on once that call has answered, or after 500 ms.
+/// library would. The load goes on after 500 ms.
 fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     use std::os::unix::io::IntoRawFd;
     let want = path_identity(path);
@@ -68,18 +77,8 @@ fn dup2_after_checks(path: &std::path::Path, decoy: &std::path::Path) {
     let target = *fds.iter().find(|&&fd| fd_identity(fd) == Some(want)).expect("no descriptor of this process has the translation open");
     let source = std::fs::File::open(decoy).unwrap().into_raw_fd();
     DUP2_TARGET.store(target as i64, Ordering::SeqCst);
-    std::thread::spawn(move || {
-        let mut cpu = maclator_core::cpu::Cpu::new();
-        cpu.x[16] = 90; // dup2
-        cpu.x[0] = source as u64;
-        cpu.x[1] = target as u64;
-        crate::syscalls::handle_svc(&mut cpu);
-        DUP2_ANSWER.store(if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }, Ordering::SeqCst);
-    });
-    let until = Instant::now() + Duration::from_millis(500);
-    while DUP2_ANSWER.load(Ordering::SeqCst) == i64::MIN && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    std::thread::spawn(move || DUP2_ANSWER.store(guest_call(90, &[source as u64, target as u64]), Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(500));
     DUP2_ANSWERED_BEFORE_LOAD.store((DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN) as i64, Ordering::SeqCst);
 }
 
@@ -265,11 +264,34 @@ fn load_in_child() {
         let ret: extern "C" fn() = unsafe { std::mem::transmute::<u64, extern "C" fn()>(p) };
         ret();
     }
+    // MCL_MAP_SLOW_CLOSE: a guest close of a descriptor of its own, under way when the load begins, that takes 2 s between
+    // its check and its host call (syscalls::TEST_CLOSE_PAUSE_MS), as a close that blocks does.
+    let slow_close = std::env::var_os("MCL_MAP_SLOW_CLOSE").map(|_| {
+        use std::os::unix::io::IntoRawFd;
+        let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        crate::syscalls::TEST_CLOSE_PAUSE_MS.store(2000, Ordering::SeqCst);
+        let t = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            (guest_call(6, &[fd as u64]), t0.elapsed().as_millis())
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t
+    });
     let fp0 = footprint();
+    let t_load = Instant::now();
     ensure_loaded();
+    let load_ms = t_load.elapsed().as_millis();
     let fp1 = footprint();
     let registered = index.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count();
-    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\n");
+    let mut r = format!("blocks={n}\nregistered={registered}\ncode_len={code_len}\nfp0={fp0}\nfp1={fp1}\nload_ms={load_ms}\n");
+    if let Some(t) = slow_close {
+        let paused = crate::syscalls::TEST_CLOSE_PAUSING.load(Ordering::SeqCst);
+        let (answer, close_ms) = t.join().unwrap();
+        r += &format!("slow_close_paused={}\nclose_answer={answer}\nclose_ms={close_ms}\n", paused as u8);
+    }
     // MCL_MAP_DUP2_AFTER_CHECKS: the guest's dup2 made during the load, its answer (waited for, at most 10 s) and what is
     // at its target number afterwards.
     let target = DUP2_TARGET.load(Ordering::SeqCst);
@@ -459,7 +481,8 @@ impl MapRun {
             "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS",
             "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES", "MCL_TEST_BOOT", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS", "MCL_TEST_NO_MAP_PRECHECK",
             "MCL_ONCE_ROLE", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_TEST_MMAP_ERRNO", "MCL_MAP_DUP2_AFTER_CHECKS",
-            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS",
+            "MCL_MAP_RUN_IN_CACHE_FIRST", "MCL_MAP_PUBLISH_LOG", "MCL_TEST_SAVE_WAIT_MS", "MCL_MAP_SLOW_CLOSE",
+            "MCL_ONCE_DUP2_DURING_SAVE",
         ] {
             c.env_remove(k);
         }
@@ -883,6 +906,22 @@ fn a_guest_dup2_onto_a_translations_descriptor_waits_for_the_load() {
         assert_eq!(num(&r, "fd_after_is_decoy"), 1, "{what}: the guest's file is at that number afterwards: {r:?}");
         assert!(get(&r, "stderr").contains(&format!("ms, {what}")), "{what}: its load line: {r:?}");
     }
+}
+
+/// A guest close of a descriptor of its own that is slow (here 2 s between its check and its host call, as a close that
+/// blocks on a terminal's unread output would be) does not hold up a load that begins meanwhile: a close of a number that is
+/// open does not keep the engine's descriptor lock across its host call. The control: the close did take 2 s.
+#[test]
+fn a_slow_guest_close_does_not_hold_up_a_load() {
+    child_or!();
+    let run = MapRun::new("aot::map_tests::a_slow_guest_close_does_not_hold_up_a_load", "slowclose");
+    run.build(20, SMALL_AT, false);
+    let r = run.load(20, SMALL_AT, false, &[("MCL_MAP_SLOW_CLOSE", "1")]);
+    assert_eq!(num(&r, "slow_close_paused"), 1, "control: the close was under way when the load began: {r:?}");
+    assert!(num(&r, "close_ms") >= 2000, "control: the close took its 2 s: {r:?}");
+    assert_eq!(get(&r, "close_answer"), "0", "the close succeeded: {r:?}");
+    assert_eq!(num(&r, "registered"), num(&r, "blocks"), "the translation loaded: {r:?}");
+    assert!(num(&r, "load_ms") < 1000, "the load did not wait for the close: {r:?}");
 }
 
 /// A translation copied into the code cache right after code that has run there (so its first page holds that code) loads

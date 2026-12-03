@@ -199,16 +199,28 @@ fn bsd_svc(cpu: &mut Cpu, num: i32) {
 pub(crate) static FD_VPATHS: crate::forksync::FMutex<Option<std::collections::HashMap<i32, String>>> = crate::forksync::FMutex::new(None);
 
 /// The guest's close, close_nocancel and dup2, the calls that can close the file open at a number or put another file
-/// there, take this to read; the engine takes it to write while a descriptor of its own is open in the table it shares
-/// with the guest (`own_descriptor_section`). A guest thread's call on such a number then waits until the engine has
-/// closed its descriptor, so it can neither put another file under the engine's reads nor have its own file there closed
-/// by the engine. Every other call that makes a descriptor takes a free number. Natively the engine's descriptor is not
-/// there at all; the guest sees no other difference than the wait.
+/// there, take this to read; the engine takes it to write while it has the AOT store's files open in the table it shares
+/// with the guest (`own_descriptor_section`: a translation being loaded, the store read and written at a save). A guest
+/// thread's call on a number that is not open then waits until the engine has closed its own, so the engine's open cannot
+/// land on that number in between and lose its file to the guest's call; a call on a number that is open goes on at once
+/// (it is not a store file of the engine's: those are open only within the section). Every other call that makes a
+/// descriptor takes a free number. Natively the engine's descriptors are not there at all; the guest sees no other
+/// difference than the wait.
 pub(crate) static GUEST_DESCRIPTOR_CHANGES: crate::forksync::FRwLock<()> = crate::forksync::FRwLock::new(());
 
-/// Held while the engine has a descriptor of its own open in the guest's table (GUEST_DESCRIPTOR_CHANGES); dropped once the
-/// descriptor is closed. It must not be held at a fork (forksafe::hold_all takes it) or taken twice on one thread.
-pub(crate) fn own_descriptor_section() -> crate::forksync::FWriteGuard<'static, ()> {
+/// Tests: the next guest close or dup2 pauses this long (ms) after its check and before its host call, as one that blocks
+/// would, and says it is pausing.
+#[cfg(test)]
+pub(crate) static TEST_CLOSE_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static TEST_CLOSE_PAUSING: AtomicBool = AtomicBool::new(false);
+
+/// The write side of GUEST_DESCRIPTOR_CHANGES, held while the engine has store files open; what opens one asks for it.
+pub(crate) type OwnDescriptors = crate::forksync::FWriteGuard<'static, ()>;
+
+/// Held while the engine has descriptors of its own open in the guest's table (GUEST_DESCRIPTOR_CHANGES); dropped once they
+/// are closed. It must not be held at a fork (forksafe::hold_all takes it) or taken twice on one thread.
+pub(crate) fn own_descriptor_section() -> OwnDescriptors {
     GUEST_DESCRIPTOR_CHANGES.write().unwrap()
 }
 
@@ -2545,8 +2557,24 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             let fd = if n == 90 { args[1] } else { args[0] } as i32;
             let closes = n != 90 || args[0] as i32 != fd;
             let tokens = if closes { crate::workq::fd_closing(fd) } else { Vec::new() };
-            // Not while the engine reads through a descriptor of its own: the number may be that one's.
+            // Not while the engine has a store file open: the number may be that one's. A number open here is not one (they
+            // are open only within the engine's section), so the call need not keep the engine waiting: a close can block
+            // (a terminal's unread output), and a load or a fork would wait behind it.
             let changing = GUEST_DESCRIPTOR_CHANGES.read().unwrap();
+            let changing = if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                drop(changing);
+                None
+            } else {
+                Some(changing)
+            };
+            #[cfg(test)]
+            {
+                let ms = TEST_CLOSE_PAUSE_MS.swap(0, Ordering::SeqCst);
+                if ms > 0 {
+                    TEST_CLOSE_PAUSING.store(true, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
             let r = hostsys::unix(n, &args);
             drop(changing);
             if r.carry {

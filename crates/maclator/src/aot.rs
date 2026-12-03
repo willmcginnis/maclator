@@ -542,7 +542,8 @@ fn cache_layout(head: &[u8; 32], file_len: u64) -> Option<(usize, usize, usize)>
 /// A translation file at `path` that this engine would load for an image in [start, end): ours, in a directory of ours,
 /// this format's header with sizes that fit the file, and an index every entry of which is in the image. The open file,
 /// its index, and (blocks, code length, code offset). None: it would not be loaded.
-fn validated(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<Option<(std::fs::File, Vec<u8>, usize, usize, usize)>> {
+/// `_own`: the descriptor opened here is in the table the guest shares, so it is opened only in the engine's section.
+fn validated(_own: &crate::syscalls::OwnDescriptors, path: &std::path::Path, start: u64, end: u64) -> std::io::Result<Option<(std::fs::File, Vec<u8>, usize, usize, usize)>> {
     let mut f = std::fs::File::open(path)?;
     // The code is run as it is, so only a file of ours in a directory of ours, both writable by no one else.
     let uid = unsafe { libc::geteuid() };
@@ -585,7 +586,7 @@ fn load_file(path: &std::path::Path, start: u64, end: u64) -> std::io::Result<(u
     let own = crate::syscalls::own_descriptor_section();
     // Every check below is made on the file as opened here, and the code is mapped from this same descriptor, so what is
     // mapped is the file that was checked.
-    let Some((f, idx, n, code_len, code_off)) = validated(path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
+    let Some((f, idx, n, code_len, code_off)) = validated(&own, path, start, end)? else { return Ok((0, Loaded::Copied(NotMapped::Off))) };
     #[cfg(test)]
     map_tests::after_checks(path);
     let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
@@ -889,6 +890,12 @@ pub fn save_profile() {
     }
     let imgs = IMAGES.lock().unwrap().clone();
     let seen = SEEN.lock().unwrap().clone();
+    // The store's files are open from here to the fork, in the table the guest shares: the guest's close and dup2 on a
+    // number not open wait meanwhile (syscalls::own_descriptor_section), so none takes the number of a profile this save
+    // reads or writes, or has its file there closed by the save.
+    let own = crate::syscalls::own_descriptor_section();
+    #[cfg(test)]
+    once_tests::save_section_hook();
     let dir = cache_dir();
     if !owned_dir(&dir, unsafe { libc::geteuid() }) {
         return;
@@ -944,7 +951,7 @@ pub fn save_profile() {
     // own (a reader keeps the last page it found readable): the guest's other threads run on while this one saves.
     let read = crate::jit::guest_reader();
     rebuild.retain(|(img, _)| still_there(img, &read));
-    rebuild.retain(|(img, _)| wants_build(&dir, img, &me));
+    rebuild.retain(|(img, _)| wants_build(&own, &dir, img, &me));
     if rebuild.is_empty() {
         return;
     }
@@ -953,6 +960,8 @@ pub fn save_profile() {
         return;
     }
     let sync = std::env::var_os("MACLATOR_AOT_SYNC").is_some();
+    // Not held at the fork (forksafe::hold_all takes it); the builder takes it for its own reads of the store (claim).
+    drop(own);
     // Fork: the child still has the guest's memory mapped, so it can read
     // the code it needs to translate.
     let pid = if sync { 0 } else { crate::forksafe::fork() };
@@ -1337,17 +1346,17 @@ fn write_record(f: &std::fs::File, r: &BuildRecord) -> std::io::Result<()> {
 /// Whether the store holds a translation this engine would load for `img`: every check `load_file` makes before it
 /// copies the code (`validated`). Not a file of another engine's format, a torn or truncated one, one whose index is
 /// damaged, or one not ours alone.
-fn aot_loadable(img: &Image) -> bool {
-    validated(&file_for(img, "aot"), img.start, img.end).is_ok_and(|v| v.is_some())
+fn aot_loadable(own: &crate::syscalls::OwnDescriptors, img: &Image) -> bool {
+    validated(own, &file_for(img, "aot"), img.start, img.end).is_ok_and(|v| v.is_some())
 }
 
 /// Before forking: whether `img` is worth a builder (its record says it is due, and no builder holds it).
-fn wants_build(dir: &std::path::Path, img: &Image, me: &Asker) -> bool {
+fn wants_build(own: &crate::syscalls::OwnDescriptors, dir: &std::path::Path, img: &Image, me: &Asker) -> bool {
     let why = match open_store_file(&record_path(dir, img), false) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => "its build record is not a file of ours",
         Ok(f) if locked_elsewhere(&f) => "a builder holds it",
-        Ok(f) => match build_due(read_record(&f).as_ref(), me, img.start, aot_loadable(img)) {
+        Ok(f) => match build_due(read_record(&f).as_ref(), me, img.start, aot_loadable(own, img)) {
             Due::Yes { .. } => return true,
             Due::No(why) => why,
         },
@@ -1457,13 +1466,14 @@ struct Claim {
 
 /// Take `img`'s record and decide under its lock. None: another builder holds it, or it is not due.
 fn claim(dir: &std::path::Path, img: &Image, me: &Asker) -> Option<Claim> {
+    let own = crate::syscalls::own_descriptor_section();
     let f = open_store_file(&record_path(dir, img), true).ok()?;
     if !try_lock(&f) {
         trace_build(format_args!("{}: not building (a builder holds it)", img.name));
         return None;
     }
     let rec = read_record(&f);
-    match build_due(rec.as_ref(), me, img.start, aot_loadable(img)) {
+    match build_due(rec.as_ref(), me, img.start, aot_loadable(&own, img)) {
         Due::Yes { attempts } => Some(Claim { file: f, attempts }),
         Due::No(why) => {
             trace_build(format_args!("{}: not building ({why})", img.name));

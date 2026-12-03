@@ -61,6 +61,36 @@ pub(super) fn build_hook(img: &Image, what: &str) {
     }
 }
 
+/// The number save_section_hook aimed the guest's dup2 at (-1: not yet), the dup2's answer (the new number, or minus the
+/// errno; i64::MIN: none yet), and whether it had answered before the save went on.
+static SAVE_DUP2_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+static SAVE_DUP2_ANSWER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+static SAVE_DUP2_BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by save_profile once it holds the engine's descriptor section, before it opens the store's files: with
+/// MCL_ONCE_DUP2_DURING_SAVE set, a guest thread's dup2 (the guest's own system call) of /dev/null onto the number that is
+/// free now (the lowest, which the save's next open would take), given 300 ms to answer before the save goes on. Once.
+pub(super) fn save_section_hook() {
+    use std::os::unix::io::IntoRawFd;
+    if std::env::var_os("MCL_ONCE_DUP2_DURING_SAVE").is_none() || SAVE_DUP2_TARGET.load(Ordering::SeqCst) >= 0 {
+        return;
+    }
+    let source = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+    let free = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+    unsafe { libc::close(free) };
+    SAVE_DUP2_TARGET.store(free as i64, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 90; // dup2
+        cpu.x[0] = source as u64;
+        cpu.x[1] = free as u64;
+        crate::syscalls::handle_svc(&mut cpu);
+        SAVE_DUP2_ANSWER.store(if cpu.cf != 0 { -(cpu.x[0] as i64) } else { cpu.x[0] as i64 }, Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    SAVE_DUP2_BEFORE.store(SAVE_DUP2_ANSWER.load(Ordering::SeqCst) != i64::MIN, Ordering::SeqCst);
+}
+
 /// Called in the builder child right after the fork: a "forked" line, so a test can tell an exit that forked nothing.
 pub(super) fn fork_hook() {
     let Some(log) = std::env::var_os("MCL_TEST_BUILD_LOG") else { return };
@@ -329,6 +359,31 @@ fn exit_in_child() {
     }
     note_translated(start + 4 * (block % CODE_INSNS as u64));
     save_profile();
+    // MCL_ONCE_DUP2_DURING_SAVE (a report file): what became of the guest's dup2 made during the save (save_section_hook).
+    if let Ok(report) = std::env::var("MCL_ONCE_DUP2_DURING_SAVE") {
+        let until = Instant::now() + Duration::from_secs(10);
+        while SAVE_DUP2_ANSWER.load(Ordering::SeqCst) == i64::MIN && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let target = SAVE_DUP2_TARGET.load(Ordering::SeqCst);
+        let id = |fd: i32| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino))
+        };
+        use std::os::unix::fs::MetadataExt;
+        let null = std::fs::metadata("/dev/null").map(|m| (m.dev() as u64, m.ino())).ok();
+        let at_target = if target >= 0 { id(target as i32) } else { None };
+        std::fs::write(
+            report,
+            format!(
+                "target {target} answered-before {} answer {} null-at-target {}",
+                SAVE_DUP2_BEFORE.load(Ordering::SeqCst),
+                SAVE_DUP2_ANSWER.load(Ordering::SeqCst),
+                at_target.is_some() && at_target == null
+            ),
+        )
+        .unwrap();
+    }
     // MCL_ONCE_EXEC: not an exit but an exec, as execve saves the profile first: this binary again, for the test it
     // names, in its after-exec role (the kept re-launch execs the translator itself, as this does).
     if let Ok(test) = std::env::var("MCL_ONCE_EXEC") {
@@ -475,7 +530,7 @@ impl Run {
             "MCL_TEST_MMAP_ERRNO",
             "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE", "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD",
             "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT", "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL",
-            "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
+            "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT", "MCL_ONCE_DUP2_DURING_SAVE",
             "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
             "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
             "MCL_MAP_PUBLISH_LOG", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY", "MCL_MAP_WHY_OUT",
@@ -1033,4 +1088,19 @@ fn every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command() {
     let given: std::collections::BTreeSet<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
     let missing: Vec<&String> = names.iter().filter(|n| !given.contains(*n)).collect();
     assert!(missing.is_empty(), "settings an exit can read that its command neither sets nor clears: {missing:?}");
+}
+
+/// A guest thread's dup2 onto a number that is free while a save has the store's files open waits until the save has closed
+/// them (the save's next open would take that number, and lose its file to the guest's call), then takes effect.
+#[test]
+fn a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open", "savedup2");
+    let report = r.dir.join("save-dup2.txt");
+    r.exit(51, 0, &[("MCL_ONCE_DUP2_DURING_SAVE", report.to_str().unwrap()), ("MACLATOR_NO_AOT_BUILD", "1")]);
+    let text = std::fs::read_to_string(&report).unwrap();
+    let f: Vec<&str> = text.split(' ').collect();
+    assert!(f.len() == 8 && f[1].parse::<i64>().is_ok_and(|t| t >= 3), "control: the dup2 was aimed at a free number: {text}");
+    assert_eq!(f[3], "false", "the guest's dup2 waited while the save had the store open: {text}");
+    assert_eq!((f[5], f[7]), (f[1], "true"), "and then took effect, /dev/null at that number: {text}");
 }
