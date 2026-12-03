@@ -3617,6 +3617,136 @@ mod vm_map_16k_tests {
     }
 }
 
+/// mach_vm_allocate's arena: one large PROT_NONE reservation of this process, from which each ANYWHERE allocation of
+/// this task is placed (fixed, over its piece of the reservation) at the next 16 KiB boundary, so that dyld-loaded
+/// libraries land at the same addresses every run (persistent AOT cache). Its space only grows: a free gives none back.
+struct Arena {
+    base: u64,
+    size: u64,
+    next: std::sync::atomic::AtomicU64,
+}
+
+const ARENA_SIZE: u64 = 64 << 30;
+
+/// Where the arena is reserved: the first of these the host gives ARENA_SIZE bytes at.
+const ARENA_BASES: [u64; 5] = [0x40_0000_0000, 0x20_0000_0000, 0x10_0000_0000, 0x0c_0000_0000, 0x08_0000_0000];
+
+impl Arena {
+    /// The arena at the first of `bases` the host gives `size` bytes at, reserved; None if it gives none of them there.
+    fn reserve(bases: &[u64], size: u64) -> Option<Arena> {
+        for &cand in bases {
+            let p = unsafe {
+                libc::mmap(cand as *mut _, size as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0)
+            };
+            if p as u64 == cand {
+                return Some(Arena { base: cand, size, next: std::sync::atomic::AtomicU64::new(0) });
+            }
+            if p != libc::MAP_FAILED {
+                unsafe { libc::munmap(p, size as usize) };
+            }
+        }
+        None
+    }
+
+    /// mach_vm_allocate(target, *address, size, flags) with VM_FLAGS_ANYWHERE, `args` as the trap's: placed in the arena
+    /// (true: done, the guest's address word set to where) or not (false: the caller hands the call to the kernel as the
+    /// guest made it, with the address word as it was). Only an allocation for this task is placed. One for another task
+    /// is that task's: the arena is this process's reservation, so nothing is taken from it and the address word is not
+    /// written; placed FIXED | OVERWRITE at an arena address of the other task, it would replace whatever that task has
+    /// there. (xnu's allocate trap refuses a task that is not the caller's with MACH_SEND_INVALID_DEST, and libsyscall
+    /// then sends the request as a message, which reaches the kernel unchanged.)
+    fn allocate(&self, args: &[u64; 8], trace: bool) -> bool {
+        if args[0] as u32 != crate::guestmem::task() {
+            return false;
+        }
+        let sz = (args[2] + 0x3fff) & !0x3fff;
+        let off = self.next.fetch_add(sz, Ordering::SeqCst);
+        if off + sz > self.size {
+            return false;
+        }
+        let at = self.base + off;
+        let orig_hint = unsafe { *(args[1] as *const u64) };
+        unsafe { *(args[1] as *mut u64) = at };
+        let mut fixed = *args;
+        fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
+        let r = hostsys::mach(10, &fixed);
+        if r.rax == 0 {
+            return true;
+        }
+        if trace {
+            eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}", r.rax);
+        }
+        unsafe { *(args[1] as *mut u64) = orig_hint };
+        false
+    }
+}
+
+/// This process's arena, reserved at the first ANYWHERE allocation; None if the host gave no base.
+fn arena() -> Option<&'static Arena> {
+    static ARENA: crate::forksync::FOnceLock<Option<Arena>> = crate::forksync::FOnceLock::new();
+    ARENA.get_or_init(|| Arena::reserve(&ARENA_BASES, ARENA_SIZE)).as_ref()
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    extern "C" {
+        fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+        fn mach_port_insert_right(task: u32, name: u32, poly: u32, poly_poly: u32) -> i32;
+        fn mach_port_destroy(task: u32, name: u32) -> i32;
+    }
+
+    /// An arena over a reservation of `size` bytes of this process's own, 16 KiB aligned, wherever the host puts it (a
+    /// test arena, not this process's); with what to unmap afterwards.
+    fn test_arena(size: u64) -> (Arena, u64, usize) {
+        let len = (size + 0x4000) as usize;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED, "mmap");
+        let base = (p as u64 + 0x3fff) & !0x3fff;
+        (Arena { base, size, next: std::sync::atomic::AtomicU64::new(0) }, p as u64, len)
+    }
+
+    /// An ANYWHERE allocation the guest makes for another task is not placed in this process's arena: nothing is taken
+    /// from it, the guest's address word is not written, and through the trap the call reaches the kernel as the guest
+    /// made it (the kernel's answer is that of the same call made directly). The other task is a send right that names
+    /// no task of this process; to the arena any name but this task's is another task's, and xnu's trap refuses both
+    /// alike (MACH_SEND_INVALID_DEST). Before, the arena took 16 KiB for it and made the call FIXED | OVERWRITE at an
+    /// arena address of the other task. The control: an allocation for this task is placed, at the arena's base, and
+    /// the next one 16 KiB further.
+    #[test]
+    fn an_allocation_for_another_task_is_not_placed_in_this_processs_arena() {
+        let (a, p, len) = test_arena(16 << 20);
+        let me = crate::guestmem::task();
+        let mut other = 0u32;
+        assert_eq!(unsafe { mach_port_allocate(me, 1, &mut other) }, 0, "mach_port_allocate");
+        assert_eq!(unsafe { mach_port_insert_right(me, other, other, 20) }, 0, "mach_port_insert_right");
+        let mut word = 0x1234_5000u64;
+        let w = std::ptr::addr_of_mut!(word) as u64;
+        let placed = a.allocate(&[other as u64, w, 0x1000, 1, 0, 0, 0, 0], false);
+        let taken = a.next.load(Ordering::SeqCst);
+        assert!(!placed, "an allocation for another task was placed in this process's arena");
+        assert_eq!(taken, 0, "the arena gave space to another task's allocation");
+        assert_eq!(word, 0x1234_5000, "the guest's address word was changed");
+        let asked = [other as u64, w, 0x1000, 1, 0, 0, 0, 0];
+        let direct = hostsys::mach(10, &asked).rax;
+        let mut cpu = Cpu::new();
+        cpu.x[..4].copy_from_slice(&asked[..4]);
+        mach_trap(&mut cpu, 10);
+        assert_eq!(cpu.x[0], direct, "through the trap: the kernel's answer to the call as made");
+        assert_eq!(word, 0x1234_5000, "through the trap: the guest's address word was changed");
+        let placed_own = a.allocate(&[me as u64, w, 0x1000, 1, 0, 0, 0, 0], false);
+        let mut word2 = 0u64;
+        let placed_next = a.allocate(&[me as u64, std::ptr::addr_of_mut!(word2) as u64, 0x1000, 1, 0, 0, 0, 0], false);
+        unsafe {
+            mach_port_destroy(me, other);
+            libc::munmap(p as *mut libc::c_void, len);
+        }
+        assert!(placed_own && word == a.base, "control: this task's allocation was not placed at the arena's base ({word:#x}, base {:#x})", a.base);
+        assert!(placed_next && word2 == a.base + 0x4000, "control: the next one is not 16 KiB further ({word2:#x})");
+    }
+}
+
 fn mach_trap(cpu: &mut Cpu, n: u64) {
     let trace = TRACE.load(Ordering::Relaxed);
     match n {
@@ -3632,46 +3762,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     }
     let args = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7]];
     let args = if n == 15 { vm_map_args_16k(args) } else { args };
-    if n == 10 && args[3] & 1 != 0 && args[1] != 0 && args[2] != 0 {
-        // mach_vm_allocate(VM_FLAGS_ANYWHERE): place it from a deterministic arena so that
-        // dyld-loaded libraries land at the same addresses every run (persistent AOT cache).
-        // The arena is a large PROT_NONE reservation; allocations overwrite pieces of it.
-        const ARENA_SIZE: u64 = 64 << 30;
-        static ARENA: crate::forksync::FOnceLock<(u64, std::sync::atomic::AtomicU64)> = crate::forksync::FOnceLock::new();
-        let (base, next) = ARENA.get_or_init(|| {
-            for cand in [0x40_0000_0000u64, 0x20_0000_0000, 0x10_0000_0000, 0x0c_0000_0000, 0x08_0000_0000] {
-                let p = unsafe {
-                    libc::mmap(cand as *mut _, ARENA_SIZE as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0)
-                };
-                if p as u64 == cand {
-                    return (cand, std::sync::atomic::AtomicU64::new(0));
-                }
-                if p != libc::MAP_FAILED {
-                    unsafe { libc::munmap(p, ARENA_SIZE as usize) };
-                }
-            }
-            (0, std::sync::atomic::AtomicU64::new(0))
-        });
-        let sz = (args[2] + 0x3fff) & !0x3fff;
-        if *base != 0 {
-            let off = next.fetch_add(sz, Ordering::SeqCst);
-            if off + sz <= ARENA_SIZE {
-                let at = base + off;
-                let orig_hint = unsafe { *(args[1] as *const u64) };
-                unsafe { *(args[1] as *mut u64) = at };
-                let mut fixed = args;
-                fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
-                let r = hostsys::mach(n, &fixed);
-                if r.rax == 0 {
-                    cpu.x[0] = 0;
-                    return;
-                }
-                if trace {
-                    eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}", r.rax);
-                }
-                unsafe { *(args[1] as *mut u64) = orig_hint };
-            }
-        }
+    // mach_vm_allocate(VM_FLAGS_ANYWHERE): placed from the arena (Arena), if it is for this task.
+    if n == 10 && args[3] & 1 != 0 && args[1] != 0 && args[2] != 0 && arena().is_some_and(|a| a.allocate(&args, trace)) {
+        cpu.x[0] = 0;
+        return;
     }
     if n == 47 && crate::iokit::intercept(args[0], args[1], (args[2] >> 32) as u32, args[6] as u32) {
         if trace {
