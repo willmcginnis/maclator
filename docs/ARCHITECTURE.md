@@ -42,7 +42,8 @@ per translation format, so two formats in one store keep a translation each). Ea
 (kind, UUID, path) is built once per translation format, by one builder at a time per store: its record
 `<identity>.<format>.build` says built, failed (tried again by another engine), deferred (no space, descriptors
 or memory) or building (its builder died: built again, twice a boot at most), and a builder holds a lock on it while
-the image waits or builds (`aot-builder.lock`, `aot-queue-<n>.lock`); a later run's new blocks only go into the
+the image waits or builds (`aot-builder.lock`, `aot-queue-<n>.lock`; a builder that finds every place taken waits for
+one, so no request is dropped); a later run's new blocks only go into the
 profile. A translation found missing or unloadable, a deferred build and another engine's failure are tried again
 after an hour or in a later boot, so to force a rebuild remove the image's `.build` record with its `.aot`. Loaded by
 **copying into the JIT code cache** by default. With `--aot-map` (or `MACLATOR_AOT_MAP=1`) the code is instead

@@ -861,12 +861,14 @@ fn a_failed_build_is_not_retried_until_the_engine_changes() {
     assert!(tmps.is_empty(), "temporary files left: {tmps:?}");
 }
 
-/// A full queue drops the request: with a build running and every place in the queue taken, an exit builds nothing;
-/// once they are free, the next exit builds.
+/// A request that finds the queue full waits for a place: with a build running and every place in the queue taken, an exit
+/// forks a builder, which builds nothing while they stay taken and builds once they are free. Another exit of the same image
+/// meanwhile forks nothing: the waiting builder holds the image's record. (A request dropped for a full queue was built by
+/// no later exit of a program that runs once.)
 #[test]
-fn a_full_queue_drops_the_request() {
+fn a_request_made_while_the_queue_is_full_is_built_once_it_frees() {
     child_or!();
-    let r = Run::new("aot::once_tests::a_full_queue_drops_the_request", "full");
+    let r = Run::new("aot::once_tests::a_request_made_while_the_queue_is_full_is_built_once_it_frees", "full");
     // This test process holds the builder lock and every queue place, as a running builder and its waiters would.
     let hold = |name: &str| {
         use std::os::unix::fs::OpenOptionsExt;
@@ -880,13 +882,13 @@ fn a_full_queue_drops_the_request() {
     };
     let held: Vec<_> = ["aot-builder.lock", "aot-queue-0.lock", "aot-queue-1.lock"].iter().map(|n| hold(n)).collect();
     r.exit(71, 0, &[]);
-    assert!(!r.wait_for("start", 1, 3), "an exit built while the queue was full: {:?}", r.builds());
-    assert_eq!(r.count("forked"), 0, "the exit forked a builder for a full queue: {:?}", r.builds());
+    assert!(r.wait_for("forked", 1, 10), "the exit forked no builder for a full queue: {:?}", r.builds());
+    assert!(!r.wait_for("start", 1, 3), "a build began while the queue was full: {:?}", r.builds());
+    r.exit(71, 1, &[]);
+    assert!(!r.wait_for("forked", 2, 3), "another exit of the image forked a second builder while the first waited: {:?}", r.builds());
     drop(held);
-    // Dropped, not waiting: nothing builds once the queue is free.
-    assert!(!r.wait_for("start", 1, 2), "the request made while the queue was full built later: {:?}", r.builds());
-    r.exit(71, 1, &[("MACLATOR_AOT_SYNC", "1")]);
-    assert_eq!(r.count("end"), 1, "control: with the queue free the next exit builds: {:?}", r.builds());
+    assert!(r.wait_for("end", 1, 60), "the request made while the queue was full was not built within 60 s of a place freeing: {:?}", r.builds());
+    assert_eq!(r.count("start"), 1, "built once: {:?}", r.builds());
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.
@@ -1043,7 +1045,7 @@ fn an_exec_hands_the_new_program_nothing_of_the_store_and_asks_once() {
     child_or!();
     const NAME: &str = "aot::once_tests::an_exec_hands_the_new_program_nothing_of_the_store_and_asks_once";
     let r = Run::new(NAME, "exec");
-    // An earlier exit, so the store has a builder lock that the exiting program opens before its exec (queue_full).
+    // An earlier exit, so the store holds a builder lock, a queue's files and a record the exec'd program could be handed.
     r.exit(43, 0, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("end"), 1, "the earlier exit built its image: {:?}", r.builds());
     let report = r.dir.join("exec-report.txt");
