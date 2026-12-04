@@ -27,8 +27,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::forksync::FMutex;
 
 const MAGIC: &[u8; 8] = b"MCLAOT04";
-/// Bump when the translator's output changes.
-const TRANSLATOR_VERSION: u32 = 27;
+/// Bump when the translator's output or the store's layout changes. 28: a translation's file name carries its format, so
+/// a store of an earlier engine is not read (its translations are built again, under their new names, and its build
+/// records, which name the format, are not found).
+const TRANSLATOR_VERSION: u32 = 28;
 
 #[derive(Clone)]
 pub(crate) struct Image {
@@ -225,8 +227,30 @@ fn identity_prefix(key: &str) -> Option<&str> {
     }
 }
 
-/// Remove the `.aot` and `.profile` of entries in `dir` that share `keep_key`'s identity but name a different
-/// base, newest first, keeping `AOT_KEEP` entries in all (`keep_key` itself is always one of them and is never
+/// The key a file of the store's entries belongs to: `<key>.profile`, `<key>.<format>.aot` (a translation, one file per
+/// format: `file_for`), or `<key>.aot` (a translation an engine wrote before the format was in its name). None for any
+/// other file (a build record, a lock, a builder's temporary file). Keys carry no `.`.
+fn entry_key(name: &str) -> Option<&str> {
+    if let Some(key) = name.strip_suffix(".profile") {
+        return Some(key);
+    }
+    let stem = name.strip_suffix(".aot")?;
+    match stem.rsplit_once('.') {
+        Some((key, format)) if is_format_tag(format) => Some(key),
+        Some(_) => None,
+        None => Some(stem),
+    }
+}
+
+/// Whether `s` has the shape of a `format_tag`: `v<version>-<flags in hex>`.
+fn is_format_tag(s: &str) -> bool {
+    s.strip_prefix('v').and_then(|r| r.split_once('-')).is_some_and(|(v, f)| {
+        !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Remove the translations (of every format) and the `.profile` of entries in `dir` that share `keep_key`'s identity
+/// but name a different base, newest first, keeping `AOT_KEEP` entries in all (`keep_key` itself is always one of them and is never
 /// removed). Returns how many keys were retired. `site` names the caller, and appears in the line below so a log
 /// shows WHICH call site fired rather than only that retirement happened somewhere.
 ///
@@ -243,44 +267,43 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
         Ok(rd) => rd,
         Err(_) => return 0,
     };
-    let mut others: Vec<(std::time::SystemTime, String)> = Vec::new();
+    // Each key of the identity but keep_key: its newest file's time, and the names of its files.
+    let mut others: Vec<(std::time::SystemTime, String, Vec<String>)> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name();
         let name = match name.to_str() {
             Some(n) => n,
             None => continue,
         };
-        let stem = match name.strip_suffix(".aot") {
-            Some(s) => s,
-            None => match name.strip_suffix(".profile") {
-                Some(s) => s,
-                None => continue,
-            },
+        let key = match entry_key(name) {
+            Some(k) => k,
+            None => continue,
         };
-        if stem == keep_key || identity_prefix(stem) != Some(prefix) {
+        if key == keep_key || identity_prefix(key) != Some(prefix) {
             continue;
         }
         let t = ent
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        match others.iter_mut().find(|(_, s)| s == stem) {
-            // One key, two files: rank it by the newer of the pair.
+        match others.iter_mut().find(|(_, k, _)| k == key) {
+            // One key, several files: rank it by the newest of them.
             Some(slot) => {
                 if t > slot.0 {
                     slot.0 = t;
                 }
+                slot.2.push(name.to_string());
             }
-            None => others.push((t, stem.to_string())),
+            None => others.push((t, key.to_string(), vec![name.to_string()])),
         }
     }
     others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut retired = 0;
-    for (_, stem) in others.into_iter().skip(AOT_KEEP.saturating_sub(1)) {
+    for (_, _, names) in others.into_iter().skip(AOT_KEEP.saturating_sub(1)) {
         // A key counts as retired when a file of it was removed and none is left; a file already gone is not an error.
         let (mut removed, mut left) = (false, false);
-        for ext in ["aot", "profile"] {
-            let p = dir.join(format!("{stem}.{ext}"));
+        for name in names {
+            let p = dir.join(name);
             match std::fs::remove_file(&p) {
                 Ok(()) => removed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -463,7 +486,14 @@ pub fn flush_pending() {
     }
 }
 
+/// The file of `img`'s entry with extension `ext`. A translation's name carries its format (`format_tag`): two formats
+/// sharing a store (a process whose commpage is redirected, say, beside one whose commpage is in place) each keep a
+/// translation of the image, instead of each build making the other's file unloadable. The profile (guest addresses) is
+/// one for all formats.
 fn file_for(img: &Image, ext: &str) -> std::path::PathBuf {
+    if ext == "aot" {
+        return cache_dir().join(format!("{}.{}.aot", img.key, format_tag()));
+    }
     cache_dir().join(format!("{}.{}", img.key, ext))
 }
 
@@ -1063,8 +1093,9 @@ pub fn save_profile() {
 //    ended after AOT_BUILD_CPU_S of CPU (a build that loops) or AOT_BUILD_WALL_S of time (one that is stuck).
 // The locks are fcntl record locks on files of ours (0600, in the store's 0700 directory, never followed through a
 // symlink). Rosetta's oahd translates each binary once and keeps it; this keeps that rule in the store, which every
-// engine sharing it reads. An engine that predates the records ignores them, and is fought at most once an hour: an
-// image whose record says built and whose file another engine's format replaced is built again after the hour.
+// engine sharing it reads. Each format has a translation file of its own (`file_for`), as it has a record, so two formats
+// in one store (one process's commpage redirected, another's in place) do not replace each other's file. An engine that
+// predates the format in the name reads neither (TRANSLATOR_VERSION).
 
 /// Builders that may wait while one builds, per store.
 const AOT_QUEUE: usize = 2;
@@ -1211,9 +1242,8 @@ fn build_due(rec: Option<&BuildRecord>, me: &Asker, base: u64, loadable: bool) -
     let retry_due = later_boot || me.now >= r.time.saturating_add(AOT_RETRY_S);
     match r.state {
         // Its file is gone or cannot be loaded: the store was cleared, a run of the image at another base retired it
-        // (a profile written for that base retires the other bases' entries), another engine's format replaced it, or
-        // it was torn. Built again, but not at once: an image that alternates between two bases, or between two
-        // engines' formats, would otherwise be built again after every run of the other.
+        // (a profile written for that base retires the other bases' entries), or it was torn. Built again, but not at
+        // once: an image that alternates between two bases would otherwise be built again after every run of the other.
         BuildState::Built if r.base == base => {
             if loadable {
                 Due::No("built")
@@ -2172,7 +2202,7 @@ mod owner_tests {
             let img = Image { name: "t".into(), key: "tmp-left".into(), start, end, entries: vec![], loaded: false, cached: false, changed: false };
             let d = cache_dir();
             // The published file's name is taken by a directory, so the rename that would publish it fails.
-            std::fs::create_dir_all(d.join("tmp-left.aot").join("x")).unwrap();
+            std::fs::create_dir_all(file_for(&img, "aot").join("x")).unwrap();
             assert!(build(&img, &BTreeSet::from([start])).is_err(), "the rename onto a directory fails");
             let left: Vec<String> = std::fs::read_dir(&d)
                 .unwrap()
@@ -2434,6 +2464,50 @@ mod retire_tests {
         assert!(d.join(format!("{ident}.aot")).exists(), "a key with no base names no run and is not ours to retire");
         assert_eq!(retire_superseded(&d, ident, "test"), 0, "and such a key retires nothing");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A translation's name carries its format: an entry at another base is retired with every format's translation of
+    /// it and an older engine's unformatted one; the kept key keeps the translation of each format; a file whose name only
+    /// looks like an entry's is not touched.
+    #[test]
+    fn every_formats_translation_goes_with_its_key_and_the_kept_key_keeps_each() {
+        let d = tmpdir("formats");
+        let ident = "dsc-0123456789abcdef0123456789abcdef";
+        let (old, keep) = (format!("{ident}-500000000"), format!("{ident}-600000000"));
+        for k in [&old, &keep] {
+            for f in ["v28-9be", "v28-9bf"] {
+                std::fs::write(d.join(format!("{k}.{f}.aot")), [0u8; 16]).unwrap();
+            }
+            std::fs::write(d.join(format!("{k}.profile")), [0u8; 8]).unwrap();
+        }
+        std::fs::write(d.join(format!("{old}.aot")), [0u8; 16]).unwrap();
+        std::fs::write(d.join(format!("{old}.notaformat.aot")), [0u8; 16]).unwrap();
+        std::fs::write(d.join(format!("{old}.v28-9be.build")), b"x").unwrap();
+        assert_eq!(retire_superseded(&d, &keep, "test"), 1, "one key retired");
+        for f in ["v28-9be.aot", "v28-9bf.aot", "aot", "profile"] {
+            assert!(!d.join(format!("{old}.{f}")).exists(), "{old}.{f} was left");
+        }
+        for f in ["v28-9be.aot", "v28-9bf.aot", "profile"] {
+            assert!(d.join(format!("{keep}.{f}")).exists(), "the kept key lost {keep}.{f}");
+        }
+        assert!(d.join(format!("{old}.notaformat.aot")).exists(), "a name that is not an entry's was removed");
+        assert!(d.join(format!("{old}.v28-9be.build")).exists(), "a build record was removed");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Which entry a file name belongs to, in each layout, and what is no entry's.
+    #[test]
+    fn an_entrys_files_are_read_in_each_layout() {
+        assert_eq!(entry_key("k-1.v28-9be.aot"), Some("k-1"));
+        assert_eq!(entry_key("k-1.aot"), Some("k-1"));
+        assert_eq!(entry_key("k-1.profile"), Some("k-1"));
+        assert_eq!(entry_key("k-1.v28-.aot"), None);
+        assert_eq!(entry_key("k-1.v-9be.aot"), None);
+        assert_eq!(entry_key("k-1.w28-9be.aot"), None);
+        assert_eq!(entry_key("k-1.v28-9bg.aot"), None);
+        assert_eq!(entry_key("k-1.v2a-9be.aot"), None);
+        assert_eq!(entry_key("k-1.v28-9be.aot.77.tmp"), None);
+        assert_eq!(entry_key("k-1.v28-9be.build"), None);
     }
 
     /// Running it twice changes nothing the second time.

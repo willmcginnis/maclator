@@ -725,6 +725,30 @@ fn two_formats_sharing_a_store_build_once_each() {
     assert_eq!(r.count("start"), 2, "builds over six exits alternating between two formats, once each: {:?}", r.builds());
 }
 
+/// (1) Two formats sharing a store keep a translation each: once each has built the image, an exit of either loads its own
+/// translation, and a later boot builds neither again. (With one file for both, the second build made the first format's
+/// translation unloadable: its next exit ran without one and, after the hour or in a later boot, built it again, which
+/// in turn made the other's unloadable.)
+#[test]
+fn two_formats_sharing_a_store_keep_a_translation_each() {
+    child_or!();
+    let r = Run::new("aot::once_tests::two_formats_sharing_a_store_keep_a_translation_each", "fmtkeep");
+    let a: &[(&str, &str)] = &[("MACLATOR_AOT_SYNC", "1")];
+    let b: &[(&str, &str)] = &[("MACLATOR_AOT_SYNC", "1"), ("MACLATOR_JIT_OPERANDS", "0")];
+    r.exit(28, 0, a);
+    r.exit(28, 0, b);
+    assert_eq!(r.count("end"), 2, "control: each format built the image once: {:?}", r.builds());
+    for (which, env) in [("the first", a), ("the second", b)] {
+        let mut env = env.to_vec();
+        env.extend([("MCL_TEST_BOOT", "a-later-boot"), ("MACLATOR_STATS", "1")]);
+        let out = r.exit_cmd(28, 1, &env).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "an exit failed: {}: {err}", out.status);
+        assert!(err.contains("aot: loaded "), "an exit of {which} format, after both built, loaded no translation: {err}");
+    }
+    assert_eq!(r.count("start"), 2, "builds after each format's exit in a later boot: {:?}", r.builds());
+}
+
 /// (1) An image that alternates between two bases (its preferred one taken now and then) is built once, not again after
 /// every run at the other base: such a run's profile retires the translation at the first base.
 #[test]
@@ -779,7 +803,7 @@ fn a_builder_keeps_nothing_the_program_had_open() {
     assert_eq!(got, 0, "the program's lock is held by the builder it left (errno {})", std::io::Error::last_os_error());
 }
 
-/// (1) A translation found unloadable since it was built (torn, or another engine's format over it) is built again,
+/// (1) A translation found unloadable since it was built (torn by an unclean shutdown, say) is built again,
 /// but not at the next exit: after the hour, or in a later boot.
 #[test]
 fn an_unloadable_translation_is_built_again_later_not_at_once() {
@@ -787,7 +811,7 @@ fn an_unloadable_translation_is_built_again_later_not_at_once() {
     let r = Run::new("aot::once_tests::an_unloadable_translation_is_built_again_later_not_at_once", "torn");
     r.exit(34, 0, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("end"), 1, "the first exit builds: {:?}", r.builds());
-    std::fs::write(r.cache().join(format!("{}.aot", key_of(34))), b"MCLAOT04 torn by an unclean shutdown").unwrap();
+    std::fs::write(r.cache().join(format!("{}.{}.aot", key_of(34), format_tag())), b"MCLAOT04 torn by an unclean shutdown").unwrap();
     r.exit(34, 1, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("start"), 1, "an exit right after it found the file torn and built at once: {:?}", r.builds());
     r.exit(34, 2, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BOOT", "a-later-boot")]);
@@ -821,7 +845,7 @@ fn a_failed_build_is_not_retried_until_the_engine_changes() {
     child_or!();
     let r = Run::new("aot::once_tests::a_failed_build_is_not_retried_until_the_engine_changes", "fail");
     // The translation's own name is taken by a directory: every build of this image fails at its last step.
-    std::fs::create_dir_all(r.cache().join(format!("{}.aot", key_of(61))).join("x")).unwrap();
+    std::fs::create_dir_all(r.cache().join(format!("{}.{}.aot", key_of(61), format_tag())).join("x")).unwrap();
     let one = [("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_ENGINE_ID", "engine-one")];
     let two = [("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_ENGINE_ID", "engine-two")];
     // Engine two in a later boot: another engine retries a failure, once, but not within the hour of the first.
@@ -897,7 +921,7 @@ fn a_translation_with_a_damaged_index_is_built_again_later() {
     let r = Run::new("aot::once_tests::a_translation_with_a_damaged_index_is_built_again_later", "index");
     r.exit(36, 0, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("end"), 1, "the first exit builds: {:?}", r.builds());
-    let file = r.cache().join(format!("{}.aot", key_of(36)));
+    let file = r.cache().join(format!("{}.{}.aot", key_of(36), format_tag()));
     let mut bytes = std::fs::read(&file).unwrap();
     // The first index entry's pc (right after the 32-byte header), set outside the image.
     bytes[32..40].copy_from_slice(&1u64.to_le_bytes());
@@ -916,12 +940,12 @@ fn a_build_with_nothing_to_read_is_deferred_not_failed() {
     let r = Run::new("aot::once_tests::a_build_with_nothing_to_read_is_deferred_not_failed", "unread");
     r.exit(37, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_UNMAPPED", "1")]);
     assert_eq!(r.count("end"), 1, "the build ran and published nothing: {:?}", r.builds());
-    assert!(!r.cache().join(format!("{}.aot", key_of(37))).exists(), "nothing was published");
+    assert!(!r.cache().join(format!("{}.{}.aot", key_of(37), format_tag())).exists(), "nothing was published");
     r.exit(37, 1, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("start"), 1, "the next exit, in the same boot, built at once: {:?}", r.builds());
     r.exit(37, 2, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BOOT", "a-later-boot")]);
     assert_eq!(r.count("start"), 2, "an exit in a later boot, with the code mapped, builds it: {:?}", r.builds());
-    assert!(r.cache().join(format!("{}.aot", key_of(37))).exists(), "and publishes it");
+    assert!(r.cache().join(format!("{}.{}.aot", key_of(37), format_tag())).exists(), "and publishes it");
 }
 
 /// (1) A library unmapped and replaced by another at its addresses before the exit is not built: its translation would
@@ -932,9 +956,9 @@ fn a_library_replaced_at_its_addresses_is_not_built_under_its_name() {
     let r = Run::new("aot::once_tests::a_library_replaced_at_its_addresses_is_not_built_under_its_name", "lib");
     let key = |tag: u8| format!("lib-{}-{:x}", hex(&[tag; 16]), LIB_AT);
     r.exit(0, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_LIB", "38"), ("MCL_ONCE_REPLACE", "1")]);
-    assert!(!r.cache().join(format!("{}.aot", key(38))).exists(), "a translation was published under the replaced library's name: {:?}", r.builds());
+    assert!(!r.cache().join(format!("{}.{}.aot", key(38), format_tag())).exists(), "a translation was published under the replaced library's name: {:?}", r.builds());
     r.exit(0, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_LIB", "39")]);
-    assert!(r.cache().join(format!("{}.aot", key(39))).exists(), "control: a library still in place is built: {:?}", r.builds());
+    assert!(r.cache().join(format!("{}.{}.aot", key(39), format_tag())).exists(), "control: a library still in place is built: {:?}", r.builds());
 }
 
 /// (1) A library unloaded, and loaded again elsewhere before the exit, is built where it lives now: its stale first
@@ -945,8 +969,8 @@ fn a_live_copy_of_a_library_is_built_though_a_stale_one_came_first() {
     let r = Run::new("aot::once_tests::a_live_copy_of_a_library_is_built_though_a_stale_one_came_first", "relib");
     let key = |at: u64| format!("lib-{}-{:x}", hex(&[40u8; 16]), at);
     r.exit(0, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_LIB", "40"), ("MCL_ONCE_REPLACE", "1"), ("MCL_ONCE_LIB_AGAIN", "1")]);
-    assert!(r.cache().join(format!("{}.aot", key(LIB_AT_AGAIN))).exists(), "the live copy was not built: {:?}", r.builds());
-    assert!(!r.cache().join(format!("{}.aot", key(LIB_AT))).exists(), "and the stale one was not");
+    assert!(r.cache().join(format!("{}.{}.aot", key(LIB_AT_AGAIN), format_tag())).exists(), "the live copy was not built: {:?}", r.builds());
+    assert!(!r.cache().join(format!("{}.{}.aot", key(LIB_AT), format_tag())).exists(), "and the stale one was not");
 }
 
 /// (1) A library unloaded and loaded again elsewhere, and built there: at a later exit its stale first registration,
@@ -958,7 +982,7 @@ fn a_stale_registration_retires_no_live_copys_translation() {
     let key = |at: u64| format!("lib-{}-{:x}", hex(&[42u8; 16]), at);
     let env = [("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_LIB", "42"), ("MCL_ONCE_REPLACE", "1"), ("MCL_ONCE_LIB_AGAIN", "1")];
     r.exit(0, 0, &env);
-    let live = r.cache().join(format!("{}.aot", key(LIB_AT_AGAIN)));
+    let live = r.cache().join(format!("{}.{}.aot", key(LIB_AT_AGAIN), format_tag()));
     assert!(live.exists(), "control: the live copy was built: {:?}", r.builds());
     r.exit(0, 0, &env);
     assert!(live.exists(), "the live copy's translation was retired by the stale registration: {:?}", r.builds());
@@ -985,8 +1009,8 @@ fn an_exit_sweeps_a_dead_builders_file_before_it_gives_up_for_room() {
 fn room_is_asked_about_before_each_image() {
     child_or!();
     let r = Run::new("aot::once_tests::room_is_asked_about_before_each_image", "rooms");
-    let first = r.cache().join(format!("{}.aot", key_of(94)));
-    let second = r.cache().join(format!("{}.aot", image_key("main", &uuid(95), &path_of(95), CODE_AT_SLID)));
+    let first = r.cache().join(format!("{}.{}.aot", key_of(94), format_tag()));
+    let second = r.cache().join(format!("{}.{}.aot", image_key("main", &uuid(95), &path_of(95), CODE_AT_SLID), format_tag()));
     r.exit(94, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_ONCE_TAG2", "95"), ("MCL_TEST_NO_ROOM_IF", first.to_str().unwrap())]);
     assert!(first.exists(), "control: the first image was built: {:?}", r.builds());
     assert!(!second.exists(), "the second was built though the first took the room: {:?}", r.builds());
@@ -1143,7 +1167,7 @@ fn a_run_that_changed_its_code_builds_and_profiles_nothing_of_it() {
     let r = Run::new("aot::once_tests::a_run_that_changed_its_code_builds_and_profiles_nothing_of_it", "changed");
     r.exit(54, 0, &[("MACLATOR_AOT_SYNC", "1")]);
     assert_eq!(r.count("end"), 1, "control: the first run built: {:?}", r.builds());
-    let aot = r.cache().join(format!("{}.aot", key_of(54)));
+    let aot = r.cache().join(format!("{}.{}.aot", key_of(54), format_tag()));
     let profile = r.cache().join(format!("{}.profile", key_of(54)));
     let (aot_bytes, profile_bytes) = (std::fs::read(&aot).unwrap(), std::fs::read(&profile).unwrap());
     let mut records = 0;

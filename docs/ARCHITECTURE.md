@@ -37,7 +37,8 @@ library** (registered when dyld `mmap`s its executable `__TEXT` at file offset 0
 `lib-<uuid>-<base>`). Bases are deterministic because `mach_vm_allocate(ANYWHERE)` is served from
 a 64 GB arena (`syscalls.rs`, candidate bases tried in order). Every block that executes
 (cold-interpreted or JIT-translated) is recorded; on exit `save_profile()` forks a builder for an image
-with no translation the run could load, which writes `<key>.aot` (position-independent x86 + index). Each image
+with no translation the run could load, which writes `<key>.<format>.aot` (position-independent x86 + index; one file
+per translation format, so two formats in one store keep a translation each). Each image
 (kind, UUID, path) is built once per translation format, by one builder at a time per store: its record
 `<identity>.<format>.build` says built, failed (tried again by another engine), deferred (no space, descriptors
 or memory) or building (its builder died: built again, twice a boot at most), and a builder holds a lock on it while

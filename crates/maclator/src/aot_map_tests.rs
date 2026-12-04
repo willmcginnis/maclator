@@ -402,7 +402,7 @@ fn load_in_child() {
     if std::env::var_os("MCL_MAP_CHANGE_BEFORE_LOAD").is_some() {
         crate::jit::invalidate_range(start, end - start);
     }
-    let file = cache_dir().join(format!("{}.aot", key_of(tag, at)));
+    let file = cache_dir().join(format!("{}.{}.aot", key_of(tag, at), format_tag()));
     let (n, code_len, code_off, index) = file_layout(&file);
     // MCL_MAP_RUN_IN_CACHE_FIRST: code run in the code cache before the load, at its start, so a copy made next begins
     // in a page whose code has run.
@@ -532,7 +532,7 @@ fn load_in_child() {
     }
     if let Some((t, s, _, _)) = &second {
         let k2 = key_of(*t, *s);
-        r += &format!("registered2={}\n", file_layout(&cache_dir().join(format!("{k2}.aot"))).3.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count());
+        r += &format!("registered2={}\n", file_layout(&cache_dir().join(format!("{k2}.{}.aot", format_tag()))).3.iter().filter(|(pc, _)| crate::jit::lookup(*pc).is_some()).count());
         if let Some(h2) = crate::jit::lookup(*s) {
             r += &format!("region_file2={}\n", region(h2).map(|x| x.0).unwrap_or_else(|| "none".into()));
             let (x0, _) = run_block(*s, h2);
@@ -1150,7 +1150,7 @@ impl MapRun {
     }
 
     fn aot(&self, tag: u8, at: u64) -> std::path::PathBuf {
-        self.store().join(format!("{}.aot", key_of(tag, at)))
+        self.store().join(format!("{}.{}.aot", key_of(tag, at), format_tag()))
     }
 
     /// The command for one run of the child in `role`. Every setting a test's child can read is cleared first
