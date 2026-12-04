@@ -242,6 +242,15 @@ fn entry_key(name: &str) -> Option<&str> {
     }
 }
 
+/// Whether the translation file `name` (`<key>.<format>.aot` or `<key>.aot`) is of this TRANSLATOR_VERSION, whatever its
+/// flags: a translation of the current version with other flags is another format's, still read by its processes.
+fn is_this_versions(name: &str) -> bool {
+    let this = format!("v{TRANSLATOR_VERSION}");
+    name.strip_suffix(".aot")
+        .and_then(|stem| stem.rsplit_once('.'))
+        .is_some_and(|(_, format)| is_format_tag(format) && format.split_once('-').is_some_and(|(v, _)| v == this))
+}
+
 /// Whether `s` has the shape of a `format_tag`: `v<version>-<flags in hex>`.
 fn is_format_tag(s: &str) -> bool {
     s.strip_prefix('v').and_then(|r| r.split_once('-')).is_some_and(|(v, f)| {
@@ -269,6 +278,7 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
     };
     // Each key of the identity but keep_key: its newest file's time, and the names of its files.
     let mut others: Vec<(std::time::SystemTime, String, Vec<String>)> = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name();
         let name = match name.to_str() {
@@ -279,7 +289,15 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
             Some(k) => k,
             None => continue,
         };
-        if key == keep_key || identity_prefix(key) != Some(prefix) {
+        if key == keep_key {
+            // The kept key's translations of another version (an earlier engine's, or one before the format was in the
+            // name) are never read again by this engine, and nothing else retires them: the image keeps this base.
+            if name.ends_with(".aot") && !is_this_versions(name) {
+                stale.push(name.to_string());
+            }
+            continue;
+        }
+        if identity_prefix(key) != Some(prefix) {
             continue;
         }
         let t = ent
@@ -314,6 +332,18 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
             }
         }
         retired += (removed && !left) as usize;
+    }
+    let mut gone_stale = 0;
+    for name in stale {
+        let p = dir.join(name);
+        match std::fs::remove_file(&p) {
+            Ok(()) => gone_stale += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[maclator] aot: could not retire {}: {e}", p.display()),
+        }
+    }
+    if gone_stale > 0 {
+        eprintln!("[maclator] aot: retired {gone_stale} translation(s) of another version at {site} for {keep_key}");
     }
     // Say so, in the engine's own shape, and name the call site. Ungated, so a daemon emits it too -- but only
     // when something really went, so a run whose base did not move stays silent. One line per slid exec at most.
@@ -2353,8 +2383,13 @@ mod retire_tests {
         d
     }
 
+    /// The translation's file name of entry `stem`, in this engine's format.
+    fn aot_of(stem: &str) -> String {
+        format!("{stem}.{}.aot", format_tag())
+    }
+
     fn put(dir: &std::path::Path, stem: &str, bytes: usize) {
-        std::fs::write(dir.join(format!("{stem}.aot")), vec![0u8; bytes]).unwrap();
+        std::fs::write(dir.join(aot_of(stem)), vec![0u8; bytes]).unwrap();
         std::fs::write(dir.join(format!("{stem}.profile")), vec![0u8; 8]).unwrap();
     }
 
@@ -2450,11 +2485,11 @@ mod retire_tests {
         put(&d, &keep, 16);
         let gone = retire_superseded(&d, &keep, "test");
         assert_eq!(gone, 1, "exactly my own superseded entry should go");
-        assert!(d.join(format!("{keep}.aot")).exists(), "the entry in use must stay");
-        assert!(!d.join(format!("{mine}-500000000.aot")).exists(), "my superseded entry must go");
-        assert!(d.join(format!("{theirs}-500000000.aot")).exists(), "another image must be untouched");
-        assert!(d.join(format!("{theirs}-500004000.aot")).exists(), "including its own older base");
-        assert!(d.join(format!("{cache}-600000000.aot")).exists(), "and so must the shared cache's");
+        assert!(d.join(aot_of(&keep)).exists(), "the entry in use must stay");
+        assert!(!d.join(aot_of(&format!("{mine}-500000000"))).exists(), "my superseded entry must go");
+        assert!(d.join(aot_of(&format!("{theirs}-500000000"))).exists(), "another image must be untouched");
+        assert!(d.join(aot_of(&format!("{theirs}-500004000"))).exists(), "including its own older base");
+        assert!(d.join(aot_of(&format!("{cache}-600000000"))).exists(), "and so must the shared cache's");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -2485,24 +2520,32 @@ mod retire_tests {
         let d = tmpdir("formats");
         let ident = "dsc-0123456789abcdef0123456789abcdef";
         let (old, keep) = (format!("{ident}-500000000"), format!("{ident}-600000000"));
+        let (v, earlier) = (format!("v{TRANSLATOR_VERSION}"), format!("v{}", TRANSLATOR_VERSION - 1));
+        let (be, bf, was) = (format!("{v}-9be.aot"), format!("{v}-9bf.aot"), format!("{earlier}-9be.aot"));
         for k in [&old, &keep] {
-            for f in ["v28-9be", "v28-9bf"] {
-                std::fs::write(d.join(format!("{k}.{f}.aot")), [0u8; 16]).unwrap();
+            for f in [&be, &bf, &was] {
+                std::fs::write(d.join(format!("{k}.{f}")), [0u8; 16]).unwrap();
             }
+            std::fs::write(d.join(format!("{k}.aot")), [0u8; 16]).unwrap();
             std::fs::write(d.join(format!("{k}.profile")), [0u8; 8]).unwrap();
         }
-        std::fs::write(d.join(format!("{old}.aot")), [0u8; 16]).unwrap();
         std::fs::write(d.join(format!("{old}.notaformat.aot")), [0u8; 16]).unwrap();
-        std::fs::write(d.join(format!("{old}.v28-9be.build")), b"x").unwrap();
+        std::fs::write(d.join(format!("{keep}.notaformat.aot")), [0u8; 16]).unwrap();
+        std::fs::write(d.join(format!("{old}.{v}-9be.build")), b"x").unwrap();
         assert_eq!(retire_superseded(&d, &keep, "test"), 1, "one key retired");
-        for f in ["v28-9be.aot", "v28-9bf.aot", "aot", "profile"] {
+        for f in [be.as_str(), bf.as_str(), was.as_str(), "aot", "profile"] {
             assert!(!d.join(format!("{old}.{f}")).exists(), "{old}.{f} was left");
         }
-        for f in ["v28-9be.aot", "v28-9bf.aot", "profile"] {
+        for f in [be.as_str(), bf.as_str(), "profile"] {
             assert!(d.join(format!("{keep}.{f}")).exists(), "the kept key lost {keep}.{f}");
         }
+        // The kept key's translations of another version (and the one before the format was in the name) are retired.
+        for f in [was.as_str(), "aot"] {
+            assert!(!d.join(format!("{keep}.{f}")).exists(), "the kept key's {keep}.{f} of another version was left");
+        }
         assert!(d.join(format!("{old}.notaformat.aot")).exists(), "a name that is not an entry's was removed");
-        assert!(d.join(format!("{old}.v28-9be.build")).exists(), "a build record was removed");
+        assert!(d.join(format!("{keep}.notaformat.aot")).exists(), "a name of the kept key that is not a translation was removed");
+        assert!(d.join(format!("{old}.{v}-9be.build")).exists(), "a build record was removed");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -2580,7 +2623,7 @@ mod retire_tests {
             let d = std::path::PathBuf::from(std::env::var_os("MACLATOR_CACHE").unwrap());
             register_main("/bin/x", [3u8; 16], 0x5_0000_4000, 0x5_0000_8000, vec![0x5_0000_4000]);
             save_profile();
-            assert!(d.join(format!("{old}.aot")).exists() && d.join(format!("{old}.profile")).exists(), "the old entry is kept");
+            assert!(d.join(aot_of(&old)).exists() && d.join(format!("{old}.profile")).exists(), "the old entry is kept");
             std::fs::write(std::env::var_os("MCL_AOT_PROFILE").unwrap(), b"ran").unwrap();
             return;
         }
@@ -2609,7 +2652,7 @@ mod retire_tests {
         std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o700)).unwrap();
         put(&c, &old, 16);
         assert_eq!(run(&c).0, false, "control: a written profile retires the old entry, so the child's check fails");
-        assert!(c.join(format!("{new}.profile")).exists() && !c.join(format!("{old}.aot")).exists(), "control: retired");
+        assert!(c.join(format!("{new}.profile")).exists() && !c.join(aot_of(&old)).exists(), "control: retired");
         std::fs::remove_dir_all(&d).ok();
         std::fs::remove_dir_all(&c).ok();
     }
