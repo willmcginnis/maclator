@@ -870,17 +870,7 @@ fn a_request_made_while_the_queue_is_full_is_built_once_it_frees() {
     child_or!();
     let r = Run::new("aot::once_tests::a_request_made_while_the_queue_is_full_is_built_once_it_frees", "full");
     // This test process holds the builder lock and every queue place, as a running builder and its waiters would.
-    let hold = |name: &str| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(r.cache().join(name)).unwrap();
-        let mut l: libc::flock = unsafe { std::mem::zeroed() };
-        l.l_type = libc::F_WRLCK as libc::c_short;
-        l.l_whence = libc::SEEK_SET as libc::c_short;
-        use std::os::unix::io::AsRawFd;
-        assert_eq!(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &mut l) }, 0, "lock {name}");
-        f
-    };
-    let held: Vec<_> = ["aot-builder.lock", "aot-queue-0.lock", "aot-queue-1.lock"].iter().map(|n| hold(n)).collect();
+    let held = hold_locks(&r, &FULL_QUEUE);
     r.exit(71, 0, &[]);
     assert!(r.wait_for("forked", 1, 10), "the exit forked no builder for a full queue: {:?}", r.builds());
     assert!(!r.wait_for("start", 1, 3), "a build began while the queue was full: {:?}", r.builds());
@@ -889,6 +879,73 @@ fn a_request_made_while_the_queue_is_full_is_built_once_it_frees() {
     drop(held);
     assert!(r.wait_for("end", 1, 60), "the request made while the queue was full was not built within 60 s of a place freeing: {:?}", r.builds());
     assert_eq!(r.count("start"), 1, "built once: {:?}", r.builds());
+}
+
+/// The builder lock and both places in the queue.
+const FULL_QUEUE: [&str; 3] = ["aot-builder.lock", "aot-queue-0.lock", "aot-queue-1.lock"];
+
+/// A write lock on each of `names` in the run's store, held by this test process (as a running builder and its waiters
+/// would hold them) until the files returned are dropped.
+fn hold_locks(r: &Run, names: &[&str]) -> Vec<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    names
+        .iter()
+        .map(|name| {
+            let f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(r.cache().join(name)).unwrap();
+            let mut l: libc::flock = unsafe { std::mem::zeroed() };
+            l.l_type = libc::F_WRLCK as libc::c_short;
+            l.l_whence = libc::SEEK_SET as libc::c_short;
+            assert_eq!(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &mut l) }, 0, "lock {name}");
+            f
+        })
+        .collect()
+}
+
+/// With the queue full and every place waiting for it taken too, an exit forks nothing: the forked copies of exited
+/// programs waiting at once are bounded (AOT_WAIT_PLACES). The control: with one waiting place free, the next exit forks a
+/// builder, which waits there and builds once the queue frees.
+#[test]
+fn a_request_finding_every_waiting_place_taken_forks_nothing() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_request_finding_every_waiting_place_taken_forks_nothing", "waitcap");
+    let waiting: Vec<String> = (0..AOT_WAIT_PLACES).map(|i| format!("aot-wait-{i}.lock")).collect();
+    let mut held = hold_locks(&r, &FULL_QUEUE);
+    let mut held_waiting = hold_locks(&r, &waiting.iter().map(String::as_str).collect::<Vec<_>>());
+    r.exit(73, 0, &[]);
+    assert!(!r.wait_for("forked", 1, 3), "an exit forked a builder with every waiting place taken: {:?}", r.builds());
+    held_waiting.pop();
+    r.exit(73, 1, &[]);
+    assert!(r.wait_for("forked", 1, 10), "control: with a waiting place free the exit forked no builder: {:?}", r.builds());
+    assert!(!r.wait_for("start", 1, 2), "a build began while the queue was full: {:?}", r.builds());
+    held.clear();
+    assert!(r.wait_for("end", 1, 60), "the waiting builder did not build within 60 s of the queue freeing: {:?}", r.builds());
+    drop(held_waiting);
+}
+
+/// An exit that builds in its own process (MACLATOR_AOT_SYNC) does not wait for a place when the queue is full: it ends at
+/// once, having built nothing (a forked builder waits; an exit must not).
+#[test]
+fn an_in_process_build_does_not_wait_for_a_full_queue() {
+    child_or!();
+    let r = Run::new("aot::once_tests::an_in_process_build_does_not_wait_for_a_full_queue", "fullsync");
+    let held = hold_locks(&r, &FULL_QUEUE);
+    let mut c = r.exit_cmd(72, 0, &[("MACLATOR_AOT_SYNC", "1")]).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let st = loop {
+        if let Some(st) = c.try_wait().unwrap() {
+            break Some(st);
+        }
+        if Instant::now() >= until {
+            let _ = c.kill();
+            let _ = c.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(st.is_some_and(|s| s.success()), "the in-process exit did not end within 30 s of a full queue: {st:?}");
+    assert_eq!(r.count("start"), 0, "it built while the queue was full: {:?}", r.builds());
+    drop(held);
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.

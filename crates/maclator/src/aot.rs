@@ -1039,6 +1039,10 @@ pub fn save_profile() {
     if rebuild.is_empty() {
         return;
     }
+    if queue_full(&dir) {
+        trace_build(format_args!("not building: a builder is running, {AOT_QUEUE} are waiting and {AOT_WAIT_PLACES} wait for a place"));
+        return;
+    }
     let sync = std::env::var_os("MACLATOR_AOT_SYNC").is_some();
     // Not held at the fork (forksafe::hold_all takes it); the builder takes it for its own reads of the store (claim).
     #[cfg(test)]
@@ -1110,8 +1114,9 @@ pub fn save_profile() {
 //    translation found missing or unloadable and an image found at another base, each after an hour or in a later
 //    boot);
 //  * one builder at a time builds, per store: it holds `aot-builder.lock`. Up to AOT_QUEUE more wait their turn,
-//    each holding one `aot-queue-<n>.lock`; a builder that finds the queue full waits for a place (`wait_turn`), so a
-//    request is not dropped: a program that runs once in a boot asks once;
+//    each holding one `aot-queue-<n>.lock`; a builder that finds the queue full waits for a place (`wait_turn`), up to
+//    AOT_WAIT_PLACES of them, each holding one `aot-wait-<n>.lock` (a program that runs once in a boot asks once); a
+//    request that finds those taken too, or whose waits run out, is dropped (a later exit asks again);
 //  * a builder holds a write lock on each image record it took, while it waits and while it builds, so a second
 //    request for an image that is queued or being built is a no-op. The kernel drops a dead process's locks, so a
 //    builder that dies leaves no image held: its record says "building" with its lock free, which the next request
@@ -1126,7 +1131,10 @@ pub fn save_profile() {
 
 /// Builders that may wait while one builds, per store.
 const AOT_QUEUE: usize = 2;
-/// How long a waiting builder waits for its turn before it gives up (a later exit asks again).
+/// Builders that may wait for a place in the queue when every place is taken, per store (`wait_turn`).
+const AOT_WAIT_PLACES: usize = 8;
+/// How long a waiting builder waits for a place in the queue, and then again for its turn, before it gives up (a later
+/// exit asks again).
 const AOT_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 /// A builder that has used this much CPU is ended (SIGXCPU: a build that loops), and its images count one attempt each.
 /// CPU, not time: a builder at background priority on a busy machine may take long without being stuck.
@@ -1462,6 +1470,14 @@ fn wants_build(own: &crate::syscalls::OwnDescriptors, dir: &std::path::Path, img
     false
 }
 
+/// Before forking: whether a builder is building, every place in the queue is taken and every place waiting for one.
+fn queue_full(dir: &std::path::Path) -> bool {
+    let held = |name: &str| open_store_file(&dir.join(name), false).is_ok_and(|f| locked_elsewhere(&f));
+    held("aot-builder.lock")
+        && (0..AOT_QUEUE).all(|i| held(&format!("aot-queue-{i}.lock")))
+        && (0..AOT_WAIT_PLACES).all(|i| held(&format!("aot-wait-{i}.lock")))
+}
+
 /// Whether the store's volume has AOT_MIN_FREE free. When it cannot be read, yes: the build then fails or not on
 /// its own, and a failure for want of space is recorded as such.
 fn has_room(dir: &std::path::Path) -> bool {
@@ -1514,7 +1530,7 @@ unsafe fn become_background_builder() {
         files.rlim_cur = files.rlim_max.min(1024);
         libc::setrlimit(libc::RLIMIT_NOFILE, &files);
     }
-    libc::alarm(AOT_QUEUE_WAIT.as_secs() as libc::c_uint + AOT_BUILD_WALL_S);
+    libc::alarm(2 * AOT_QUEUE_WAIT.as_secs() as libc::c_uint + AOT_BUILD_WALL_S);
 }
 
 /// Close every descriptor above stdio but those in `keep`: those /dev/fd lists (the listing's own descriptor is closed
@@ -1581,32 +1597,46 @@ enum Turn {
 /// How often a builder that found every place in the queue taken looks for one again.
 const AOT_PLACE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Wait for this builder's turn: `aot-builder.lock`, at once, or from a place in the queue, all within `wait`. When every
-/// place is taken, a forked builder (`overflow`) waits for one rather than giving up: its program's exit may have been
-/// the image's only request this boot (a program that runs once), and a request dropped then was not built until a later
-/// boot. Such a builder holds its images' records while it waits, so another exit asking for them forks nothing: the
-/// builders waiting are at most one per image and format asked for. Rosetta's oahd likewise keeps every request until its
-/// translation is made. In-process builds (MACLATOR_AOT_SYNC) do not wait for a place: the exit would wait with them.
+/// Take a free one of `<prefix>-0.lock` .. `<prefix>-<n-1>.lock` in `dir`, if any is free.
+fn take_place(dir: &std::path::Path, prefix: &str, n: usize) -> Option<std::fs::File> {
+    (0..n).find_map(|i| open_store_file(&dir.join(format!("{prefix}-{i}.lock")), true).ok().filter(try_lock))
+}
+
+/// Wait for this builder's turn: `aot-builder.lock`, at once, or from a place in the queue for at most `wait`. When every
+/// place in the queue is taken, a forked builder (`overflow`) does not give up: it takes one of AOT_WAIT_PLACES places
+/// waiting for a place in the queue (`aot-wait-<n>.lock`), waits there for one for at most `wait`, and then waits in the
+/// queue for at most `wait` again. Its program's exit may have been the image's only request this boot (a program that
+/// runs once), and a request dropped then was not built until a later boot; Rosetta's oahd likewise keeps every request
+/// until its translation is made. The waiting places bound how many forked copies of exited programs wait at once, each
+/// holding its program's memory; with every one taken the request is dropped (and the exiting program forks nothing:
+/// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place: the exit would wait with them.
 fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -> Turn {
     let Ok(lock) = open_store_file(&dir.join("aot-builder.lock"), true) else { return Turn::Dropped("the builder lock is not a file of ours") };
     if try_lock(&lock) {
         return Turn::Mine(lock);
     }
-    let end = std::time::Instant::now() + wait;
-    let free_place = || (0..AOT_QUEUE).find_map(|i| open_store_file(&dir.join(format!("aot-queue-{i}.lock")), true).ok().filter(try_lock));
-    let place = loop {
-        if let Some(p) = free_place() {
-            break p;
+    let place = match take_place(dir, "aot-queue", AOT_QUEUE) {
+        Some(p) => p,
+        None if !overflow => return Turn::Dropped("the queue is full"),
+        None => {
+            let Some(waiting) = take_place(dir, "aot-wait", AOT_WAIT_PLACES) else {
+                return Turn::Dropped("the queue and every place waiting for it are full");
+            };
+            let end = std::time::Instant::now() + wait;
+            loop {
+                if let Some(p) = take_place(dir, "aot-queue", AOT_QUEUE) {
+                    drop(waiting);
+                    break p;
+                }
+                // The store removed (cleared) while this builder waited: nothing to build into.
+                if std::time::Instant::now() >= end || !dir.is_dir() {
+                    return Turn::Dropped("no place in the queue came");
+                }
+                std::thread::sleep(AOT_PLACE_POLL);
+            }
         }
-        if !overflow {
-            return Turn::Dropped("the queue is full");
-        }
-        // The store removed (cleared) while this builder waited: nothing to build into.
-        if std::time::Instant::now() >= end || !dir.is_dir() {
-            return Turn::Dropped("no place in the queue came");
-        }
-        std::thread::sleep(AOT_PLACE_POLL);
     };
+    let end = std::time::Instant::now() + wait;
     while std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if try_lock(&lock) {
