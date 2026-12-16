@@ -1136,6 +1136,15 @@ const AOT_WAIT_PLACES: usize = 8;
 /// How long a waiting builder waits for a place in the queue, and then again for its turn, before it gives up (a later
 /// exit asks again).
 const AOT_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// AOT_QUEUE_WAIT, or in tests the wait MCL_TEST_QUEUE_WAIT_MS gives, so a test sees a waiting builder give up.
+fn queue_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(ms) = std::env::var("MCL_TEST_QUEUE_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return std::time::Duration::from_millis(ms);
+    }
+    AOT_QUEUE_WAIT
+}
 /// A builder that has used this much CPU is ended (SIGXCPU: a build that loops), and its images count one attempt each.
 /// CPU, not time: a builder at background priority on a busy machine may take long without being stuck.
 const AOT_BUILD_CPU_S: u64 = 20 * 60;
@@ -1160,6 +1169,8 @@ enum BuildState {
     Building,
     /// Failed for a reason that passes: no space, no descriptors, no memory.
     Deferred,
+    /// Claimed, then given up before it began, its turn not come (`wait_turn`): as no record, due at once.
+    Dropped,
 }
 
 impl BuildState {
@@ -1169,6 +1180,7 @@ impl BuildState {
             BuildState::Failed => "failed",
             BuildState::Building => "building",
             BuildState::Deferred => "deferred",
+            BuildState::Dropped => "dropped",
         }
     }
     fn from_word(w: &str) -> Option<Self> {
@@ -1177,6 +1189,7 @@ impl BuildState {
             "failed" => BuildState::Failed,
             "building" => BuildState::Building,
             "deferred" => BuildState::Deferred,
+            "dropped" => BuildState::Dropped,
             _ => return None,
         })
     }
@@ -1200,6 +1213,8 @@ struct BuildRecord {
     pid: u32,
     /// Blocks in the profile it was built from.
     blocks: usize,
+    /// Why it was dropped (`Dropped` only; one word, spaces as dashes), else empty and not written.
+    why: String,
 }
 
 impl BuildRecord {
@@ -1215,6 +1230,7 @@ impl BuildRecord {
             self.pid,
             self.blocks
         );
+        let body = if self.why.is_empty() { body } else { format!("{body} why={}", self.why) };
         let sum = fnv(&[body.as_bytes()]);
         format!("{body} sum={sum}\n")
     }
@@ -1238,7 +1254,8 @@ impl BuildRecord {
         let time = next("time")?.parse().ok()?;
         let pid = next("pid")?.parse().ok()?;
         let blocks = next("blocks")?.parse().ok()?;
-        Some(BuildRecord { state, engine, base, boot, attempts, time, pid, blocks })
+        let why = next("why").unwrap_or_default();
+        Some(BuildRecord { state, engine, base, boot, attempts, time, pid, blocks, why })
     }
 }
 
@@ -1316,6 +1333,8 @@ fn build_due(rec: Option<&BuildRecord>, me: &Asker, base: u64, loadable: bool) -
                 Due::No("its build was deferred within the hour")
             }
         }
+        // A builder claimed it and gave up waiting for its turn: as no record, asked again at once.
+        BuildState::Dropped => Due::Yes { attempts: 0 },
         // Read with its lock free: the builder that wrote it is gone, killed or ended by its deadline, or by a reboot.
         // After AOT_MAX_ATTEMPTS in one boot it is left until a later boot or another engine: a builder that dies
         // because the machine is too busy may get through in another boot, and one that dies of the image itself
@@ -1565,10 +1584,12 @@ unsafe fn set_build_deadline() {
     libc::alarm(AOT_BUILD_WALL_S);
 }
 
-/// An image this builder holds: the open (and locked) record and the builds begun before.
+/// An image this builder holds: the open (and locked) record, the builds begun before, and whether the record was empty
+/// (made by this claim, or left empty by an earlier one).
 struct Claim {
     file: std::fs::File,
     attempts: u32,
+    empty: bool,
 }
 
 /// Take `img`'s record and decide under its lock. None: another builder holds it, or it is not due.
@@ -1581,7 +1602,7 @@ fn claim(dir: &std::path::Path, img: &Image, me: &Asker) -> Option<Claim> {
     }
     let rec = read_record(&f);
     match build_due(rec.as_ref(), me, img.start, aot_loadable(&own, img)) {
-        Due::Yes { attempts } => Some(Claim { file: f, attempts }),
+        Due::Yes { attempts } => Some(Claim { empty: f.metadata().is_ok_and(|m| m.len() == 0), file: f, attempts }),
         Due::No(why) => {
             trace_build(format_args!("{}: not building ({why})", img.name));
             None
@@ -1611,7 +1632,13 @@ fn take_place(dir: &std::path::Path, prefix: &str, n: usize) -> Option<std::fs::
 /// holding its program's memory; with every one taken the request is dropped (and the exiting program forks nothing:
 /// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place: the exit would wait with them.
 fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -> Turn {
-    let Ok(lock) = open_store_file(&dir.join("aot-builder.lock"), true) else { return Turn::Dropped("the builder lock is not a file of ours") };
+    let lock = match open_store_file(&dir.join("aot-builder.lock"), true) {
+        Ok(lock) => lock,
+        // Only open_store_file's own refusal says the file is not ours alone; any other failure (no descriptor free, say)
+        // is the open's, and a dropped request's record says which.
+        Err(e) if e.raw_os_error().is_none() => return Turn::Dropped("the builder lock is not a file of ours"),
+        Err(_) => return Turn::Dropped("the builder lock could not be opened"),
+    };
     if try_lock(&lock) {
         return Turn::Mine(lock);
     }
@@ -1704,10 +1731,30 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
     if claims.is_empty() {
         return None;
     }
-    let lock = match wait_turn(dir, AOT_QUEUE_WAIT, !sync) {
+    let lock = match wait_turn(dir, queue_wait(), !sync) {
         Turn::Mine(lock) => lock,
         Turn::Dropped(why) => {
             trace_build(format_args!("not building ({why})"));
+            // A forked builder's empty record (this claim made it, or an earlier one left it) is not left empty: it says the
+            // request was dropped and why, and reads as no record (asked again at the next exit). Any other is left as it
+            // was: one that read as a record says what it said, and one this engine cannot read (torn, or a newer engine's)
+            // is not ours to replace unbuilt. An in-process build (MACLATOR_AOT_SYNC, a test and development mode) writes
+            // nothing here: its claims' descriptors are open in the table the guest shares, outside own_descriptor_section,
+            // so a number may have been given another file while it waited.
+            for (c, img, prof) in claims.iter().filter(|(c, ..)| c.empty && !sync) {
+                let r = BuildRecord {
+                    state: BuildState::Dropped,
+                    engine: me.engine.clone(),
+                    base: img.start,
+                    boot: me.boot.clone(),
+                    attempts: c.attempts,
+                    time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+                    pid: std::process::id(),
+                    blocks: prof.len(),
+                    why: why.replace(' ', "-"),
+                };
+                let _ = write_record(&c.file, &r);
+            }
             return None;
         }
     };
@@ -1727,6 +1774,7 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
             time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             pid: std::process::id(),
             blocks: prof.len(),
+            why: String::new(),
         };
         // Asked again for each image: the one before may have taken the room.
         if !has_room(dir) {
@@ -2930,7 +2978,7 @@ mod build_record_tests {
     use super::*;
 
     fn rec(state: BuildState) -> BuildRecord {
-        BuildRecord { state, engine: "e1".into(), base: 0x5_0000_0000, boot: "B1".into(), attempts: 1, time: 1000, pid: 7, blocks: 3 }
+        BuildRecord { state, engine: "e1".into(), base: 0x5_0000_0000, boot: "B1".into(), attempts: 1, time: 1000, pid: 7, blocks: 3, why: String::new() }
     }
 
     fn me() -> Asker {
@@ -3022,6 +3070,22 @@ mod build_record_tests {
         }
         assert!(!is_transient(&std::io::Error::other("no errno")));
         assert_eq!(BuildRecord::parse(rec(BuildState::Deferred).line().as_bytes()).map(|r| r.state), Some(BuildState::Deferred));
+    }
+
+    /// A request dropped before its build began is recorded with why, reads back as written, and is due at once (as no
+    /// record); every other state's line is as it was, with no reason in it.
+    #[test]
+    fn a_dropped_request_reads_back_with_its_reason_and_is_due_at_once() {
+        let d = BuildRecord { attempts: 0, why: "its-turn-did-not-come".into(), ..rec(BuildState::Dropped) };
+        let line = d.line();
+        assert!(line.starts_with("state=dropped ") && line.contains(" why=its-turn-did-not-come sum="), "{line:?}");
+        assert_eq!(BuildRecord::parse(line.as_bytes()), Some(d.clone()));
+        for loadable in [false, true] {
+            assert_eq!(build_due(Some(&d), &me(), d.base, loadable), Due::Yes { attempts: 0 }, "loadable {loadable}");
+        }
+        for s in [BuildState::Built, BuildState::Failed, BuildState::Building, BuildState::Deferred] {
+            assert!(!rec(s).line().contains(" why="), "{:?}", rec(s).line());
+        }
     }
 
     #[test]

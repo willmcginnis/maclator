@@ -18,7 +18,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MACLATOR_AOT_MAP",
     "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES",
     "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
-    "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO",
+    "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS",
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
@@ -946,6 +946,67 @@ fn an_in_process_build_does_not_wait_for_a_full_queue() {
     assert!(st.is_some_and(|s| s.success()), "the in-process exit did not end within 30 s of a full queue: {st:?}");
     assert_eq!(r.count("start"), 0, "it built while the queue was full: {:?}", r.builds());
     drop(held);
+}
+
+/// A builder that gives up because its turn did not come (the builder lock held past its wait in the queue, here the 1 s
+/// MCL_TEST_QUEUE_WAIT_MS gives) leaves the image's record saying so, not empty: "dropped" and why, which reads as no
+/// record (build_due: due at once), as an empty one did. (An empty record said nothing, and looked like a
+/// builder that died between its claim and its first write.) A record that read as one before the claim (here a build
+/// deferred long ago, so due) is left as it was by such a drop. The control: with the builder lock free, the next exit
+/// after a dropped record builds the image and its record says built.
+#[test]
+fn a_request_whose_turn_did_not_come_leaves_its_record_saying_so() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_request_whose_turn_did_not_come_leaves_its_record_saying_so", "dropped");
+    let record = || -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<_> = std::fs::read_dir(r.cache())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".build"))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap_or_default()))
+            .collect();
+        v.sort();
+        v
+    };
+    let held = hold_locks(&r, &["aot-builder.lock"]);
+    r.exit(74, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "1000")]);
+    assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
+    let pid = r.builds().iter().find(|b| b.0 == "forked").map(|b| b.1).unwrap();
+    assert!(gone(pid, 30), "the builder did not give up within 30 s of its 1 s wait");
+    assert_eq!(r.count("start"), 0, "control: nothing was built while the builder lock was held: {:?}", r.builds());
+    let recs = record();
+    assert_eq!(recs.len(), 1, "the image's one record: {recs:?}");
+    let text = String::from_utf8_lossy(&recs[0].1).into_owned();
+    assert!(!recs[0].1.is_empty(), "the dropped request left its record empty");
+    assert!(text.starts_with("state=dropped ") && text.contains(" why=its-turn-did-not-come "), "the record after the drop: {text:?}");
+    let parsed = BuildRecord::parse(&recs[0].1);
+    assert!(parsed.as_ref().is_some_and(|r| r.state == BuildState::Dropped && r.why == "its-turn-did-not-come"), "it reads back as dropped, with why: {text:?}");
+    let me = Asker { engine: "another".into(), boot: String::new(), now: 0 };
+    assert_eq!(build_due(parsed.as_ref(), &me, 0, false), Due::Yes { attempts: 0 }, "it reads as due at once: {text:?}");
+    let dropped = recs[0].1.clone();
+    // A record that reads as one, and due (deferred long ago), is claimed and then dropped the same way: it stays as it was.
+    let body = "state=deferred engine=another base=0 boot= attempts=0 time=0 pid=1 blocks=1";
+    let deferred = format!("{body} sum={}\n", fnv(&[body.as_bytes()]));
+    std::fs::write(r.cache().join(&recs[0].0), &deferred).unwrap();
+    r.exit(74, 1, &[("MCL_TEST_QUEUE_WAIT_MS", "1000")]);
+    assert!(r.wait_for("forked", 2, 10), "the exit after the deferred record forked no builder: {:?}", r.builds());
+    let pid = r.builds().iter().filter(|b| b.0 == "forked").nth(1).map(|b| b.1).unwrap();
+    assert!(gone(pid, 30), "the second builder did not give up within 30 s of its 1 s wait");
+    assert_eq!(r.count("start"), 0, "control: nothing was built while the builder lock was held: {:?}", r.builds());
+    let again = record();
+    assert_eq!(again.len(), 1, "the image's one record: {again:?}");
+    assert_eq!(String::from_utf8_lossy(&again[0].1), deferred, "a record that read as one was changed by the drop");
+    // The control, from the dropped record: with the builder lock free, the next exit asks for the build and it is made.
+    std::fs::write(r.cache().join(&recs[0].0), &dropped).unwrap();
+    drop(held);
+    r.exit(74, 2, &[]);
+    assert!(r.wait_for("end", 1, 60), "control: with the builder lock free the next exit did not build within 60 s: {:?}", r.builds());
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && !record().first().is_some_and(|(_, b)| b.starts_with(b"state=built ")) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let recs = record();
+    assert!(recs.len() == 1 && recs[0].1.starts_with(b"state=built "), "control: the record says built after the build: {recs:?}");
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.
