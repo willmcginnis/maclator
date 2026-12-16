@@ -103,7 +103,10 @@ fn not_regular() -> io::Error {
 
 /// open_program's open, after its look: without waiting, and without taking a terminal as the controlling one (a file
 /// replaced by a terminal since the look reaches this open, and an open of a terminal by a session leader that has none
-/// would make it the process's); kept only if it is a regular file, then in blocking mode.
+/// would make it the process's); kept only if it is a regular file, then in blocking mode in a process that is not
+/// sandboxed. A sandbox may refuse reading and changing a file's flags, and the kernel logs each refusal (sandboxd's own
+/// profile, applied at its exec, refuses both, and the program it runs never asks): a sandboxed process keeps the file in
+/// non-blocking mode, which reads a regular file as blocking mode does. A refusal is never an error.
 fn open_if_regular(path: &str) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -111,11 +114,21 @@ fn open_if_regular(path: &str) -> io::Result<File> {
     if !f.metadata()?.is_file() {
         return Err(not_regular());
     }
-    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+    if !crate::sandboxcheck::sandboxed() {
+        let flags = file_flags(&f);
+        if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+            let _ = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
     }
     Ok(f)
+}
+
+/// F_GETFL of `f`. Counted in tests: a sandboxed process must not ask (its sandbox may refuse, and the kernel logs it).
+fn file_flags(f: &File) -> libc::c_int {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(test)]
+    tests::FLAG_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) }
 }
 
 pub fn arm64_only(path: &str) -> bool {
@@ -140,6 +153,9 @@ pub(crate) fn pty_name(master: i32) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// How many times open_if_regular read a file's flags (file_flags), in this process.
+    pub(super) static FLAG_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn fat(wide: bool, be: bool, cpus: &[u32]) -> Vec<u8> {
         let stride = if wide { 32 } else { 20 };
@@ -265,6 +281,96 @@ mod tests {
         let got: Vec<_> = rows.iter().map(|(_, g)| *g).collect();
         assert_eq!(got, want, "directory, FIFO, /dev/null, missing (None: no answer within 10 s): {rows:?}");
         assert!(writer_waits, "the FIFO's writer still waits: the probe did not open it");
+    }
+
+    /// Under a sandbox that refuses reading and changing a file's flags (F_GETFL and F_SETFL, as sandboxd's, applied at its
+    /// exec, does), only changing them, or neither, a program is still opened: the open keeps the regular file, which reads
+    /// all its bytes, in non-blocking mode (a sandboxed process does not ask to change the flags, so the kernel logs no
+    /// refusal); the probe's open of an arm64 program and the loader's of dyld answer as they do unsandboxed. Each in a
+    /// child of its own, as a sandbox cannot be taken away. The controls: in each child the profile is in force (a raw
+    /// call of a refused command fails with EPERM, one allowed does not, and F_GETFD, which the engine also uses, is
+    /// allowed); unsandboxed, the loader opens the same dyld (and the test above: the file is then in blocking mode).
+    #[test]
+    fn a_program_is_opened_under_a_sandbox_that_refuses_its_file_flags() {
+        use crate::sandboxcheck::tests::{apply, in_child};
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+        let d = std::env::temp_dir().join(format!("mcl-slices-sbx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (file, arm) = (d.join("file"), d.join("arm64"));
+        // More than one read's worth, so the whole file is read in whatever mode the open left it.
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &body).unwrap();
+        std::fs::write(&arm, fat(false, true, &[CPU_TYPE_ARM64])).unwrap();
+        let dyld = "/usr/lib/dyld";
+        assert!(crate::macho::MachO::open_arm64(dyld, true).is_ok(), "control: unsandboxed, the loader opens {dyld}");
+        let reads = FLAG_READS.load(std::sync::atomic::Ordering::Relaxed);
+        drop(open_program(file.to_str().unwrap()).unwrap());
+        assert!(FLAG_READS.load(std::sync::atomic::Ordering::Relaxed) > reads, "control: unsandboxed, the open reads the file's flags");
+        let (file_s, arm_s) = (file.to_str().unwrap(), arm.to_str().unwrap());
+        let mut codes = Vec::new();
+        // (profile's refused commands, F_GETFL refused, F_SETFL refused); the last refuses nothing of fcntl (a sandbox that
+        // denies only a file nobody opens).
+        let cases = [("F_GETFL F_SETFL", true, true), ("F_SETFL", false, true), ("", false, false)];
+        for (refused, getfl_refused, setfl_refused) in cases {
+            let code = in_child(|| {
+                let deny = if refused.is_empty() {
+                    "(deny file-read-data (literal \"/nonexistent-mcl-slices\"))".to_string()
+                } else {
+                    format!("(deny system-fcntl (fcntl-command {refused}))")
+                };
+                if !apply(&format!("(version 1)(allow default){deny}")) {
+                    return 20;
+                }
+                let Ok(raw) = std::fs::File::open(file_s) else { return 21 };
+                let fd = raw.as_raw_fd();
+                let eperm = |r: libc::c_int| r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if eperm(flags) != getfl_refused || (!getfl_refused && flags < 0) {
+                    return 22;
+                }
+                if eperm(unsafe { libc::fcntl(fd, libc::F_SETFL, 0) }) != setfl_refused {
+                    return 23;
+                }
+                if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                    return 24;
+                }
+                let reads = FLAG_READS.load(std::sync::atomic::Ordering::Relaxed);
+                let Ok(mut f) = open_program(file_s) else { return 3 };
+                if FLAG_READS.load(std::sync::atomic::Ordering::Relaxed) != reads {
+                    return 8;
+                }
+                // Where F_GETFL is allowed: the file was left in non-blocking mode (a sandboxed process does not ask to
+                // change its flags, so no refusal is logged).
+                let left = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+                if !getfl_refused && (left < 0 || left & libc::O_NONBLOCK == 0) {
+                    return 7;
+                }
+                let mut all = Vec::new();
+                if f.read_to_end(&mut all).is_err() || all != body {
+                    return 4;
+                }
+                if !arm64_only(arm_s) {
+                    return 5;
+                }
+                if crate::macho::MachO::open_arm64(dyld, true).is_err() {
+                    return 6;
+                }
+                0
+            });
+            codes.push((refused, code));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            codes,
+            [("F_GETFL F_SETFL", 0), ("F_SETFL", 0), ("", 0)],
+            "per profile (\"\": no fcntl command refused): 20 the sandbox was not applied, 21 the file did not open, 22 \
+             F_GETFL was not refused, or not allowed, as the profile says, 23 F_SETFL likewise (EPERM), 24 F_GETFD was \
+             refused (the profile is not the one meant), 3 open_program refused the regular file, 8 the sandboxed process \
+             asked for the file's flags, 7 it changed them, 4 it did not read all its bytes, 5 the probe did not see the arm64 program, 6 the \
+             loader could not open {dyld}"
+        );
     }
 
     /// A terminal that reaches open_program's open (a file replaced by one between the look and the open) does not
