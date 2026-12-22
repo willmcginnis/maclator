@@ -4047,6 +4047,7 @@ mod arena_tests {
         let b = a.base;
         assert_eq!(free(me, b, 0x1000), (b, 0x4000), "control: one page's worth");
         assert_eq!(free(me, b + 0x4000, 0x1000), (b + 0x4000, 0x4000), "control: the last one handed out");
+        assert_eq!(free(me, b + 0x5000, 0x1000), (b + 0x4000, 0x4000), "from inside the last one");
         for (at, size) in [(b, 0x9000), (b + 0x8000, 0x1000), (b + 0xc000, 0x1000), (b - 0x1000, 0x1000), (b, 0), (b, u64::MAX)] {
             assert_eq!(free(me, at, size), (at, size), "{at:#x}+{size:#x}");
         }
@@ -4090,15 +4091,17 @@ fn whole_pages_of(arena: &Arena, mut a: [u64; 8]) -> [u64; 8] {
     a
 }
 
-/// Tests: what the host is taken to answer on this thread, in place of being asked (mach_trap).
+/// Tests: what the host is taken to answer on this thread, in place of being asked (mach_trap): to a mach_msg2 with exactly
+/// these arguments the answer beside them, to any other trap 0.
 #[cfg(test)]
 thread_local! {
-    static TEST_HOST_ANSWER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_HOST_ANSWER: std::cell::Cell<Option<([u64; 8], u64)>> = const { std::cell::Cell::new(None) };
 }
 
 fn host_trap(n: u64, args: &[u64; 8]) -> hostsys::SysResult {
     #[cfg(test)]
-    if let Some(rax) = TEST_HOST_ANSWER.get() {
+    if let Some((asked, answer)) = TEST_HOST_ANSWER.get() {
+        let rax = if n == 47 && *args == asked { answer } else { 0 };
         return hostsys::SysResult { rax, rdx: 0, carry: false };
     }
     hostsys::mach(n, args)
@@ -5836,18 +5839,18 @@ mod tests {
             let thread = unsafe { libc::mach_thread_self() } as u64;
             let reply = unsafe { mig_get_reply_port() } as u64;
             let page = |prot| unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, prot, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) } as u64;
+            // MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL; COPY_SEND, MAKE_SEND_ONCE
+            let request = |port: u64, at: u64, id: u64, size: u64| [at, 3 | 1 << 33, 19 | 21 << 8 | size << 32, port | reply << 32, id << 32, reply << 32, 512, 0];
             let send_to = |port: u64, at: u64, id: u64, size: u64| {
                 let mut cpu = Cpu::new();
-                // MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL; COPY_SEND, MAKE_SEND_ONCE
-                cpu.x[..8].copy_from_slice(&[at, 3 | 1 << 33, 19 | 21 << 8 | size << 32, port | reply << 32, id << 32, reply << 32, 512, 0]);
+                cpu.x[..8].copy_from_slice(&request(port, at, id, size));
                 mach_trap(&mut cpu, 47);
                 cpu.x[0]
             };
-            let send = |at, id, size| send_to(task, at, id, size);
             for (k, id) in [2880u64, 3402, 3603, 4813, 8000, 3405].into_iter().enumerate() {
-                TEST_HOST_ANSWER.set((id != 2880).then_some(0x1000_0002)); // MACH_SEND_INVALID_DATA
                 for bad in [0x1000, page(libc::PROT_NONE)] {
-                    if send(bad, id, 40) != 0x1000_0002 {
+                    TEST_HOST_ANSWER.set((id != 2880).then(|| (request(task, bad, id, 40), 0x1000_0002))); // MACH_SEND_INVALID_DATA
+                    if send_to(task, bad, id, 40) != 0x1000_0002 {
                         return 10 + k as i32;
                     }
                 }

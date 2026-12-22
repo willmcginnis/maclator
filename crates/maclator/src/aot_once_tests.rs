@@ -246,7 +246,7 @@ fn key_of(tag: u8) -> String {
 fn exit_in_child() {
     // MCL_ONCE_EXEC_FAIL: three execve calls that fail, as the guest makes them (an SVC), with the program running on
     // between them: a new block before the second, none before the third. Writes to the file it names the profile's
-    // blocks after the second, and whether the third, with nothing new, wrote a profile.
+    // blocks after the second, and whether the third, with nothing new, wrote a profile, and the exit after it.
     if let Ok(report) = std::env::var("MCL_ONCE_EXEC_FAIL") {
         let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
         let (start, end) = map_code(CODE_AT);
@@ -271,7 +271,9 @@ fn exit_in_child() {
         let second: Vec<u64> = read_profile(&profile).into_iter().collect();
         std::fs::remove_file(&profile).unwrap();
         execve();
-        std::fs::write(report, format!("blocks {second:x?} third-wrote {}", profile.exists())).unwrap();
+        let third = profile.exists();
+        save_profile();
+        std::fs::write(report, format!("blocks {second:x?} third-wrote {third} exit-wrote {}", profile.exists())).unwrap();
         return;
     }
     // MCL_ONCE_LOCK_TURNS (a number): this process is a builder like others: it takes the builder lock, blocking until it is
@@ -1400,19 +1402,33 @@ fn a_builder_that_waited_builds_from_the_profile_as_it_is_then() {
 #[test]
 fn a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on() {
     child_or!();
+    // Between two holders the lock is free for a moment, and a builder that asks for it just then has its turn, and
+    // rightly builds. Such a run says nothing of the wait: it is made again.
+    assert!((0..6).any(|_| gives_up_unless_its_turn_comes()), "the builder's turn came six times running");
+}
+
+/// Whether the builder's turn did not come, in which case it gave up when it should.
+fn gives_up_unless_its_turn_comes() -> bool {
     let r = Run::new("aot::once_tests::a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on", "turnsmax");
     let others = passing_the_turn(&r);
     let begun = Instant::now();
     r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_WAIT_MAX_MS", "6000")]);
     assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
     assert!(gone(r.pid_of("forked", 0), 30), "the builder did not give up");
-    assert!(begun.elapsed() > Duration::from_secs(5), "it gave up after {:?}, as if one builder had kept the turn", begun.elapsed());
-    let rec = BuildRecord::parse(&std::fs::read(r.record(27)).unwrap());
-    assert!(rec.is_some_and(|b| b.state == BuildState::Dropped && b.why == "its-turn-did-not-come"), "the record says it gave up");
-    assert_eq!(r.count("start"), 0, "nothing was built: {:?}", r.builds());
+    let builds = r.builds();
+    let at = |what: &str| builds.iter().find(|b| b.0 == what).map(|b| b.3);
+    let its_turn = at("start").map(|t| Duration::from_nanos((t - at("forked").unwrap()) as u64));
+    if let Some(waited) = its_turn {
+        assert!(waited < Duration::from_secs(8), "it still waited after {waited:?}: {builds:?}");
+    } else {
+        assert!(begun.elapsed() > Duration::from_secs(5), "it gave up after {:?}, as if one builder had kept the turn", begun.elapsed());
+        let rec = BuildRecord::parse(&std::fs::read(r.record(27)).unwrap());
+        assert!(rec.is_some_and(|b| b.state == BuildState::Dropped && b.why == "its-turn-did-not-come"), "the record says it gave up: {builds:?}");
+    }
     for mut c in others {
         assert!(c.wait().unwrap().success());
     }
+    its_turn.is_none()
 }
 
 /// An exit that retires its image's translation of an earlier engine's writes nothing to the program's stderr, unless it is
@@ -1669,7 +1685,7 @@ fn a_program_that_ignores_its_children_is_not_held_by_the_engines() {
 
 /// An execve that fails, and the program runs on: what it runs afterwards still reaches the profile at its next save
 /// (the save before the exec spent the process's one save), and a save with nothing new since the last writes nothing
-/// (the failed tries of a PATH search).
+/// (the failed tries of a PATH search, and the exit after them).
 #[test]
 fn a_failed_exec_leaves_the_profile_to_the_next_save() {
     child_or!();
@@ -1677,7 +1693,7 @@ fn a_failed_exec_leaves_the_profile_to_the_next_save() {
     let report = r.dir.join("exec-fail.txt");
     r.exit(48, 0, &[("MCL_ONCE_EXEC_FAIL", report.to_str().unwrap()), ("MACLATOR_NO_AOT_BUILD", "1")]);
     let text = std::fs::read_to_string(&report).unwrap();
-    assert_eq!(text, format!("blocks {:x?} third-wrote false", vec![CODE_AT, CODE_AT + 4]), "after the second failed exec, and the third");
+    assert_eq!(text, format!("blocks {:x?} third-wrote false exit-wrote false", vec![CODE_AT, CODE_AT + 4]), "after the second failed exec, the third, and the exit");
 }
 
 /// One save at a time: after a failed execve a thread may ask to save while another thread's save is still building in
