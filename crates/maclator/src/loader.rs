@@ -30,8 +30,8 @@ pub struct Loaded {
     pub code_signing: Result<(), crate::apple_strings::Why>,
 }
 
-fn map_image(path: &str, macho: &MachO, want_base: u64) -> std::io::Result<Image> {
-    let file = std::fs::File::open(path)?;
+/// Map `macho`'s segments from `file`, the file it was read from (`path`, for what is said).
+fn map_image(path: &str, file: &std::fs::File, macho: &MachO, want_base: u64) -> std::io::Result<Image> {
     let fd = file.as_raw_fd();
     let (lo, hi) = macho.vm_range();
     // Reserve the whole range first so segments land contiguously. The preferred base is a HINT, not a demand
@@ -197,10 +197,10 @@ fn trace_declined_hint(path: &str, want: u64, size: u64, got: u64) {
     eprintln!("[maclator] trace:   region walk stopped after {MAX_REGIONS} regions, below {addr:#x}");
 }
 
-fn file_ids(path: &str) -> (u64, u64) {
-    let c = CString::new(path).unwrap();
+/// The device and inode of an open file (0, 0 where a policy refuses to say).
+fn file_ids(file: &std::fs::File) -> (u64, u64) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    unsafe { libc::stat(c.as_ptr(), &mut st) };
+    unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
     (st.st_dev as u64, st.st_ino)
 }
 
@@ -226,16 +226,16 @@ pub fn load_program(exe: &str, dyld_path: &str, argv: &[String], envp: &[String]
 /// unless it carries that same CodeDirectory. The translator never makes a boot hash of its own: without the kernel's
 /// values the guest gets neither string.
 pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_signing: &[String]) -> std::io::Result<(Loaded, Box<Cpu>)> {
-    let main_m = MachO::open_arm64(exe, false)?;
+    let (main_m, main_f) = MachO::open_arm64_file(exe, false)?;
     if main_m.filetype != crate::macho::MH_EXECUTE {
         return Err(std::io::Error::other(format!("{exe}: not an executable")));
     }
-    let dyld_m = MachO::open_arm64(dyld_path, true)?;
+    let (dyld_m, dyld_f) = MachO::open_arm64_file(dyld_path, true)?;
     if dyld_m.filetype != crate::macho::MH_DYLINKER {
         return Err(std::io::Error::other(format!("{dyld_path}: not dyld (filetype {}, want MH_DYLINKER)", dyld_m.filetype)));
     }
-    let main = map_image(exe, &main_m, MAIN_BASE)?;
-    let dyld = match map_image(dyld_path, &dyld_m, DYLD_BASE) {
+    let main = map_image(exe, &main_f, &main_m, MAIN_BASE)?;
+    let dyld = match map_image(dyld_path, &dyld_f, &dyld_m, DYLD_BASE) {
         Ok(d) => d,
         Err(e) => {
             unmap_image(&main);
@@ -264,8 +264,8 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
     let stack_hi = stack_lo + STACK_SIZE;
 
     // apple[] strings
-    let (edev, eino) = file_ids(exe);
-    let (ddev, dino) = file_ids(dyld_path);
+    let (edev, eino) = file_ids(&main_f);
+    let (ddev, dino) = file_ids(&dyld_f);
     let mut rnd = [0u64; 4];
     for r in rnd.iter_mut() {
         let mut b = [0u8; 8];
@@ -366,11 +366,11 @@ mod slide_retry_tests {
                 return;
             }
         };
-        let macho = MachO::open_arm64(&exe, true).expect("parse the fixture");
+        let (macho, file) = MachO::open_arm64_file(&exe, true).expect("parse the fixture");
         assert!(macho.is_pie(), "fixture must be PIE for this test to mean anything");
 
         // control first: with the base free, the load must take it
-        let free = map_image(&exe, &macho, MAIN_BASE).expect("load with the base free");
+        let free = map_image(&exe, &file, &macho, MAIN_BASE).expect("load with the base free");
         assert_eq!(free.slide, MAIN_BASE.wrapping_sub(macho.vm_range().0),
                    "CONTROL FAILED: a free preferred base was not used, so the test below proves nothing");
         unmap_image(&free);
@@ -383,7 +383,7 @@ mod slide_retry_tests {
         };
         assert_ne!(squatter, libc::MAP_FAILED, "could not occupy MAIN_BASE");
 
-        let slid = map_image(&exe, &macho, MAIN_BASE).expect("a PIE image must load at a slid address");
+        let slid = map_image(&exe, &file, &macho, MAIN_BASE).expect("a PIE image must load at a slid address");
         assert_ne!(slid.slide, free.slide, "it reported success but did not actually slide");
         unmap_image(&slid);
         unsafe { libc::munmap(squatter, (hi - lo) as usize) };
@@ -395,11 +395,11 @@ mod slide_retry_tests {
     #[test]
     fn dyld_slides_when_its_preferred_base_is_taken() {
         let path = std::env::var("MACLATOR_TEST_DYLD").unwrap_or_else(|_| "/usr/lib/dyld".into());
-        let macho = MachO::open_arm64(&path, true).expect("parse dyld");
+        let (macho, file) = MachO::open_arm64_file(&path, true).expect("parse dyld");
         assert_eq!(macho.filetype, crate::macho::MH_DYLINKER, "fixture must be dyld for this test to mean anything");
         assert!(!macho.is_pie(), "this dyld carries MH_PIE, so the test would not reach the dyld rule");
 
-        let free = map_image(&path, &macho, DYLD_BASE).expect("load dyld with its base free");
+        let free = map_image(&path, &file, &macho, DYLD_BASE).expect("load dyld with its base free");
         assert_eq!(free.slide, DYLD_BASE.wrapping_sub(macho.vm_range().0),
                    "CONTROL FAILED: a free preferred base was not used, so the test below proves nothing");
         unmap_image(&free);
@@ -410,7 +410,7 @@ mod slide_retry_tests {
                 libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_FIXED, -1, 0)
         };
         assert_ne!(squatter, libc::MAP_FAILED, "could not occupy DYLD_BASE");
-        let slid = map_image(&path, &macho, DYLD_BASE).expect("dyld must load at a slid address");
+        let slid = map_image(&path, &file, &macho, DYLD_BASE).expect("dyld must load at a slid address");
         assert_ne!(slid.slide, free.slide, "it reported success but did not actually slide");
         unmap_image(&slid);
         unsafe { libc::munmap(squatter, (hi - lo) as usize) };
@@ -428,7 +428,7 @@ mod slide_retry_tests {
                 return;
             }
         };
-        let macho = MachO::open_arm64(&exe, true).expect("parse the fixture");
+        let (macho, file) = MachO::open_arm64_file(&exe, true).expect("parse the fixture");
         let (lo, hi) = macho.vm_range();
         let want = MAIN_BASE + 0x0100_0000; // clear of the other tests' MAIN_BASE squatters
         let anon = libc::MAP_ANON | libc::MAP_PRIVATE;
@@ -438,7 +438,7 @@ mod slide_retry_tests {
         assert_ne!(probe, libc::MAP_FAILED);
         unsafe { libc::munmap(probe, (hi - lo) as usize) };
         assert_ne!(probe as u64 % PAGE16, 0, "the kernel offered a 16 KiB-aligned address, so this test cannot see alignment");
-        let slid = map_image(&exe, &macho, want).expect("a PIE image must load at a slid address");
+        let slid = map_image(&exe, &file, &macho, want).expect("a PIE image must load at a slid address");
         let base = lo.wrapping_add(slid.slide);
         assert_ne!(base, want, "it did not slide");
         assert_eq!(base % PAGE16, 0, "slid to {base:#x}, which is not 16 KiB-aligned");
@@ -457,14 +457,14 @@ mod slide_retry_tests {
                 return;
             }
         };
-        let macho = MachO::open_arm64(&exe, true).expect("parse the fixture");
+        let (macho, file) = MachO::open_arm64_file(&exe, true).expect("parse the fixture");
         let (lo, hi) = macho.vm_range();
         // the window, computed here rather than by the code under test
         let (cs, ce) = (crate::cache::CACHE_BASE, crate::cache::CACHE_BASE + 0x1_8000_0000);
         let inside = |b: u64| b < ce && b + (hi - lo) > cs;
         let want = cs - PAGE16; // the image would straddle CACHE_BASE
         assert!(inside(want), "the fixture is too small to straddle CACHE_BASE");
-        match map_image(&exe, &macho, want) {
+        match map_image(&exe, &file, &macho, want) {
             Ok(img) => {
                 let base = lo.wrapping_add(img.slide);
                 assert!(!inside(base), "reserved [{base:#x}, {:#x}) inside the shared-cache window", base + (hi - lo));
@@ -472,6 +472,33 @@ mod slide_retry_tests {
             }
             Err(e) => assert!(e.to_string().contains("shared-cache window"), "refused, but not for the window: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod one_file_tests {
+    use super::*;
+
+    /// A program replaced (by a rename, as an installer replaces one) after its header was read and before it is mapped: what
+    /// is mapped is the file the header came from, not the other's bytes under this one's load commands.
+    #[test]
+    fn a_program_replaced_as_it_is_loaded_is_mapped_from_the_file_that_was_read() {
+        let d = std::env::temp_dir().join(format!("mcl-one-file-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, other) = (d.join("program"), d.join("other"));
+        std::fs::copy("/usr/bin/true", &path).unwrap();
+        std::fs::copy("/bin/ls", &other).unwrap();
+        let p = path.to_str().unwrap();
+        let (macho, file) = MachO::open_arm64_file(p, true).expect("read the program");
+        std::fs::rename(&other, &path).unwrap();
+        let now = MachO::open_arm64(p, true).expect("read the other");
+        assert_ne!(now.header_bytes, macho.header_bytes, "control: the path names another program now");
+        let img = map_image(p, &file, &macho, 0x7d00_0000_0000).expect("map the program");
+        let mapped = unsafe { std::slice::from_raw_parts(img.base as *const u8, macho.header_bytes.len()) };
+        let same = mapped == &macho.header_bytes[..];
+        unmap_image(&img);
+        std::fs::remove_dir_all(&d).ok();
+        assert!(same, "the bytes mapped are another file's");
     }
 }
 

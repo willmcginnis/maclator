@@ -84,6 +84,11 @@ impl MachO {
     /// Open `path` and select the arm64 (preferring arm64e when `prefer_e`)
     /// slice.
     pub fn open_arm64(path: &str, prefer_e: bool) -> io::Result<MachO> {
+        Self::open_arm64_file(path, prefer_e).map(|(m, _)| m)
+    }
+
+    /// open_arm64, with the file it read, for a caller that maps it: opened again by its path, it could be another by then.
+    pub fn open_arm64_file(path: &str, prefer_e: bool) -> io::Result<(MachO, std::fs::File)> {
         let mut f = crate::slices::open_program(path)?;
         let slices = crate::slices::read_slices(&mut f)?;
         let slice = slices.iter().filter(|s| s.cpu == CPU_TYPE_ARM64)
@@ -116,7 +121,7 @@ impl MachO {
         }
         m.slice_offset = off;
         m.slice_size = size;
-        Ok(m)
+        Ok((m, f))
     }
 
     /// Parse from bytes holding the mach header and load commands.
