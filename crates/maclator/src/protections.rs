@@ -164,7 +164,8 @@ impl Record {
 }
 
 /// A leaf among the translator's locks: no other is taken while it is held, and nothing is waited for but the kernel's own
-/// change of this process's memory (protect, unmap). A fork's child keeps what
+/// change of this process's memory (protect, unmap), which can take a while only where the kernel itself has the memory
+/// wired for a transfer still going on. A fork's child keeps what
 /// the parent recorded, as it keeps the memory.
 pub(crate) static RECORD: FMutex<Record> = FMutex::new(Record::new());
 
@@ -315,7 +316,8 @@ fn region(ranges: &Ranges, asked: u64, b: &mut [u8], at: usize, size: usize, cur
 }
 
 /// The messages looked at here, by id (the mach_vm subsystem's): allocate, deallocate, protect, map, remap, region_recurse,
-/// region, make_memory_entry, remap_new. (A guest's libSystem sends the first three only for another task.)
+/// region, make_memory_entry, remap_new. (A guest's libSystem sends the first three only for another task; so sent they are
+/// not one step with their record, as they are as traps.)
 pub(crate) const MESSAGES: [u32; 9] = [4800, 4801, 4802, 4811, 4813, 4815, 4816, 4817, 4821];
 /// How much of a request, and of its reply, is needed.
 pub(crate) const REQUEST: usize = 100;

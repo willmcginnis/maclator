@@ -4343,7 +4343,8 @@ thread_local! {
 fn protection_reply(asked: Option<crate::protections::Request>, args: &[u64; 8], sent: bool, received: bool) {
     let mut request = match asked {
         Some(r) => r,
-        None if !received => return,
+        // (A receive made again sends nothing.)
+        None if !received || args[1] & 1 != 0 => return,
         None => match UNANSWERED.take() {
             Some(r) => r,
             None => return,

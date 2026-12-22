@@ -22,16 +22,20 @@ const VOLUME_AT: usize = 240;
 const PATH_AT: usize = 248;
 const REGION_SIZE: usize = PATH_AT + 1024;
 
+/// A test's volume is a directory: what lies in it is on a volume of its own, and not on the one it really is on.
+#[cfg(test)]
+fn test_volume_of(path: &CStr) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let d = std::env::var_os("MCL_TEST_VOLUME_THAT_MAY_GO")?;
+    path.to_bytes().starts_with(d.as_bytes()).then(|| d.as_bytes().to_vec())
+}
+
 /// The volume `path` is on, by where it is mounted. Of a file or directory removed since: that of the nearest directory above
 /// it that is there. None when that cannot be read.
 fn volume_of(path: &CStr) -> Option<Vec<u8>> {
-    // A test's volume is a directory: what lies in it is on a volume of its own, and not on the one it really is on.
     #[cfg(test)]
-    if let Some(d) = std::env::var_os("MCL_TEST_VOLUME_THAT_MAY_GO") {
-        use std::os::unix::ffi::OsStrExt;
-        if path.to_bytes().starts_with(d.as_bytes()) {
-            return Some(d.as_bytes().to_vec());
-        }
+    if let Some(v) = test_volume_of(path) {
+        return Some(v);
     }
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(path.as_ptr(), &mut st) } == 0 {
@@ -73,11 +77,9 @@ fn cstring(p: &std::path::Path) -> Option<std::ffi::CString> {
 /// In a builder, with one thread and nothing of the program's open but `images` (the ranges it is to translate) to read:
 /// keep nothing of a volume that may go. Whether that is so: if not, the builder must not wait.
 pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
-    let own: Vec<Vec<u8>> = [Some(store.to_path_buf()), std::env::current_exe().ok(), crate::paths::cache_dir().map(Into::into), crate::paths::overlay_root()]
-        .into_iter()
-        .flatten()
-        .filter_map(|p| volume_of(&cstring(&p)?))
-        .collect();
+    let own = [Some(store.to_path_buf()), std::env::current_exe().ok(), crate::paths::cache_dir().map(Into::into), crate::paths::overlay_root()];
+    // One of them that cannot be read could be taken for a volume that goes.
+    let Some(own) = own.into_iter().flatten().map(|p| volume_of(&cstring(&p)?)).collect::<Option<Vec<_>>>() else { return false };
     let may_go = |path: &CStr| volume_of(path).is_none_or(|m| !stays(&m, &own));
     // (No path: that file was removed since, and is kept all the same.)
     if started_as().is_none_or(|p| may_go(&p)) {
@@ -110,10 +112,13 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
         let long = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let (start, size, readable) = (long(80), long(88), b[0] & libc::PROT_READ as u8 != 0);
         let Some(end) = start.checked_add(size).filter(|&e| e > at) else { return false };
-        // By its volume's id, which it has whatever became of its path; (in a test, by its path first).
+        // By its volume's id, which it has whatever became of its path; by its path where the kernel did not say it.
         let path = CStr::from_bytes_until_nul(&b[PATH_AT..]).ok().filter(|p| !p.is_empty());
-        let of_a_test = path.filter(|_| cfg!(test)).and_then(volume_of);
-        let Some(volume) = of_a_test.or_else(|| volume_with(b[VOLUME_AT..PATH_AT].try_into().unwrap())) else { return false };
+        let id: [u8; 8] = b[VOLUME_AT..PATH_AT].try_into().unwrap();
+        let volume = if id == [0; 8] { path.and_then(volume_of) } else { volume_with(id) };
+        #[cfg(test)]
+        let volume = path.and_then(test_volume_of).or(volume);
+        let Some(volume) = volume else { return false };
         let goes = !stays(&volume, &own);
         let wanted = readable && images.iter().any(|&(s, e)| s < end && start < e);
         if goes && !replace(start, size, wanted) {
