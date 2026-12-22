@@ -1820,8 +1820,11 @@ impl Patience {
 
     /// Whether the wait is over; it starts again when another builder has the turn (holds `lock`) than when last asked.
     fn over(&mut self, lock: &std::fs::File) -> bool {
-        let now = std::time::Instant::now();
-        if let Ok(Some(pid)) = lock_holder(lock) {
+        self.over_at(std::time::Instant::now(), lock_holder(lock))
+    }
+
+    fn over_at(&mut self, now: std::time::Instant, holder: Result<Option<libc::pid_t>, ()>) -> bool {
+        if let Ok(Some(pid)) = holder {
             if self.holder.is_some_and(|h| h != pid) {
                 self.end = now + self.each;
             }

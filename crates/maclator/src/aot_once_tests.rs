@@ -792,10 +792,14 @@ impl Drop for Run {
     }
 }
 
+fn is_gone(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) != 0 && *libc::__error() == libc::ESRCH }
+}
+
 fn gone(pid: u32, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
-        if unsafe { libc::kill(pid as i32, 0) } != 0 && unsafe { *libc::__error() } == libc::ESRCH {
+        if is_gone(pid) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1347,6 +1351,51 @@ fn a_loaded_translation_with_no_record_is_not_built_again() {
     assert_eq!(r.count("end"), 2, "control: with the record back the image is built again: {:?}", r.builds());
 }
 
+/// How long a builder waits, on a clock of the test's own: the time it has for one builder starts again each time another one
+/// has the turn and at no other time, and however often it does the wait ends when it must, not later.
+#[test]
+fn a_wait_starts_again_with_each_builder_and_ends_when_it_must() {
+    let (each, most) = (Duration::from_secs(4), Duration::from_secs(60));
+    let tick = Duration::from_millis(200);
+    // The tick at which a wait is over, asked at every tick, with what the lock says of its holder then.
+    let over_after = |holder: &dyn Fn(Duration) -> Result<Option<libc::pid_t>, ()>| {
+        let mut p = Patience::new(each, most);
+        let from = p.last - most;
+        (0..1000).map(|i| tick * i).find(|&t| p.over_at(from + t, holder(t))).expect("a wait that ends")
+    };
+    let (a, b) = (Ok(Some(71)), Ok(Some(72)));
+    assert_eq!(over_after(&|_| a), each, "one builder");
+    assert_eq!(over_after(&|t| if t.as_millis() % 1100 < 1000 { a } else { Ok(None) }), each, "one builder that has the turn again and again");
+    assert_eq!(over_after(&|t| if t.as_secs() == 2 { Err(()) } else { a }), each, "a moment when the lock says nothing");
+    assert_eq!(over_after(&|t| if t < Duration::from_secs(3) { a } else { b }), Duration::from_secs(7), "a second builder after 3 s");
+    assert_eq!(over_after(&|t| if t < Duration::from_secs(3) { a } else if t < Duration::from_secs(4) { Ok(None) } else { b }), Duration::from_secs(8), "with a moment between them");
+    assert_eq!(over_after(&|t| if t.as_secs() % 2 == 0 { a } else { b }), most, "two that pass it to each other every second");
+}
+
+/// Wait until the builder that exit 27 forked has either begun its build, which it does not go on with before `go` is
+/// there, or ended without one. A build begun says it had its turn: then it holds the builder lock. How long after its fork
+/// that was, and which.
+fn turn_or_end(r: &Run) -> (Duration, bool) {
+    assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
+    let (pid, forked) = r.builds().iter().find(|b| b.0 == "forked").map(|b| (b.1, b.3)).unwrap();
+    let since = |t: u128| Duration::from_nanos(t.saturating_sub(forked) as u64);
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        // (Asked in this order: a builder gone without a start line will write none.)
+        let ended = is_gone(pid);
+        if let Some(t) = r.builds().iter().find(|b| b.0 == "start").map(|b| b.3) {
+            assert_eq!(lock_holder(&r.cache().join("aot-builder.lock")), pid.to_string(), "the builder builds without the builder lock: {:?}", r.builds());
+            std::fs::write(r.dir.join("go"), "").unwrap();
+            return (since(t), true);
+        }
+        if ended {
+            return (since(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()), false);
+        }
+        assert!(Instant::now() < until, "the builder neither had its turn nor gave up: {:?}", r.builds());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Two other builders that pass the builder lock to each other every second, five times each, running once the first has it.
 fn passing_the_turn(r: &Run) -> Vec<std::process::Child> {
     let spawn = || r.exit_cmd(27, 0, &[("MCL_ONCE_LOCK_TURNS", "5")]).stderr(std::process::Stdio::null()).spawn().unwrap();
@@ -1374,14 +1423,14 @@ fn a_waiting_builder_does_not_give_up_while_the_turn_passes_on() {
 fn waits_past_its_patience_with_one_builder() -> bool {
     let r = Run::new("aot::once_tests::a_waiting_builder_does_not_give_up_while_the_turn_passes_on", "turns");
     let others = passing_the_turn(&r);
-    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000")]);
-    assert!(r.wait_for("end", 1, 60), "the image was not built once the turn was free: {:?} {:?}", r.builds(), std::fs::read_to_string(r.record(27)));
-    let at = |what: &str| r.builds().iter().find(|b| b.0 == what).map(|b| b.3).unwrap();
-    let waited = at("start").saturating_sub(at("forked"));
+    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_BUILD_HOLD_FILE", r.dir.join("go").to_str().unwrap())]);
+    let (waited, built) = turn_or_end(&r);
+    assert!(built, "it gave up after {waited:?}, though the turn passed on: {:?}", std::fs::read_to_string(r.record(27)));
+    assert!(r.wait_for("end", 1, 60), "the image was not built: {:?}", r.builds());
     for mut c in others {
         assert!(c.wait().unwrap().success());
     }
-    waited > 5_000_000_000
+    waited > Duration::from_secs(5)
 }
 
 /// A builder that waited for its turn builds from the profile as it is then: what other runs added while it waited is in the
@@ -1419,24 +1468,20 @@ fn a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on() {
 fn gives_up_unless_its_turn_comes() -> bool {
     let r = Run::new("aot::once_tests::a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on", "turnsmax");
     let others = passing_the_turn(&r);
-    let begun = Instant::now();
-    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_WAIT_MAX_MS", "6000")]);
-    assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
-    assert!(gone(r.pid_of("forked", 0), 30), "the builder did not give up");
-    let builds = r.builds();
-    let at = |what: &str| builds.iter().find(|b| b.0 == what).map(|b| b.3);
-    let its_turn = at("start").map(|t| Duration::from_nanos(t.saturating_sub(at("forked").unwrap()) as u64));
-    if let Some(waited) = its_turn {
-        assert!(waited < Duration::from_secs(8), "it still waited after {waited:?}: {builds:?}");
+    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_WAIT_MAX_MS", "6000"), ("MCL_TEST_BUILD_HOLD_FILE", r.dir.join("go").to_str().unwrap())]);
+    let (waited, built) = turn_or_end(&r);
+    if built {
+        assert!(waited < Duration::from_secs(8), "it still waited after {waited:?}: {:?}", r.builds());
+        assert!(gone(r.pid_of("forked", 0), 30), "the builder did not end: {:?}", r.builds());
     } else {
-        assert!(begun.elapsed() > Duration::from_secs(5), "it gave up after {:?}, as if one builder had kept the turn", begun.elapsed());
+        assert!(waited > Duration::from_secs(5), "it gave up after {waited:?}, as if one builder had kept the turn");
         let rec = BuildRecord::parse(&std::fs::read(r.record(27)).unwrap());
-        assert!(rec.is_some_and(|b| b.state == BuildState::Dropped && b.why == "its-turn-did-not-come"), "the record says it gave up: {builds:?}");
+        assert!(rec.is_some_and(|b| b.state == BuildState::Dropped && b.why == "its-turn-did-not-come"), "the record says it gave up: {:?}", r.builds());
     }
     for mut c in others {
         assert!(c.wait().unwrap().success());
     }
-    its_turn.is_none()
+    !built
 }
 
 /// An exit that retires its image's translation of an earlier engine's writes nothing to the program's stderr, unless it is
