@@ -4090,6 +4090,20 @@ fn whole_pages_of(arena: &Arena, mut a: [u64; 8]) -> [u64; 8] {
     a
 }
 
+/// Tests: what the host is taken to answer on this thread, in place of being asked (mach_trap).
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_ANSWER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn host_trap(n: u64, args: &[u64; 8]) -> hostsys::SysResult {
+    #[cfg(test)]
+    if let Some(rax) = TEST_HOST_ANSWER.get() {
+        return hostsys::SysResult { rax, rdx: 0, carry: false };
+    }
+    hostsys::mach(n, args)
+}
+
 fn mach_trap(cpu: &mut Cpu, n: u64) {
     let trace = TRACE.load(Ordering::Relaxed);
     match n {
@@ -4159,7 +4173,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         }
         eprintln!("[mach] msg2> bits={:#x} size={size} rport={:#x} lport={:#x} id={msg_id} opt={:#x}{strs}", args[2] as u32, args[3] as u32, args[3] >> 32, args[1]);
     }
-    let r = hostsys::mach(n, &args);
+    let r = host_trap(n, &args);
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
     // that are no longer its code's, as for the traps below.
     if let Some(req) = vm_msg {
@@ -5809,8 +5823,11 @@ mod tests {
     #[test]
     fn a_message_at_a_bad_address_gets_the_kernels_answer() {
         // A send and receive whose buffer cannot be read (nothing mapped, no access) or whose reply cannot be written: natively
-        // an error, and the program goes on. In a child: before, each was a fault in the engine. For each request the engine
-        // itself looks at, and for one it does not.
+        // an error, and the program goes on. In a child: before, each was a fault in the engine. For each kind of
+        // request the engine itself looks at (2880, 3402, 3603, 4813, 8000), and for one it does not (3405): nothing reads a
+        // message it has no business with. Only 2880 is put to this machine's kernel: Rosetta 2 reads the others' messages
+        // itself, and any program that sends one from such an address ends there, so for those the kernel's answer is given to
+        // the engine as if it had been asked.
         extern "C" {
             fn mig_get_reply_port() -> u32;
         }
@@ -5828,12 +5845,14 @@ mod tests {
             };
             let send = |at, id, size| send_to(task, at, id, size);
             for (k, id) in [2880u64, 3402, 3603, 4813, 8000, 3405].into_iter().enumerate() {
+                TEST_HOST_ANSWER.set((id != 2880).then_some(0x1000_0002)); // MACH_SEND_INVALID_DATA
                 for bad in [0x1000, page(libc::PROT_NONE)] {
                     if send(bad, id, 40) != 0x1000_0002 {
-                        return 10 + k as i32; // MACH_SEND_INVALID_DATA
+                        return 10 + k as i32;
                     }
                 }
             }
+            TEST_HOST_ANSWER.set(None);
             // thread_suspend of this thread, which the engine answers itself (KERN_SUCCESS, and the thread runs on): the reply
             // cannot be written over a read-only message.
             let read_only = page(libc::PROT_READ);
