@@ -371,7 +371,7 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
             let (from, end) = span(at, len);
             let max = w(48)? != 0;
             let host = r.ranges.for_host(from, end, prot);
-            edit(52, prot, if max { host } else { host | readable(prot) & READ });
+            edit(52, prot, host | readable(prot) & READ);
             Asks::Protect { at, len, max, prot }
         }
         // object@28, NDR@40, address@48, size@56, mask@64, flags@72, offset@76, copy@84, cur_protection@88,
@@ -390,6 +390,7 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
                 kept = Kept { exec: cur & max & EXECUTE != 0, max: if max & EXECUTE != 0 { Max::HostAndExecute } else { Max::Host } };
             } else if !noted {
                 edit(88, cur, readable(cur));
+                edit(92, max, max | readable(cur) & READ);
             }
             Asks::Map { at: (flags & VM_FLAGS_ANYWHERE == 0).then_some(q(48)?), len: taken(q(76)?, q(56)?, flags).1, kept }
         }
@@ -415,13 +416,15 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
                 // maximum asked for.)
                 if cur & WRITE == 0 && cur & !max == 0 && max & EXECUTE != 0 {
                     let taken_off = source.iter().any(|p| p.kept.max == Max::HostAndExecute);
-                    // A copy needs what is asked of the source's maximum only.
-                    let host_cur = if all_exec(&source) || taken_off && w(84)? != 0 { without_execute(cur) } else { cur };
-                    let host_max = if taken_off { max & !EXECUTE } else { max };
-                    edit(88, cur, host_cur);
-                    edit(92, max, host_max | host_cur & READ);
-                    if taken_off {
-                        kept.max = Max::HostAndExecute;
+                    // (Of memory that cannot be executed now a copy may be asked, of which nothing of the source's current
+                    // protection is required, and nothing shared, which the host refuses as a Mac does.)
+                    if cur & EXECUTE == 0 || all_exec(&source) || taken_off && w(84)? != 0 {
+                        let host_max = if taken_off { max & !EXECUTE } else { max };
+                        edit(88, cur, without_execute(cur));
+                        edit(92, max, host_max | without_execute(cur) & READ);
+                        if taken_off {
+                            kept.max = Max::HostAndExecute;
+                        }
                     }
                 }
                 Some(kept)
@@ -779,7 +782,7 @@ mod tests {
         // A copy of memory that is executable by its maximum only.
         let mut copy = remap(4821, ME, 0x74000, 0x4000, 1, 0, (5, 5));
         r.ranges.put(0x74000, 0x78000, taken_off(false));
-        assert_eq!(read_request(&r, 4821, &copy, ME).unwrap().edits, [(92, 5, 1)], "shared: the host's to refuse, as a Mac does");
+        assert_eq!(read_request(&r, 4821, &copy, ME).unwrap().edits, [], "shared: the host's to refuse, as a Mac does");
         set_u32(&mut copy, 84, 1);
         assert_eq!(read_request(&r, 4821, &copy, ME).unwrap().edits, [(88, 5, 1), (92, 5, 1)]);
         r.ranges.put(0x74000, 0x78000, taken_off(true));
@@ -787,7 +790,7 @@ mod tests {
         assert_eq!(map(&r, 0x707, 4).edits, [(88, 4, 1), (92, 5, 1)]);
         assert_eq!(map(&r, 0x808, 4).edits, [(88, 4, 5)]);
         assert!(entry(&r, 0, 0x10000, 4).is_some_and(|q| q.edits == [(64, 4, 1)]));
-        for (at, max, want) in [(0x70000, 0, vec![(52, 4, 1)]), (0x10000, 0, vec![(52, 4, 5)]), (0x10000, 1, vec![])] {
+        for (at, max, want) in [(0x70000, 0, vec![(52, 4, 1)]), (0x10000, 0, vec![(52, 4, 5)]), (0x10000, 1, vec![(52, 4, 5)])] {
             let q = read_request(&r, 4802, &bytes(56, &[(20, 4802), (48, max), (52, 4)], &[(32, at), (40, 0x8000)]), ME).unwrap();
             assert_eq!(q.edits, want, "{at:#x} {max}");
         }

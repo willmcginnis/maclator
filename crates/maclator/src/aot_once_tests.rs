@@ -1418,7 +1418,8 @@ fn a_waiting_builder_keeps_nothing_of_a_volume_that_may_go() {
 }
 
 /// A builder that would keep its volume from being unmounted whatever it lets go, as the kernel started its process from there,
-/// does not wait: with the builder lock taken it ends, and its record says why; with the lock free it builds.
+/// does not wait: with the builder lock taken it ends, and its record says why; with the lock free it builds. The same
+/// where the program's file is gone, and nothing says which volume it was on.
 #[test]
 fn a_builder_the_kernel_started_from_a_volume_that_may_go_does_not_wait() {
     child_or!();
@@ -1426,14 +1427,17 @@ fn a_builder_the_kernel_started_from_a_volume_that_may_go_does_not_wait() {
     let volume = r.dir.join("volume");
     std::fs::create_dir(&volume).unwrap();
     let program = volume.join("program");
-    let env = [("MCL_TEST_VOLUME_THAT_MAY_GO", volume.to_str().unwrap()), ("MCL_TEST_STARTED_AS", program.to_str().unwrap())];
+    let env = |program| [("MCL_TEST_VOLUME_THAT_MAY_GO", volume.to_str().unwrap()), ("MCL_TEST_STARTED_AS", program)];
     let held = hold_locks(&r, &["aot-builder.lock"]);
-    r.exit(34, 0, &env);
-    assert!(r.wait_for("forked", 1, 10) && gone(r.pid_of("forked", 0), 30), "the builder waits: {:?}", r.builds());
-    let rec = BuildRecord::parse(&std::fs::read(r.record(34)).unwrap()).expect("a record");
-    assert!(rec.state == BuildState::Dropped && rec.why.contains("could-not-be-unmounted") && r.count("start") == 0, "{:?} {}", rec.state, rec.why);
+    for (i, program) in [program.to_str().unwrap(), ""].into_iter().enumerate() {
+        let tag = 34 + i as u8;
+        r.exit(tag, 0, &env(program));
+        assert!(r.wait_for("forked", i + 1, 10) && gone(r.pid_of("forked", i), 30), "the builder waits: {program:?} {:?}", r.builds());
+        let rec = BuildRecord::parse(&std::fs::read(r.record(tag)).unwrap()).expect("a record");
+        assert!(rec.state == BuildState::Dropped && rec.why.contains("could-not-be-unmounted") && r.count("start") == 0, "{program:?} {:?} {}", rec.state, rec.why);
+    }
     drop(held);
-    r.exit(34, 1, &env);
+    r.exit(34, 1, &env(program.to_str().unwrap()));
     assert!(r.wait_for("end", 1, 60), "control: with its turn free at once it builds: {:?}", r.builds());
 }
 

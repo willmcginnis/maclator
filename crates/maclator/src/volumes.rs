@@ -131,7 +131,8 @@ fn end_of_region(at: u64) -> Option<u64> {
 fn started_as() -> Option<std::ffi::CString> {
     #[cfg(test)]
     if let Some(p) = std::env::var_os("MCL_TEST_STARTED_AS") {
-        return cstring(std::path::Path::new(&p));
+        // (Empty: a file that is gone.)
+        return cstring(std::path::Path::new(&p)).filter(|p| !p.is_empty());
     }
     let mut b = [0u8; 4096];
     let n = unsafe { proc_pidpath(libc::getpid(), b.as_mut_ptr() as *mut libc::c_void, b.len() as u32) };
