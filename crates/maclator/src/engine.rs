@@ -691,9 +691,13 @@ static PROGRAM_PATH: crate::forksync::FOnceLock<String> = crate::forksync::FOnce
 /// for every spelling main hands it (absolute_program_path), so the spellings of one program are one program to the crash
 /// store, and one name run from two directories is two: `./name` and a name found on PATH come canonical already
 /// (main.rs resolve_path), but a bare name found only in the launch directory comes as that name, and a bundle's
-/// executable as a path inside the bundle, relative or not, maybe a link.
-pub(crate) fn set_program_path(path: &str) {
-    PROGRAM_PATH.get_or_init(|| absolute_program_path(path));
+/// executable as a path inside the bundle, relative or not, maybe a link. Where the sysroot or the overlay stands in for the
+/// path asked for (`asked`), it is the path the guest knows the program by, as a Mac's report has it, not the stand-in's.
+pub(crate) fn set_program_path(path: &str, asked: &str) {
+    PROGRAM_PATH.get_or_init(|| {
+        let host = absolute_program_path(path);
+        crate::paths::as_named(asked, &host).unwrap_or(host)
+    });
 }
 
 /// `path` made absolute (against this process's directory when it is relative) with its links resolved, as resolve_path
@@ -984,8 +988,14 @@ mod crash_report_tests {
     fn a_program_run_by_its_bare_name_is_known_by_its_full_path() {
         if let (Some(dir), Some(name), Some(out)) = (std::env::var_os("MCL_BARE_DIR"), std::env::var("MCL_BARE_NAME").ok(), std::env::var_os("MCL_BARE_OUT")) {
             std::env::set_current_dir(dir).unwrap();
+            if let Some(d) = std::env::var_os("MCL_BARE_SYSROOT") {
+                crate::paths::set_cache_dir(d.to_str().unwrap());
+            }
+            if let Some(d) = std::env::var_os("MCL_BARE_OVERLAY") {
+                crate::paths::set_overlay_root(d.to_str().unwrap()).unwrap();
+            }
             let target = crate::resolve_target(&name).unwrap();
-            set_program_path(target.executable());
+            set_program_path(target.executable(), &name);
             std::fs::write(out, report_key(&report_header("test", libc::SIGTRAP))).unwrap();
             return;
         }
@@ -1007,10 +1017,13 @@ mod crash_report_tests {
         std::fs::set_permissions(app.join("Resources/real-helper"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("../Resources/real-helper", app.join("MacOS/App")).unwrap();
         let out = root.join("key");
-        let key = |dir: &std::path::Path, name: &str| {
+        let key_with = |dir: &std::path::Path, name: &str, roots: &[(&str, &std::path::Path)]| {
             let _ = std::fs::remove_file(&out);
             let st = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", BARE, "--test-threads=1"])
+                .env_remove("MCL_BARE_SYSROOT")
+                .env_remove("MCL_BARE_OVERLAY")
+                .envs(roots.iter().copied())
                 .env("MCL_BARE_DIR", dir)
                 .env("MCL_BARE_NAME", name)
                 .env("MCL_BARE_OUT", &out)
@@ -1022,6 +1035,7 @@ mod crash_report_tests {
             assert!(st.success(), "{name} in {dir:?}: {st}");
             std::fs::read_to_string(&out).unwrap()
         };
+        let key = |dir: &std::path::Path, name: &str| key_with(dir, name, &[]);
         let full = |dir: &std::path::Path| std::fs::canonicalize(dir.join("Helper")).unwrap().to_string_lossy().into_owned();
         assert_eq!(key(&a, "./Helper"), full(&a), "control: ./Helper is known by its full path");
         assert_eq!(key(&a, "Helper"), full(&a), "Helper, run by its bare name, is known by its full path too");
@@ -1029,6 +1043,19 @@ mod crash_report_tests {
         let real = std::fs::canonicalize(app.join("Resources/real-helper")).unwrap().to_string_lossy().into_owned();
         assert_eq!(key(&a, "./App.app"), real, "a bundle's linked executable, the bundle run as ./App.app");
         assert_eq!(key(&a, "App.app"), real, "and run as App.app");
+        // With a sysroot or an overlay, a program the guest knows by another path than the host's is known by the guest's.
+        let (sysroot, overlay) = (root.join("sysroot"), root.join("overlay"));
+        for f in [sysroot.join("tools/Helper"), overlay.join("Library/Apple/usr/libexec/Helper")] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"not run").unwrap();
+        }
+        let roots = [("MCL_BARE_SYSROOT", sysroot.as_path()), ("MCL_BARE_OVERLAY", overlay.as_path())];
+        let physical = "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/tools/Helper";
+        for (asked, seen) in [(physical, physical), ("/System/Cryptexes/OS/System/Library/dyld/tools/Helper", physical), ("/System/Library/dyld/tools/Helper", "/System/Library/dyld/tools/Helper"), ("/Library/Apple/usr/libexec/Helper", "/Library/Apple/usr/libexec/Helper")] {
+            assert_eq!(key_with(&a, asked, &roots), seen, "{asked}");
+        }
+        assert_eq!(key_with(&a, &full(&sysroot.join("tools")), &roots), physical, "as a re-launched child is asked for it, by the host's path");
+        assert_eq!(key_with(&a, "./Helper", &roots), full(&a), "control: a program outside both");
     }
 
     #[test]

@@ -132,6 +132,16 @@ pub fn guest_path(path: &str) -> Option<String> {
     component_path(&guest).then(|| guest.to_string_lossy().into_owned())
 }
 
+/// The path the guest knows the file at the host's path `host` by, where the two differ: a file of the overlay by its name
+/// outside it, and one of the sysroot under the cache prefix it was asked for by (`asked`, as physical_prefix spells it), or,
+/// asked for by another path (a re-launched child is given the host's), under the directory the prefixes lead to on a Mac.
+pub fn as_named(asked: &str, host: &str) -> Option<String> {
+    guest_path(host).or_else(|| {
+        let below = host.strip_prefix(cache_dir()?.as_str())?;
+        (below.is_empty() || below.starts_with('/')).then(|| format!("{}{below}", physical_prefix(asked).unwrap_or(CACHE_PREFIXES[0])))
+    })
+}
+
 /// If `path` should be redirected, return the replacement.
 pub fn redirect(path: &str) -> Option<String> {
     if let Some(dir) = CACHE_DIR.lock().unwrap().clone() {
