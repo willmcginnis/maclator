@@ -3783,8 +3783,14 @@ impl Arena {
         }
         // Taken only when all of it fits: a request larger than what is left goes to the kernel and leaves the rest to others.
         let Some(sz) = args[2].checked_add(0x3fff).map(|s| s & !0x3fff) else { return false };
-        let take = |next: u64| next.checked_add(sz).filter(|&end| end <= self.size);
-        let Ok(off) = self.next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, take) else { return false };
+        let mut off = self.next.load(Ordering::SeqCst);
+        loop {
+            let Some(end) = off.checked_add(sz).filter(|&end| end <= self.size) else { return false };
+            match self.next.compare_exchange(off, end, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(now) => off = now,
+            }
+        }
         // The guest may have mapped something of its own there (a fixed mapping): that is not replaced. The arena goes on
         // past it, for the next request, and this one goes to the kernel.
         if let Err(past) = self.still_reserved(self.base + off, sz) {
@@ -3993,7 +3999,7 @@ mod arena_tests {
         let (a, p, len) = test_arena(1 << 20);
         let mut word = 0u64;
         let w = std::ptr::addr_of_mut!(word) as u64;
-        let mut ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| word);
+        let ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| unsafe { (w as *const u64).read_volatile() });
         assert_eq!(ask(0x4000), Some(a.base), "control: placed at the base");
         for big in [2 << 20, u64::MAX - 0x5000, u64::MAX] {
             assert_eq!(ask(big), None, "{big:#x} was placed");
@@ -4014,7 +4020,7 @@ mod arena_tests {
         unsafe { *(own as *mut u64) = 0x1122_3344 };
         let mut word = 0u64;
         let w = std::ptr::addr_of_mut!(word) as u64;
-        let mut ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| word);
+        let ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| unsafe { (w as *const u64).read_volatile() });
         assert_eq!(ask(0x4000), Some(a.base), "control: before the guest's memory");
         assert_eq!(ask(0x8000), None, "placed over the guest's memory");
         assert_eq!(unsafe { *(own as *const u64) }, 0x1122_3344, "the guest's memory was replaced");

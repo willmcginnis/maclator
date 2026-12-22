@@ -4,7 +4,6 @@
 
 use crate::macho::MachO;
 use maclator_core::cpu::Cpu;
-use std::ffi::CString;
 use std::os::unix::io::AsRawFd;
 
 /// Fixed load addresses keep AOT translations position-stable.
