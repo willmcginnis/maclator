@@ -2493,6 +2493,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             let _start = crate::engine::child_start();
             // With every translator lock held across it.
             let pid = crate::forksafe::fork();
+            crate::aot::forked();
             if pid < 0 {
                 set_err(cpu, unsafe { *libc::__error() } as u64);
             } else if pid == 0 {

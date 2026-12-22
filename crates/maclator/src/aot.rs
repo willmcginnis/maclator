@@ -59,8 +59,23 @@ static SAVED_COUNTS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// An execve came back: it failed, and the process runs on, so what it runs from here belongs in its profile at its
 /// next save (the save before the exec spent the process's one save).
 pub fn exec_failed() {
+    AFTER_FORK.store(false, Ordering::SeqCst);
     SAVED.store(false, Ordering::SeqCst);
 }
+
+/// A guest's fork came back, in the parent and in the child: both run on, so what each runs from here belongs in the
+/// profile at its next save too, which the save before the fork had spent. A program that forks may do so thousands of
+/// times (a shell), and a save reads every image's profile, so such a save is made only when at least AFTER_FORK_MIN blocks
+/// came since the last one: fewer are translated again in less time than the save takes.
+pub fn forked() {
+    AFTER_FORK.store(true, Ordering::SeqCst);
+    SAVED.store(false, Ordering::SeqCst);
+}
+
+/// Whether the next save is one `forked` allowed.
+static AFTER_FORK: AtomicBool = AtomicBool::new(false);
+/// The blocks that make a save after a fork worth its reads: as many as an image must grow by to be built again.
+const AFTER_FORK_MIN: u64 = AOT_GROWN_MIN as u64;
 
 /// A save (save_profile) is under way on some thread of this process: one at a time. After a failed execve a thread
 /// may ask to save while another thread's save, and the build it may make in this process (MACLATOR_AOT_SYNC), is
@@ -999,7 +1014,11 @@ fn save(goes_on: bool) {
     let n_imgs = IMAGES.lock().unwrap().len() as u64;
     let n_blocks = SEEN.lock().unwrap().iter().map(|s| s.len() as u64).sum::<u64>();
     let counts = (n_imgs << 40) | n_blocks.min((1 << 40) - 1);
-    if SAVED_COUNTS.load(Ordering::SeqCst) == counts {
+    let last = SAVED_COUNTS.load(Ordering::SeqCst);
+    if last == counts {
+        return;
+    }
+    if last != u64::MAX && AFTER_FORK.load(Ordering::SeqCst) && n_blocks < (last & ((1 << 40) - 1)) + AFTER_FORK_MIN {
         return;
     }
     let imgs = IMAGES.lock().unwrap().clone();

@@ -83,3 +83,34 @@ fn a_save_whose_write_failed_is_made_again() {
         assert!(!profile.exists(), "control: a save with nothing new wrote again");
     });
 }
+
+#[test]
+fn both_sides_of_a_fork_save_what_they_run_after_it() {
+    in_a_process_of_its_own("aot::save_tests::both_sides_of_a_fork_save_what_they_run_after_it", |store| {
+        let profile = image(store);
+        let saved = || read_profile(&profile).len() as u64;
+        // The guest's fork, its child saving after it ran `blocks`; how many blocks the profile then holds.
+        let fork = |blocks: std::ops::Range<u64>| {
+            let mut cpu = maclator_core::cpu::Cpu::new();
+            cpu.x[16] = 2; // SYS_FORK
+            crate::syscalls::handle_svc(&mut cpu);
+            if cpu.x[1] == 1 {
+                ran(blocks);
+                save_profile();
+                unsafe { libc::_exit(0) };
+            }
+            assert!(cpu.cf == 0, "the fork");
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(cpu.x[0] as libc::pid_t, &mut st, 0) }, cpu.x[0] as libc::pid_t);
+            assert_eq!(st, 0, "the child");
+            saved()
+        };
+        let many = AFTER_FORK_MIN;
+        ran(0..1);
+        assert_eq!(fork(1..2), 1, "a child that ran a block or two saves nothing: it costs more than it spares");
+        assert_eq!(fork(100..100 + many), 1 + many, "the child's blocks are saved at its end");
+        ran(5000..5000 + many);
+        save_profile();
+        assert_eq!(saved(), 1 + 2 * many, "the parent's blocks since its fork are saved at its end, beside the child's");
+    });
+}
