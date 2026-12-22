@@ -939,6 +939,19 @@ fn read_profile(path: &std::path::Path) -> BTreeSet<u64> {
     s
 }
 
+/// Write a profile through a temporary file of this process's own, renamed into place: a reader finds the old one or the
+/// new one whole, and a process ended while it writes, or a write the volume has no room for, leaves the old one. One such
+/// save at a time runs in a process (SAVE_RUNNING), so the name is its own. The temporary file of a process that was ended
+/// there is swept with the builders' (`sweep_stale_tmps`).
+fn write_profile(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("profile.{}.tmp", std::process::id()));
+    let r = create_private(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 /// Save this run's profile; if an image has no translation that this run could load, and none has been made or tried
 /// for it, or its profile has outgrown the one it has (see "One build per image" below), build it in a background
 /// (forked) process. For a process that is ending: that builder is its child.
@@ -1032,7 +1045,7 @@ fn save(goes_on: bool) {
             }
             // Retire what this image left at other bases only once its new profile is written: under disk pressure
             // the write can fail, and the old entry is then all there is.
-            if std::fs::write(&path, buf).is_ok() {
+            if write_profile(&path, &buf).is_ok() {
                 retire_superseded(&dir, &img.key, "save_profile");
             }
         }
@@ -1808,17 +1821,19 @@ fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -
     Turn::Dropped("its turn did not come")
 }
 
-/// A builder's temporary file: `<key>.aot.<pid>.tmp`, or `<key>.aot.tmp` from before upstream #7.
-fn is_builder_tmp(name: &str) -> bool {
+/// A builder's temporary file, `<key>.aot.<pid>.tmp` (or `<key>.aot.tmp` from before upstream #7), or a save's,
+/// `<key>.profile.<pid>.tmp`.
+fn is_store_tmp(name: &str) -> bool {
     let Some(s) = name.strip_suffix(".tmp") else { return false };
     if s.ends_with(".aot") {
         return true;
     }
-    s.rsplit_once('.').is_some_and(|(stem, pid)| stem.ends_with(".aot") && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    s.rsplit_once('.')
+        .is_some_and(|(stem, pid)| (stem.ends_with(".aot") || stem.ends_with(".profile")) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Remove the temporary files of builders that died: older than AOT_TMP_STALE_S (no live builder's is that old). How
-/// many went.
+/// Remove the temporary files of builders and saves that died: older than AOT_TMP_STALE_S (no live builder's is that old,
+/// and a save writes its own at once). How many went.
 fn sweep_stale_tmps(dir: &std::path::Path) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let now = std::time::SystemTime::now();
@@ -1826,12 +1841,12 @@ fn sweep_stale_tmps(dir: &std::path::Path) -> usize {
     for ent in rd.flatten() {
         let name = ent.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !is_builder_tmp(name) {
+        if !is_store_tmp(name) {
             continue;
         }
         let age = ent.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
         if age.is_some_and(|a| a.as_secs() >= AOT_TMP_STALE_S) && std::fs::remove_file(ent.path()).is_ok() {
-            trace_build(format_args!("removed {name}, left by a builder that died"));
+            trace_build(format_args!("removed {name}, left by a process that died"));
             gone += 1;
         }
     }
@@ -2916,6 +2931,10 @@ mod once_tests;
 mod map_tests;
 
 #[cfg(test)]
+#[path = "aot_save_tests.rs"]
+mod save_tests;
+
+#[cfg(test)]
 mod map_unit_tests {
     use super::*;
     use std::os::unix::io::AsRawFd;
@@ -3303,22 +3322,23 @@ mod build_record_tests {
     }
 
     #[test]
-    fn only_old_builder_temporary_files_are_swept() {
+    fn only_old_temporary_files_of_builders_and_saves_are_swept() {
         let d = std::env::temp_dir().join(format!("mcl-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let names = ["k.aot.123.tmp", "k.aot.tmp", "k.aot.9.tmp", "k.profile.123.tmp", "k.aot", "k.aot.x.tmp", "done.123.tmp", "k.aot.123.tmp.keep"];
+        let new = ["k.aot.9.tmp", "k.profile.9.tmp"];
+        let names = ["k.aot.123.tmp", "k.aot.tmp", "k.aot.9.tmp", "k.profile.123.tmp", "k.profile.9.tmp", "k.profile", "k.aot", "k.aot.x.tmp", "done.123.tmp", "k.aot.123.tmp.keep"];
         for n in names {
             std::fs::write(d.join(n), b"x").unwrap();
         }
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(AOT_TMP_STALE_S + 60);
-        for n in names.iter().filter(|n| **n != "k.aot.9.tmp") {
+        for n in names.iter().filter(|n| !new.contains(n)) {
             std::fs::File::options().write(true).open(d.join(n)).unwrap().set_modified(old).unwrap();
         }
         sweep_stale_tmps(&d);
         let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, vec!["done.123.tmp", "k.aot", "k.aot.123.tmp.keep", "k.aot.9.tmp", "k.aot.x.tmp", "k.profile.123.tmp"], "an old builder's temporary file goes; a new one and anything else stays");
+        assert_eq!(left, vec!["done.123.tmp", "k.aot", "k.aot.123.tmp.keep", "k.aot.9.tmp", "k.aot.x.tmp", "k.profile", "k.profile.9.tmp"], "an old builder's or save's temporary file goes; a new one and anything else stays");
         std::fs::remove_dir_all(&d).ok();
     }
 
