@@ -295,7 +295,10 @@ pub(crate) fn guest_environment(exec: &Result<Vec<String>, NotRead>) -> (Vec<Str
             (out, line)
         }
         Err(e) => {
-            let out = std::env::vars()
+            // An entry that is not UTF-8 (a reason the kernel's was refused) is passed with what is not replaced: std's vars()
+            // would end the program at its start for one.
+            let out = std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
                 .filter(|(k, _)| !k.starts_with("MACLATOR_") || PASSED.contains(&k.as_str()))
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
@@ -552,6 +555,35 @@ mod tests {
     fn an_entry_that_is_not_utf8_gives_none() {
         let (d, offs, a1) = kernel_area("/p", &[b"p"], &[b"A=\xff"], &APPLE);
         assert!(matches!(parse(&d, 1, &at_all(&offs), None, Some(a1)), Err(NotRead::Refused(_))));
+    }
+
+    const NOT_TEXT: &str = "exec_env::tests::a_program_with_an_entry_that_is_not_utf8_still_starts";
+
+    /// A program started with one environment entry that is not UTF-8 gets an environment all the same: that entry with the
+    /// bytes that are not text replaced, every other as it was given.
+    #[test]
+    fn a_program_with_an_entry_that_is_not_utf8_still_starts() {
+        if std::env::var_os("MCL_NOT_TEXT_CHILD").is_some() {
+            let exec = exec_time();
+            println!("MCL-REFUSED {}", matches!(exec, Err(NotRead::Refused(_))));
+            for e in guest_environment(&exec).0 {
+                println!("MCL-GUEST-ENTRY {e}");
+            }
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", NOT_TEXT, "--test-threads=1", "--nocapture"]).env_clear();
+        cmd.env("MCL_NOT_TEXT_CHILD", "1").env("PLAIN", "caf\u{e9}").env("LATIN", std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "the program did not start: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert_eq!(line_after(&out, "MCL-REFUSED ").as_deref(), Some("true"), "control: the kernel's list was refused for that entry");
+        let got = lines_after(&out, "MCL-GUEST-ENTRY ");
+        for want in ["PLAIN=caf\u{e9}", "LATIN=caf\u{fffd}", "MCL_NOT_TEXT_CHILD=1"] {
+            assert!(got.iter().any(|e| e == want), "no {want:?} in {got:?}");
+        }
     }
 
     fn live(v: &[(&str, &str)]) -> Vec<(String, String)> {
