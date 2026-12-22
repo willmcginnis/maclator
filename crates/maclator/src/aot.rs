@@ -1670,7 +1670,7 @@ fn trace_build(what: std::fmt::Arguments) {
 /// The builder process, once forked: in its own session at background priority (CPU and I/O); every signal it can
 /// take at its default action and unblocked, so it ends when it is told to (it runs no guest code, so the guest's
 /// handlers, which the fork kept, would only swallow a SIGTERM or a deadline's signal), but SIGUSR1/SIGUSR2, which are
-/// the translator's own dumps; no core file; nothing the program had open but stdio and the dump pipe (a builder that
+/// the translator's own dumps, and SIGXFSZ, ignored; no core file; the program's limit on a file's size raised; nothing the program had open but stdio and the dump pipe (a builder that
 /// kept them would hold the program's lock files and sockets while it waits and builds, and a restarted program could
 /// not take them back); and an alarm that ends it if it has not got its turn and finished by then.
 unsafe fn become_background_builder() {
@@ -1691,6 +1691,14 @@ unsafe fn become_background_builder() {
         files.rlim_cur = files.rlim_max.min(1024);
         libc::setrlimit(libc::RLIMIT_NOFILE, &files);
     }
+    // Nor its limit on a file's size: a translation runs to tens of MiB. Where even the hard limit is too small, the write
+    // fails (EFBIG) rather than ending the builder by SIGXFSZ.
+    let mut size: libc::rlimit = std::mem::zeroed();
+    if libc::getrlimit(libc::RLIMIT_FSIZE, &mut size) == 0 && size.rlim_cur < size.rlim_max {
+        size.rlim_cur = size.rlim_max;
+        libc::setrlimit(libc::RLIMIT_FSIZE, &size);
+    }
+    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     libc::alarm(AOT_WAIT_MAX.as_secs() as libc::c_uint + AOT_BUILD_WALL_S);
 }
 
@@ -1880,13 +1888,13 @@ fn sweep_stale_tmps(dir: &std::path::Path) -> usize {
 }
 
 /// A failure that passes: no space, no descriptors, no memory, interrupted, a file gone, a write the volume could not
-/// complete. Such a build is deferred, not failed.
+/// complete, a program's own hard limit on a file's size (another program may have none). Such a build is deferred, not failed.
 fn is_transient(e: &std::io::Error) -> bool {
     // ENOENT: the temporary file was removed before its rename (the store cleared under the builder). EIO: the volume could
     // not write the file back (a sync refused with it, say); a later run may find it well.
     matches!(
         e.raw_os_error(),
-        Some(libc::ENOSPC | libc::EDQUOT | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR | libc::ENOENT | libc::EIO)
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EAGAIN | libc::EINTR | libc::ENOENT | libc::EIO)
     )
 }
 

@@ -24,7 +24,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
     "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK", "MCL_ONCE_GOES_ON",
-    "MCL_ONCE_IGNORES_SIGCHLD",
+    "MCL_ONCE_IGNORES_SIGCHLD", "MCL_ONCE_FSIZE",
     "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
     "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
     "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_REPLACE_HOW", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY",
@@ -491,6 +491,15 @@ fn exit_in_child() {
         let (s2, e2) = map_code(CODE_AT_SLID);
         register_main(&path_of(tag2), uuid(tag2), s2, e2, vec![s2]);
         note_translated(s2);
+    }
+    // MCL_ONCE_FSIZE ("<soft> <hard>", bytes; a hard limit of 0: as it is): the program's limit on the size of a file it writes.
+    if let Ok(v) = std::env::var("MCL_ONCE_FSIZE") {
+        let (soft, hard) = v.split_once(' ').unwrap();
+        let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut l) }, 0);
+        l.rlim_cur = soft.parse().unwrap();
+        l.rlim_max = if hard == "0" { l.rlim_max } else { hard.parse().unwrap() };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &l) }, 0);
     }
     // MCL_ONCE_NOLOAD: an exit before the store was read (an image registered after the last load, say).
     if std::env::var_os("MCL_ONCE_NOLOAD").is_none() {
@@ -1824,4 +1833,25 @@ fn a_guest_dup2_onto_a_free_number_waits_while_a_save_has_the_store_open() {
     assert_eq!(f[9], "0", "control and claim: the save reached its fork, the dup2 still waiting: {text}");
     assert_eq!(f[3], "false", "the guest's dup2 waited while the save had the store open: {text}");
     assert_eq!((f[5], f[7]), (f[1], "true"), "and then took effect, /dev/null at that number: {text}");
+}
+
+/// The builder of a program with a small limit on a file's size (a shell's `ulimit -f`) builds all the same: the limit is
+/// the program's, not its translation's. Where the hard limit is small too, the build fails and is put off, not given up
+/// (another program may have no such limit), and the builder is not ended by SIGXFSZ.
+#[test]
+fn a_programs_file_size_limit_is_not_its_builders() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_programs_file_size_limit_is_not_its_builders", "fsize");
+    // The smallest translation is larger than this (its code starts 16 KiB in); the profile and the build log are not.
+    r.exit(71, 0, &[("MCL_ONCE_FSIZE", "4096 0")]);
+    assert!(r.wait_for("end", 1, 60), "the soft limit alone: no build was finished: {:?}", r.builds());
+    r.exit(72, 0, &[("MCL_ONCE_FSIZE", "4096 4096")]);
+    assert!(r.wait_for("fail", 1, 60), "the hard limit too: the builder did not see its write fail: {:?}", r.builds());
+    let record = r.cache().join(format!("{}.{}.build", identity_prefix(&key_of(72)).unwrap(), format_tag()));
+    let state = || std::fs::read(&record).ok().and_then(|b| BuildRecord::parse(&b)).map(|b| b.state);
+    let until = Instant::now() + Duration::from_secs(30);
+    while state() == Some(BuildState::Building) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(state(), Some(BuildState::Deferred), "and the build was not put off");
 }
