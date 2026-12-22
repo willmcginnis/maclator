@@ -2601,6 +2601,11 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 sysctl_name2oid(cpu, n, &args);
                 return;
             }
+            // sysctl's own questions about a MIB made up for a name the host lacks: the host does not know it.
+            if let Some(parts) = mib.as_deref().and_then(synthetic_meta) {
+                sysctl_finish(cpu, sysctl_parts(&parts, args[2], args[3], args[4], args[5]));
+                return;
+            }
             if let Some(a) = mib.as_deref().and_then(|m| sysctl_mib_answer(m, host_oid2name)) {
                 if TRACE.load(Ordering::Relaxed) {
                     eprintln!("[sysctl] #{n} mib {:?} overridden: {a:?}", mib.as_deref().unwrap_or_default());
@@ -2965,6 +2970,42 @@ fn synthetic_name(mib: &[i32]) -> Option<String> {
     (mib.len() == name.split('.').count() && mib.iter().all(|&x| x == mib[0])).then(|| name.clone())
 }
 
+/// The answer to sysctl {0, 1, mib...} (the MIB's name) or {0, 4, mib...} (its kind and format) for one of the synthetic
+/// MIBs, which `sysctl -a` and sysctlbyname's users ask next: in the pieces XNU hands it out in (sysctl_sysctl_name: each
+/// component, each dot, the NUL; sysctl_sysctl_oidfmt: the kind, then the format). None for any other question.
+fn synthetic_meta(mib: &[i32]) -> Option<Vec<Vec<u8>>> {
+    // sys/sysctl.h: CTLTYPE_*, CTLFLAG_RD, _KERN, _LOCKED, _OID2 and _PERMANENT, as kern_mib.c declares every such name.
+    const READ_ONLY: u32 = 0x8000_0000 | 0x0100_0000 | 0x0080_0000 | 0x0040_0000 | 0x0020_0000;
+    let (0, what, of) = (*mib.first()?, *mib.get(1)?, &mib[2..]) else { return None };
+    if of.first().is_none_or(|&n| n > -2) {
+        return None;
+    }
+    let name = synthetic_name(of)?;
+    match what {
+        1 => {
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            for c in name.split('.') {
+                if !parts.is_empty() {
+                    parts.push(b".".to_vec());
+                }
+                parts.push(c.as_bytes().to_vec());
+            }
+            parts.push(vec![0]);
+            Some(parts)
+        }
+        4 => {
+            let (kind, format) = match sysctl_override(&name)? {
+                SysctlAnswer::Str(_) => (3, "A"),
+                SysctlAnswer::Quad(_) => (4, "Q"),
+                SysctlAnswer::Int(_) | SysctlAnswer::Fails(_) => (2, "I"),
+                SysctlAnswer::Absent => return None,
+            };
+            Some(vec![(kind | READ_ONLY).to_le_bytes().to_vec(), [format.as_bytes(), &[0]].concat()])
+        }
+        _ => None,
+    }
+}
+
 /// The host kernel's name for MIB `mib` (XNU's oid2name, __sysctl {0, 1, mib...}); None when it
 /// has none. An unknown entry is named by its number ("hw.8"), which matches no override.
 fn host_oid2name(mib: &[i32]) -> Option<String> {
@@ -3038,6 +3079,33 @@ fn sysctl_copyout(oldp: u64, oldlenp: u64, query: u64, answer: impl FnOnce(u64) 
         return Err(efault);
     }
     crate::guestmem::write_u64(oldlenp, bytes.len() as u64).then_some(()).ok_or(efault)
+}
+
+/// Hand back an answer XNU gives in pieces (one SYSCTL_OUT each: sysctl_old_user, then sys_sysctl): as sysctl_copyout, but
+/// the pieces before the first the buffer has no room for are written, and oldlen is then their length, with ENOMEM. A
+/// write to it is EPERM first (sysctl_reply).
+fn sysctl_parts(parts: &[Vec<u8>], oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> Result<(), u64> {
+    let (efault, enomem) = (libc::EFAULT as u64, libc::ENOMEM as u64);
+    if newp != 0 && newlen != 0 {
+        return Err(libc::EPERM as u64);
+    }
+    if oldlenp == 0 {
+        return if oldp == 0 { Ok(()) } else { Err(enomem) };
+    }
+    let oldlen = crate::guestmem::read_u64(oldlenp).ok_or(efault)?;
+    let mut done = 0u64;
+    for p in parts {
+        if oldp != 0 {
+            if oldlen - done < p.len() as u64 {
+                return Err(if crate::guestmem::write_u64(oldlenp, done) { enomem } else { efault });
+            }
+            if !guest_copyout(oldp + done, p, crate::guestmem::write) {
+                return Err(efault);
+            }
+        }
+        done += p.len() as u64;
+    }
+    crate::guestmem::write_u64(oldlenp, done).then_some(()).ok_or(efault)
 }
 
 fn sysctl_finish(cpu: &mut Cpu, r: Result<(), u64>) {
@@ -5650,6 +5718,44 @@ mod tests {
     }
 
     /// A POSIX shared-memory object of `size` bytes, made and unlinked here; its fd (open).
+    #[test]
+    fn a_synthetic_mib_is_named_and_described_as_the_kernel_does_a_real_one() {
+        // Asked as `sysctl` asks, for a name an arm64 kernel has: of the synthetic MIB through the engine, and of the
+        // kernel's own MIB from the kernel. Where this Mac's kernel has the name (Apple silicon) the two must agree in
+        // every answer, whatever room the buffer has.
+        let name = "hw.optional.arm.FEAT_LSE";
+        let ask = |mib: &[i32], what: i32, room: Option<u64>| -> (Result<u64, u64>, u64, Vec<u8>) {
+            let q: Vec<i32> = [0, what].iter().chain(mib).copied().collect();
+            let mut buf = [0x5au8; 64];
+            let mut len = room.unwrap_or(0);
+            let oldp = if room.is_some() { buf.as_mut_ptr() as u64 } else { 0 };
+            let mut cpu = Cpu::new();
+            bsd(&mut cpu, 202, [q.as_ptr() as u64, q.len() as u64, oldp, &mut len as *mut u64 as u64, 0, 0, 0, 0]);
+            (if cpu.cf == 0 { Ok(cpu.x[0]) } else { Err(cpu.x[0]) }, len, buf.to_vec())
+        };
+        let made = synthetic_mib(name);
+        let (r, len, buf) = ask(&made, 1, Some(64));
+        assert_eq!((r, len, &buf[..25]), (Ok(0), 25, &b"hw.optional.arm.FEAT_LSE\0"[..]), "its name");
+        let (r, len, buf) = ask(&made, 4, Some(64));
+        assert_eq!((r, len, &buf[..6]), (Ok(0), 6, &[2, 0, 0xe0, 0x81, b'I', 0][..]), "its kind and format");
+        let c = std::ffi::CString::new(name).unwrap();
+        let mut real = [0i32; 12];
+        let mut n: libc::size_t = 12;
+        if unsafe { libc::sysctlnametomib(c.as_ptr(), real.as_mut_ptr(), &mut n) } == 0 {
+            for what in [1, 4] {
+                for room in [None, Some(64), Some(25), Some(24), Some(6), Some(5), Some(4), Some(3), Some(0)] {
+                    assert_eq!(ask(&made, what, room), ask(&real[..n], what, room), "question {what}, room {room:?}: the synthetic MIB and the kernel's");
+                }
+            }
+        } else {
+            eprintln!("NOTE: this Mac's kernel has no {name}; the comparison with its answers is not made");
+        }
+        // Not ours: another question, a MIB never made, and a real one.
+        for mib in [&[0, 5, made[0], made[0], made[0], made[0]][..], &[0, 1, -900, -900], &[0, 1, 6, 1], &[0, 4], &[0, 1]] {
+            assert_eq!(synthetic_meta(mib), None, "{mib:?}");
+        }
+    }
+
     fn shm_object(tag: &str, size: i64) -> i32 {
         let name = std::ffi::CString::new(format!("/mcl-{}-{}", tag, std::process::id())).unwrap();
         unsafe {
