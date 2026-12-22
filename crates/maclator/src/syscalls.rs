@@ -3685,6 +3685,12 @@ impl Arena {
         let Some(sz) = args[2].checked_add(0x3fff).map(|s| s & !0x3fff) else { return false };
         let take = |next: u64| next.checked_add(sz).filter(|&end| end <= self.size);
         let Ok(off) = self.next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, take) else { return false };
+        // The guest may have mapped something of its own there (a fixed mapping): that is not replaced. The arena goes on
+        // past it, for the next request, and this one goes to the kernel.
+        if let Err(past) = self.still_reserved(self.base + off, sz) {
+            self.next.fetch_max(((past - self.base).saturating_add(0x3fff) & !0x3fff).min(self.size), Ordering::SeqCst);
+            return false;
+        }
         // Made through a word of the engine's own: the guest's is written once the memory is there. If it cannot be, the
         // kernel is asked as the guest asked, and answers for it.
         let mut at = self.base + off;
@@ -3703,6 +3709,34 @@ impl Arena {
             eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}{}", r.rax, if r.rax == 0 { " (the address word cannot be written)" } else { "" });
         }
         false
+    }
+
+    /// Whether [at, at + len) is all reservation still (mapped, with no access); else the end of the first mapping there that
+    /// is not. (One the guest made with no access either is not told apart.)
+    fn still_reserved(&self, at: u64, len: u64) -> Result<(), u64> {
+        extern "C" {
+            fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
+        }
+        const VM_REGION_BASIC_INFO_64: i32 = 9;
+        let mut here = at;
+        while here < at + len {
+            let (mut start, mut size, mut obj) = (here, 0u64, 0u32);
+            let mut info = [0i32; 9];
+            let mut count = info.len() as u32;
+            let kr = unsafe { mach_vm_region(crate::guestmem::task(), &mut start, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut obj) };
+            if kr != 0 {
+                return Err(at + len);
+            }
+            // info[0] is its protection. A gap (the guest unmapped a part) is no reservation either.
+            if start > here {
+                return Err(start);
+            }
+            if info[0] != 0 {
+                return Err(start + size);
+            }
+            here = start + size;
+        }
+        Ok(())
     }
 
     /// Put the reservation back over a piece that was allocated and is not used. (The piece is not handed out again.)
@@ -3866,6 +3900,25 @@ mod arena_tests {
         }
         assert_eq!(ask(0x4000), Some(a.base + 0x4000), "a request too large used the arena up");
         assert_eq!(ask((1 << 20) - 0x8000), Some(a.base + 0x8000), "control: exactly what is left fits");
+        unsafe { libc::munmap(p as *mut libc::c_void, len) };
+    }
+
+    /// Memory the guest mapped for itself inside the arena is not replaced by a later allocation placed there: that one goes to
+    /// the kernel, and the next is placed past the guest's.
+    #[test]
+    fn an_allocation_does_not_replace_what_the_guest_mapped_in_the_arena() {
+        let (a, p, len) = test_arena(1 << 20);
+        let own = a.base + 0x6000;
+        let m = unsafe { libc::mmap(own as *mut _, 0x3000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0) };
+        assert_eq!(m as u64, own, "mmap");
+        unsafe { *(own as *mut u64) = 0x1122_3344 };
+        let mut word = 0u64;
+        let w = std::ptr::addr_of_mut!(word) as u64;
+        let mut ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| word);
+        assert_eq!(ask(0x4000), Some(a.base), "control: before the guest's memory");
+        assert_eq!(ask(0x8000), None, "placed over the guest's memory");
+        assert_eq!(unsafe { *(own as *const u64) }, 0x1122_3344, "the guest's memory was replaced");
+        assert_eq!(ask(0x4000), Some(a.base + 0xc000), "the next is not placed past the guest's memory");
         unsafe { libc::munmap(p as *mut libc::c_void, len) };
     }
 
