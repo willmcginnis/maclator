@@ -24,7 +24,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
     "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK", "MCL_ONCE_GOES_ON",
-    "MCL_ONCE_IGNORES_SIGCHLD", "MCL_ONCE_FSIZE",
+    "MCL_ONCE_IGNORES_SIGCHLD", "MCL_ONCE_FSIZE", "MCL_TEST_AOT_READ_ERRNO",
     "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
     "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
     "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_REPLACE_HOW", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY",
@@ -1901,4 +1901,23 @@ fn a_store_removed_while_a_builder_waits_stays_removed() {
     }
     assert!(ended, "the builder ran on without a store");
     assert!(!r.cache().exists(), "the store was made again");
+}
+
+/// A rebuild that cannot read the translation it would replace, for a reason that passes (EIO), leaves it as it is and is put
+/// off: one made without it would lack the blocks only it covers.
+#[test]
+fn a_rebuild_that_cannot_read_the_old_translation_leaves_it() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_rebuild_that_cannot_read_the_old_translation_leaves_it", "eio");
+    r.exit(75, 1, &[("MACLATOR_AOT_SYNC", "1")]);
+    let (path, blocks) = r.translation(75);
+    assert_eq!(blocks, vec![CODE_AT, CODE_AT + 4], "control: the first translation");
+    let old = std::fs::read(&path).unwrap();
+    std::fs::remove_file(r.cache().join(format!("{}.profile", key_of(75)))).unwrap();
+    r.exit(75, 7, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BOOT", "a-later-boot"), ("MCL_TEST_AOT_READ_ERRNO", "5")]);
+    assert_eq!((r.count("start"), r.count("fail")), (2, 1), "a build was begun and failed: {:?}", r.builds());
+    assert!(std::fs::read(&path).unwrap() == old, "the old translation was replaced");
+    assert_eq!(BuildRecord::parse(&std::fs::read(r.record(75)).unwrap()).map(|b| b.state), Some(BuildState::Deferred), "the record");
+    r.exit(75, 7, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BOOT", "a-boot-after-that")]);
+    assert_eq!(r.translation(75).1, vec![CODE_AT, CODE_AT + 4, CODE_AT + 28], "control: read again, it is built upon");
 }

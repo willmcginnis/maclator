@@ -662,6 +662,11 @@ fn validated(_own: &crate::syscalls::OwnDescriptors, path: &std::path::Path, sta
         return Ok(None);
     }
     let mut head = [0u8; 32];
+    // Tests: MCL_TEST_AOT_READ_ERRNO=<n> makes the reads of a translation fail with errno n.
+    #[cfg(test)]
+    if let Some(n) = std::env::var("MCL_TEST_AOT_READ_ERRNO").ok().and_then(|v| v.parse::<i32>().ok()) {
+        return Err(std::io::Error::from_raw_os_error(n));
+    }
     match f.read_exact(&mut head) {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         r => r?,
@@ -2306,10 +2311,30 @@ pub fn build_standalone(path: &str) -> std::io::Result<usize> {
     if !owned_dir(&cache_dir(), unsafe { libc::geteuid() }) {
         return Err(std::io::Error::other("the cache directory is not ours alone"));
     }
+    // In a builder's turn, like any other: one that published meanwhile would otherwise be replaced by a translation made
+    // without what it covers.
+    let _turn = builder_turn(&cache_dir())?;
     let prof = read_profile(&file_for(&img, "profile"));
     build(&img, &prof)?;
     let n = load_count(&file_for(&img, "aot"));
     Ok(n)
+}
+
+/// The builder lock, waited for however long the builder that has it takes (a command run by hand can be interrupted).
+fn builder_turn(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let lock = open_store_file(&dir.join("aot-builder.lock"), true)?;
+    if !try_lock(&lock) {
+        eprintln!("maclator: waiting for another build in this cache to end");
+        let mut l = whole_file_lock(libc::F_WRLCK as libc::c_short);
+        while unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLKW, &mut l) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(lock)
 }
 
 fn load_count(p: &std::path::Path) -> usize {

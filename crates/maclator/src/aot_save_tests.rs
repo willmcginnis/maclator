@@ -156,3 +156,39 @@ fn a_spawn_that_replaces_the_process_saves_first() {
         assert_eq!(read_profile(&profile).len(), 5, "the program ran on and saved nothing more");
     });
 }
+
+#[test]
+fn a_translation_made_by_hand_waits_for_the_builder() {
+    in_a_process_of_its_own("aot::save_tests::a_translation_made_by_hand_waits_for_the_builder", |store| {
+        let lock = std::ffi::CString::new(store.join("aot-builder.lock").to_str().unwrap()).unwrap();
+        let (mut held, mut release) = ([0i32; 2], [0i32; 2]);
+        assert!(unsafe { libc::pipe(held.as_mut_ptr()) == 0 && libc::pipe(release.as_mut_ptr()) == 0 }, "pipes");
+        // Another process has the turn until it is told to end (a record lock is its process's). It makes system calls only.
+        let mut l = whole_file_lock(libc::F_WRLCK as libc::c_short);
+        let other = unsafe { libc::fork() };
+        if other == 0 {
+            unsafe {
+                libc::alarm(60);
+                let fd = libc::open(lock.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+                let mut b = [(fd >= 0 && libc::fcntl(fd, libc::F_SETLK, &mut l) == 0) as u8];
+                libc::write(held[1], b.as_ptr().cast(), 1);
+                libc::read(release[0], b.as_mut_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        assert!(other > 0, "fork");
+        let mut b = [0u8];
+        assert!(unsafe { libc::read(held[0], b.as_mut_ptr().cast(), 1) } == 1 && b[0] == 1, "control: the other process has the lock");
+        let build = std::thread::spawn(|| build_standalone("/usr/bin/true"));
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let waited = !build.is_finished();
+        let made = || std::fs::read_dir(store).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".aot")).count();
+        let before = made();
+        unsafe { libc::write(release[1], b.as_ptr().cast(), 1) };
+        let blocks = build.join().unwrap().expect("the translation");
+        let mut st = 0;
+        unsafe { libc::waitpid(other, &mut st, 0) };
+        assert!(waited && before == 0, "it did not wait for the builder ({before} translations made meanwhile)");
+        assert!(blocks > 0 && made() == 1, "control: with the turn it is made ({blocks} blocks)");
+    });
+}
