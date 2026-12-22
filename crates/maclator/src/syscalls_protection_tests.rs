@@ -14,7 +14,9 @@ fn call(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: 
 }
 
 /// As `call`, with receive options (`receive`: the trailer asked for), and with the answer received by a call of its own
-/// (`apart`), as after an interrupted receive.
+/// (`apart`), as after an interrupted receive. For that the first call receives too, into a header's room with
+/// MACH_RCV_LARGE, which leaves the answer in its queue: the kernel ends a process that sends such a request without
+/// receiving (EXC_GUARD, kGUARD_EXC_INVALID_OPTIONS).
 fn call_with(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: &[(usize, u64)], receive: u64, apart: bool) -> [u8; 256] {
     extern "C" {
         fn mig_get_reply_port() -> u32;
@@ -34,11 +36,12 @@ fn call_with(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], lo
     let reply = unsafe { mig_get_reply_port() } as u64;
     let bits = 19 | 21 << 8 | if port.is_some() { 1 << 31 } else { 0 }; // COPY_SEND, MAKE_SEND_ONCE, MACH_MSGH_BITS_COMPLEX
     let mut cpu = Cpu::new();
-    // MACH_SEND_MSG, MACH_RCV_MSG, MACH64_SEND_KOBJECT_CALL
-    let options = 1 | 1 << 33 | if apart { 0 } else { 2 | receive };
-    cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, options, bits | (size as u64) << 32, task() | reply << 32, (id as u64) << 32, port.is_some() as u64 | reply << 32, 256, 0]);
+    // MACH_SEND_MSG, MACH_RCV_MSG, MACH64_SEND_KOBJECT_CALL; MACH_RCV_LARGE and MACH_RCV_TOO_LARGE
+    let (large, room, answer) = if apart { (4, 24, 0x1000_4004) } else { (receive, 256, 0) };
+    let options = 1 | 2 | 1 << 33 | large;
+    cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, options, bits | (size as u64) << 32, task() | reply << 32, (id as u64) << 32, port.is_some() as u64 | reply << 32, room, 0]);
     mach_trap(&mut cpu, 47);
-    assert_eq!(cpu.x[0], 0, "message {id}: the mach_msg2 itself");
+    assert_eq!(cpu.x[0], answer, "message {id}: the mach_msg2 itself");
     if apart {
         assert_eq!(word(&m.0, 20), 0, "control: message {id} has no answer yet");
         cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, 2 | receive, 0, 0, 0, reply << 32, 256, 0]);
