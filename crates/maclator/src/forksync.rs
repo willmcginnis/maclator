@@ -76,6 +76,12 @@ pub(crate) fn held_count() -> u32 {
     HELD.with(|h| h.get())
 }
 
+/// The writes this thread keeps while it holds a lock.
+#[cfg(test)]
+pub(crate) fn kept_writes() -> usize {
+    DEFERRED.with(|d| d.borrow().len())
+}
+
 /// In the fork child, on the forking thread, after every lock was made fresh: it holds none.
 /// Safety: only from forksafe::fork's child branch (see ForkHeld).
 pub(crate) unsafe fn reset_held_in_child() {
@@ -479,6 +485,10 @@ fn write_all(fd: i32, mut b: &[u8]) {
 pub fn write_out(fd: i32, mut s: String, newline: bool) {
     if newline {
         s.push('\n');
+    }
+    // (Nothing to write; kept, it would count nothing towards DEFER_CAP and be there all the same.)
+    if s.is_empty() {
+        return;
     }
     if held_count() > 0 && !DIRECT.with(|d| d.get()) {
         let len = s.len();

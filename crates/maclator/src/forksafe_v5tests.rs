@@ -234,7 +234,8 @@ fn scenario_usr2_under_lock() {
 
 /// 1 MiB written by a thread that holds jit::TRANSLATE: once it lets go, less than 1 MiB reaches
 /// the file, and the last line says how many bytes were dropped. The control: the same 1 MiB
-/// written with no lock held arrives whole.
+/// written with no lock held arrives whole. A write of nothing, which counts nothing towards the
+/// bound, is not kept.
 #[test]
 fn output_kept_under_a_lock_is_bounded_and_the_drop_is_reported() {
     let dir = std::env::temp_dir();
@@ -256,6 +257,13 @@ fn output_kept_under_a_lock_is_bounded_and_the_drop_is_reported() {
         let _ = std::fs::remove_file(&p);
         s
     };
+    {
+        let _g = crate::jit::TRANSLATE.lock().unwrap();
+        for text in ["", "z", ""] {
+            crate::forksync::write_out(-1, text.into(), false);
+        }
+        assert_eq!(crate::forksync::kept_writes(), 1, "of a write of one byte and two of none");
+    }
     let free = run(false);
     assert_eq!(free.len(), 1 << 20, "control: 1 MiB written with no lock held did not arrive whole");
     let kept = run(true);
@@ -284,7 +292,13 @@ fn the_scan_reads_nested_brackets_and_renamed_imports() {
          struct Tup(u8, [u16; 2], FCondvar);\n\
          static D: Tup = x;\n\
          struct Plain { pad: [u8; 4], n: u32 }\n\
-         static E: Plain = x;\n",
+         static E: Plain = x;\n\
+         static F: ([u8; 1], FMutex<()>) = ([0], FMutex::new(()));\n\
+         struct Sized<const N: usize = {1}> { lock: FMutex<()> }\n\
+         static G: Sized = x;\n\
+         static H: Option<Box<dyn Iterator<Item = StdM<u8>>>> = None;\n\
+         static I: (fn(u8) -> [u8; 2], Lk<u8>) = x;\n\
+         static J: ([u8; 1], u8) = ([0], 1); struct After { lock: FMutex<()> }\n",
     )];
     let sc = super::v4tests::scan(fake);
     let has = |v: &Vec<String>, n: &str| v.iter().any(|s| s == n || s.starts_with(&format!("{n}:")));
@@ -293,4 +307,10 @@ fn the_scan_reads_nested_brackets_and_renamed_imports() {
     assert!(has(&sc.locks, "fake::B"), "FMutex imported as Lk: {:?}", sc.locks);
     assert!(has(&sc.std_sync, "fake::C"), "std's Mutex imported as StdM: {:?}", sc.std_sync);
     assert!(!has(&sc.held_in_struct, "fake::E"), "control: a struct with no lock read as holding one: {:?}", sc.held_in_struct);
+    for (name, what) in [("fake::F", "after a `;` in brackets"), ("fake::I", "after a function type")] {
+        assert!(has(&sc.nested, name), "a lock in a static's own type, {what}: {:?}", sc.nested);
+    }
+    assert!(has(&sc.held_in_struct, "fake::G"), "a lock in a struct whose generics have braces: {:?}", sc.held_in_struct);
+    assert!(has(&sc.std_sync, "fake::H"), "a lock after a `=` in angle brackets: {:?}", sc.std_sync);
+    assert!(![&sc.nested, &sc.held_in_struct, &sc.std_sync].iter().any(|v| has(v, "fake::J")), "control: a static with no lock in its type, before one that has: {:?}", sc.nested);
 }

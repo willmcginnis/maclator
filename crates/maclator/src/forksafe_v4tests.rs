@@ -537,10 +537,15 @@ pub(crate) struct Scan {
 /// The end of an item that starts at `rest[0]` (`struct X ...`,
 /// `type X = ...;`): the first `;` outside any bracket, or the `}` that closes its first `{`.
 /// Brackets are (), [] and {}; so `[u8; 1]` or `(u8, u8)` inside a body does not end it (J v4 stopped
-/// at the first `;` or `}`). Angle brackets are not counted: a `;` cannot stand inside them alone.
+/// at the first `;` or `}`). The item's generics are passed over first: a parameter's default may have
+/// braces of its own (`struct X<const N: usize = {1}> { .. }`).
 pub(crate) fn item_end(rest: &str) -> usize {
     let mut depth: i32 = 0;
-    for (i, ch) in rest.char_indices() {
+    let from = match rest.find(['<', '(', '{', ';', '=']) {
+        Some(at) if rest[at..].starts_with('<') => at + type_end(&rest[at..], |ch, before| ch == '>' && before == 0),
+        _ => 0,
+    };
+    for (i, ch) in rest.char_indices().skip_while(|&(i, _)| i < from) {
         match ch {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' => depth -= 1,
@@ -555,6 +560,27 @@ pub(crate) fn item_end(rest: &str) -> usize {
         }
     }
     rest.len()
+}
+
+/// How far into `s`, which starts in a type, `end` first says yes to a character that stands inside no
+/// (), [] or {}: given it and how many <> it stands in (a `>` being out of the one it closes, and the
+/// one of `->` or `=>` no bracket). The end of `s` if it never does.
+pub(crate) fn type_end(s: &str, end: impl Fn(char, i32) -> bool) -> usize {
+    let (mut depth, mut angle, mut last) = (0, 0, ' ');
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' if depth == 0 => angle += 1,
+            '>' if depth == 0 && !matches!(last, '-' | '=') => angle -= 1,
+            _ => {}
+        }
+        if depth == 0 && end(ch, angle) {
+            return i;
+        }
+        last = ch;
+    }
+    s.len()
 }
 
 /// `use ... X as Y` where X is a synchronisation type (ours or std's),
@@ -648,7 +674,11 @@ pub(crate) fn scan(sources: &[(&str, &str, &str)]) -> Scan {
                 continue;
             }
             let rest = &code[at + 6..];
-            let Some(end) = rest.find(|ch| ch == '=' || ch == ';') else { continue };
+            // The `=` or `;` after its type: not a `;` or `=` within it (`[u8; 1]`, `dyn Iterator<Item = u8>`).
+            let end = type_end(rest, |ch, angle| angle == 0 && matches!(ch, '=' | ';'));
+            if end == rest.len() {
+                continue;
+            }
             let decl: String = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
             let decl = decl.strip_prefix("mut ").unwrap_or(&decl).to_string();
             let Some((name, ty)) = decl.split_once(':') else { continue };
