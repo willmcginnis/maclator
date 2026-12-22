@@ -934,9 +934,7 @@ pub fn run(cpu: &mut Cpu) {
     setup_cpu(cpu);
     let (mut last_pc, mut repeats) = (u64::MAX, 0u64);
     loop {
-        if let Err(code) = crate::signals::poll(cpu) {
-            unsafe { libc::_exit(code); }
-        }
+        crate::engine::deliver_signals(cpu);
         if cpu.pc == last_pc {
             repeats += 1;
             if repeats == 20000 && std::env::var_os("MACLATOR_SPIN_DEBUG").is_some() {

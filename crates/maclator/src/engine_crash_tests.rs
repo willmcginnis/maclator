@@ -54,11 +54,26 @@ fn fault_in_child(case: &str) {
             libc::fcntl(2, libc::F_SETFL, fl & !libc::O_NONBLOCK);
         }
     }
+    if let Some(how) = case.strip_prefix("signal-") {
+        a_signal_that_cannot_be_delivered(how);
+    }
     let mut cpu = Cpu::new();
     let e = if case.starts_with("brk") { Exit::Brk(1) } else { Exit::Udf(0) };
     handle_exit(&mut cpu, e);
     // handle_exit came back: the fault did not end the process.
     std::process::exit(3);
+}
+
+/// A guest handler for SIGUSR1 (the guest's sigaction), that signal pending, and a stack pointer where no frame can be
+/// written; then the guest runs, in the JIT's loop or the interpreter's.
+fn a_signal_that_cannot_be_delivered(how: &str) {
+    let action = [0x1000u64, 0x2000, 0];
+    crate::signals::enter_thread();
+    assert_eq!(crate::signals::sigaction(libc::SIGUSR1, action.as_ptr() as u64, 0), Ok(()), "the guest's sigaction");
+    unsafe { libc::raise(libc::SIGUSR1) };
+    let mut cpu = Cpu::new();
+    cpu.x[31] = 0x8000;
+    if how == "jit" { crate::jit::run(&mut cpu) } else { interp_loop(&mut cpu) }
 }
 
 /// The guest's fork, as a guest thread asks for it (an SVC); in the child, write what the child was given (its fd 2, its
@@ -306,6 +321,15 @@ fn a_guest_fault_ends_the_process_by_its_signal() {
         assert!(text.starts_with("maclator crash report\n"), "{case}: {text}");
         assert!(text.contains(&format!("\nreason: {what}\n")) && text.contains(&format!("\nsignal: {} ({sig})\n", if sig == libc::SIGTRAP { "SIGTRAP" } else { "SIGILL" })), "{case}: {text}");
         assert!(text.contains(&format!("maclator: {what}")), "{case}: and the text stderr got: {text}");
+    }
+    // A signal that cannot be delivered: natively the process ends by SIGILL (xnu's sendsig), in either loop.
+    for case in ["signal-jit", "signal-interp"] {
+        let (out, store) = run(case);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.signal(), Some(libc::SIGILL), "{case}: the child ended {}: {stderr}", out.status);
+        let r = reports(&store);
+        assert_eq!(r.len(), 1, "{case}: one report file: {r:?}");
+        assert!(r[0].1.contains(&format!("\nreason: guest signal delivery failed: errno {}\n", libc::EFAULT)), "{case}: {}", r[0].1);
     }
     // A process that may not grow a file writes no report and still ends by its signal, not by SIGXFSZ.
     let (out, store) = run("brk-fsize");

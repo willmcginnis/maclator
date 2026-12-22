@@ -856,12 +856,18 @@ fn read_insn(a: u64) -> Option<u32> {
     Some(if a & 4 != 0 { (w >> 32) as u32 } else { w as u32 })
 }
 
+/// Deliver what signals are pending to the guest (signals::poll). One that cannot be delivered (no room for its frame on the
+/// guest's stack, a handler without a trampoline) ends the process by SIGILL, as xnu's sendsig ends it.
+pub(crate) fn deliver_signals(cpu: &mut Cpu) {
+    if let Err(errno) = crate::signals::poll(cpu) {
+        crash(cpu, &format!("guest signal delivery failed: errno {errno}"), libc::SIGILL);
+    }
+}
+
 /// Plain interpreter loop (used by `--interp` and as the reference path).
 pub fn interp_loop(cpu: &mut Cpu) {
     loop {
-        if let Err(errno) = crate::signals::poll(cpu) {
-            crash(cpu, &format!("guest signal delivery failed: errno {errno}"), libc::SIGABRT);
-        }
+        deliver_signals(cpu);
         match interp::step(cpu) {
             Ok(()) => {}
             Err(e) => {
