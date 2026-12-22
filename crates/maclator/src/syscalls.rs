@@ -2716,6 +2716,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
         }
         // close and close_nocancel of a kqueue of the workqueue emulation's: not the program's descriptor.
         6 | 399 if crate::workq::is_own_kqueue(args[0] as i32) => set_err(cpu, libc::EBADF as u64),
+        // guarded_close_np of one: the same.
+        442 if crate::workq::is_own_kqueue(args[0] as i32) => set_err(cpu, libc::EBADF as u64),
         // dup2 onto one of them: the same.
         90 if crate::workq::is_own_kqueue(args[1] as i32) => set_err(cpu, libc::EBADF as u64),
         // A closed descriptor's knotes on workloops go with it, as the kernel drops them (dup2 closes its target).
@@ -2750,12 +2752,13 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
         // host threads we schedule ourselves, and the host kernel rejects some arm64-era
         // priority combinations with EINVAL (libdispatch then aborts), so just accept it.
         478 if args[0] == 0x100 => set_ok(cpu, 0, 0),
-        92 if matches!(args[1], 59 | 61 | 97 | 98 | 103) => {
+        // (The command, an int, by its low 32 bits, here and below as above.)
+        92 if matches!(args[1] as u32, 59 | 61 | 97 | 98 | 103) => {
             // Code-signing fcntls (F_ADDSIGS, F_ADDFILESIGS[_RETURN/_INFO], F_CHECK_LV):
             // the Intel host kernel cannot validate arm64 signatures, so accept them.
             // F_ADDFILESIGS_RETURN/_INFO report the signed extent back in fs_file_start;
             // the signature blob sits at the tail, so everything before it is signed.
-            if matches!(args[1], 97 | 103) && args[2] != 0 {
+            if matches!(args[1] as u32, 97 | 103) && args[2] != 0 {
                 unsafe {
                     let fs = args[2] as *mut u64;
                     let blob_off = *fs.add(1);
@@ -2764,7 +2767,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             }
             set_ok(cpu, 0, 0);
         }
-        92 if args[1] == 105 && args[2] != 0 => {
+        92 if args[1] as u32 == 105 && args[2] != 0 => {
             // F_GETSIGSINFO: dyld asks whether a file slice is a platform (OS) binary before it
             // lets an arm64 process load an arm64e OS dylib from disk (e.g. libobjc-trampolines,
             // which is not in the macOS 13 shared cache). The faked F_ADDFILESIGS above never
@@ -4270,9 +4273,14 @@ mod tests {
                 if !crate::workq::is_own_kqueue(fd) {
                     continue;
                 }
-                for (n, rewriting) in [(6, false), (399, false), (6, true), (90, false)] {
+                let guard = 0x5a5au64; // guarded_close_np's (442), a pointer to it
+                for (n, rewriting) in [(6, false), (399, false), (6, true), (90, false), (442, false)] {
                     let mut cpu = Cpu::new();
-                    let args = if n == 90 { [src[0] as u64, fd as u64, 0, 0, 0, 0, 0, 0] } else { [fd as u64, 0, 0, 0, 0, 0, 0, 0] };
+                    let args = match n {
+                        90 => [src[0] as u64, fd as u64, 0, 0, 0, 0, 0, 0],
+                        442 => [fd as u64, &guard as *const u64 as u64, 0, 0, 0, 0, 0, 0],
+                        _ => [fd as u64, 0, 0, 0, 0, 0, 0, 0],
+                    };
                     bsd_gated(&mut cpu, n, args, rewriting);
                     if cpu.cf == 0 || cpu.x[0] != libc::EBADF as u64 || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
                         code = 3;
@@ -5719,6 +5727,31 @@ mod tests {
             assert!(rp.starts_with("/System/Volumes/Data/"), "realpath {}", rp.display());
         } else {
             eprintln!("no /System/Volumes/Data spelling of {} here: the measurement half skipped", t.display());
+        }
+    }
+
+    #[test]
+    fn a_code_signing_fcntl_is_known_by_the_low_half_of_its_command() {
+        // fcntl's command is an int: what a program left in the upper half of the register is not part of it. The host
+        // refuses these commands for a file with no signature (the control), so an accepted one was answered here.
+        let f = std::fs::File::open("/dev/null").unwrap();
+        use std::os::unix::io::AsRawFd;
+        let mut sig = [0u64, 0x4000, 0x100];
+        let call = |cmd: u64, at: u64| {
+            let mut cpu = Cpu::new();
+            bsd(&mut cpu, 92, [f.as_raw_fd() as u64, cmd, at, 0, 0, 0, 0, 0]);
+            cpu.cf == 0
+        };
+        let at = sig.as_mut_ptr() as u64;
+        for cmd in [59u64, 61, 97, 98, 103] {
+            assert!(hostsys::unix(92, &[f.as_raw_fd() as u64, cmd, at, 0, 0, 0, 0, 0]).carry, "control: the host accepted {cmd}");
+            sig[0] = 0;
+            assert!(call(cmd, at), "control: {cmd}");
+            sig[0] = 0;
+            assert!(call(cmd | 0xffff_ffff_0000_0000, at), "{cmd} with the upper half set");
+            if matches!(cmd, 97 | 103) {
+                assert_eq!(sig[0], 0x4000, "{cmd}: the signed extent, with the upper half set");
+            }
         }
     }
 
