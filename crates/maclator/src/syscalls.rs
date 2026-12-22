@@ -4032,6 +4032,28 @@ mod arena_tests {
         unsafe { libc::munmap(p as *mut libc::c_void, len) };
     }
 
+    /// A free is of whole guest pages only where all of them were handed out: one that reaches past them, or is elsewhere or
+    /// another task's, goes to the kernel as the guest made it.
+    #[test]
+    fn a_free_is_made_whole_pages_only_within_what_was_handed_out() {
+        let (a, p, len) = test_arena(1 << 20);
+        let me = crate::guestmem::task() as u64;
+        let mut word = 0u64;
+        assert!(a.allocate(&[me, std::ptr::addr_of_mut!(word) as u64, 0x8000, 1, 0, 0, 0, 0], false) && word == a.base, "control: placed at the base");
+        let free = |task: u64, at: u64, size: u64| {
+            let r = whole_pages_of(&a, [task, at, size, 0, 0, 0, 0, 0]);
+            (r[1], r[2])
+        };
+        let b = a.base;
+        assert_eq!(free(me, b, 0x1000), (b, 0x4000), "control: one page's worth");
+        assert_eq!(free(me, b + 0x4000, 0x1000), (b + 0x4000, 0x4000), "control: the last one handed out");
+        for (at, size) in [(b, 0x9000), (b + 0x8000, 0x1000), (b + 0xc000, 0x1000), (b - 0x1000, 0x1000), (b, 0), (b, u64::MAX)] {
+            assert_eq!(free(me, at, size), (at, size), "{at:#x}+{size:#x}");
+        }
+        assert_eq!(free(me ^ 0xff00, b, 0x1000), (b, 0x1000), "another task's");
+        unsafe { libc::munmap(p as *mut libc::c_void, len) };
+    }
+
     /// The bases the arena has always been tried at come first, in their order, so a host that gave one keeps its arena
     /// (and its AOT stores' addresses) where they were; the ones added after them lie above the range Apple silicon
     /// reserves in every process (up to 0x70_0000_0000) and, with the arena's size, below the thread-state table.
@@ -4048,8 +4070,14 @@ mod arena_tests {
 /// mach_vm_deallocate's arguments, for a range in this process's arena made whole guest pages (16 KiB), as an arm64 kernel
 /// frees them: an allocation there has whole ones, whatever size was asked for. Elsewhere the host may have its own 4 KiB
 /// pages side by side, so there the range is left as it is.
-fn deallocate_args_16k(mut a: [u64; 8]) -> [u64; 8] {
-    let Some(Some(arena)) = ARENA.get() else { return a };
+fn deallocate_args_16k(a: [u64; 8]) -> [u64; 8] {
+    match ARENA.get() {
+        Some(Some(arena)) => whole_pages_of(arena, a),
+        _ => a,
+    }
+}
+
+fn whole_pages_of(arena: &Arena, mut a: [u64; 8]) -> [u64; 8] {
     // (Only the part handed out so far: past it nothing is the arena's own allocation.)
     let end = arena.base + arena.next.load(Ordering::SeqCst);
     if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] >= end {

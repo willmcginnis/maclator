@@ -143,8 +143,7 @@ pub fn intercept(args: &[u64; 8]) -> Option<u64> {
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
     // of another engine process, in a system call), a failure otherwise.
     match id {
-        // Where that cannot be told, a suspend is not made and a resume is: neither leaves a thread stopped.
-        3605 | 3606 if !crate::tstate::own_thread(rport).unwrap_or(id == 3605) => None,
+        3605 | 3606 if is_the_kernels(id, crate::tstate::own_thread(rport)) => None,
         3605 | 3606 => error(&mut m, KERN_SUCCESS),
         3603 => {
             let mut b = [0u8; 40];
@@ -160,6 +159,18 @@ pub fn intercept(args: &[u64; 8]) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Whether a thread_suspend (3605) or thread_resume (3606) goes to the kernel, `own` saying whether the thread is this process's
+/// own. Where that cannot be told, a suspend is not made and a resume is: neither leaves a thread stopped.
+fn is_the_kernels(id: u32, own: Option<bool>) -> bool {
+    !own.unwrap_or(id == 3605)
+}
+
+#[test]
+fn only_another_processs_thread_is_suspended_and_no_thread_is_left_stopped() {
+    assert_eq!([Some(true), Some(false), None].map(|own| is_the_kernels(3605, own)), [false, true, false], "suspend");
+    assert_eq!([Some(true), Some(false), None].map(|own| is_the_kernels(3606, own)), [false, true, true], "resume");
 }
 
 /// The longest reply written here, in words: thread_get_state's with its trailer (tstate.rs).

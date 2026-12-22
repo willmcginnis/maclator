@@ -208,7 +208,7 @@ fn a_profile_that_cannot_be_read_or_written_whole_is_left() {
         ran(0..3);
         save_profile();
         // One that is there and cannot be read (by its mode, here).
-        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(std::fs::read(&profile).is_err(), "control: this user cannot read it");
         exec_failed();
         ran(3..5);
