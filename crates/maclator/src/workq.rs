@@ -1553,23 +1553,28 @@ fn schedule(st: &mut WlState, wl_id: u64) {
 /// only when our reader says the address is bad. When the reader was refused for a reason that says nothing about
 /// the address (guestmem has reported it), the kernel would still have loaded the word, so load it here: it is in
 /// this address space, in the guest's own queue, which the guest has just handed us. An aligned word is loaded
-/// atomically, as copyin_atomic64 loads it.
+/// atomically, as copyin_atomic64 loads it. An unaligned address is EINVAL, copyin_atomic64's answer before it loads
+/// anything.
 fn wl_state_word(addr: u64) -> Result<u64, i64> {
+    if addr & 7 != 0 {
+        return Err(libc::EINVAL as i64);
+    }
     match crate::guestmem::read_u64_or_why(addr) {
         Ok(v) => Ok(v),
         Err(crate::guestmem::Unread::BadAddress) => Err(libc::EFAULT as i64),
-        Err(crate::guestmem::Unread::Refused) => Ok(unsafe {
-            if addr & 7 == 0 {
-                (*(addr as *const std::sync::atomic::AtomicU64)).load(Ordering::SeqCst)
-            } else {
-                std::ptr::read_unaligned(addr as *const u64)
-            }
-        }),
+        Err(crate::guestmem::Unread::Refused) => Ok(unsafe { (*(addr as *const std::sync::atomic::AtomicU64)).load(Ordering::SeqCst) }),
     }
 }
 
 /// Apply a single change to a workloop. Returns an errno (0 on success).
 fn wl_apply(st: &mut WlState, wl_id: u64, ke: &Kev) -> i64 {
+    wl_update(st, wl_id, &mut { *ke })
+}
+
+/// wl_apply on the caller's own copy of the change: a state check that loaded the word leaves it in
+/// ext[EV_EXTIDX_WL_VALUE], as the kernel does (filt_wlupdate: "Update state as copied in"), so that an ESTALE answer
+/// tells libdispatch the value to try next.
+fn wl_update(st: &mut WlState, wl_id: u64, ke: &mut Kev) -> i64 {
     if ke.filter != EVFILT_WORKLOOP {
         return wl_apply_regular(st, wl_id, ke);
     }
@@ -1589,6 +1594,7 @@ fn wl_apply(st: &mut WlState, wl_id: u64, ke: &Kev) -> i64 {
         match wl_state_word(addr) {
             Err(e) => return e,
             Ok(cur) => {
+                ke.ext[3] = cur;
                 if cur & mask != value & mask {
                     err = libc::ESTALE as i64;
                 } else if ff & NOTE_WL_DISCOVER_OWNER != 0 {
@@ -1663,8 +1669,8 @@ fn kevent_id(args: &[u64; 8]) -> hostsys::SysResult {
         let mut g = WL.lock().unwrap();
         let st = g.get_or_insert_with(WlState::new);
         for i in 0..nchanges {
-            let ke = unsafe { Kev::read(changes + i * KEV_SIZE) };
-            let err = wl_apply(st, wl_id, &ke);
+            let mut ke = unsafe { Kev::read(changes + i * KEV_SIZE) };
+            let err = wl_update(st, wl_id, &mut ke);
             if crate::syscalls::TRACE.load(std::sync::atomic::Ordering::Relaxed) {
                 eprintln!("[kev]   wl={:#x} chg ident={:#x} filter={} flags={:#x} fflags={:#x} data={:#x} qos={:#x} -> err={}", wl_id, ke.ident, ke.filter, ke.flags, ke.fflags, ke.data, ke.qos, err);
             }
@@ -3683,20 +3689,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_refused_read_of_an_unaligned_word_compares_what_a_read_would() {
-        // The kernel answers EINVAL for an unaligned address (copyin_atomic64); the state check has always read an
-        // unaligned word instead (the reader copies bytes). After a refusal it must still answer what the read
-        // answers. (It cannot see a misaligned atomic load in place of read_unaligned: x86 performs one.)
+    fn a_state_word_at_an_unaligned_address_is_einval() {
+        // As the kernel's copyin_atomic64 answers it, before it loads anything: the bytes there would match.
         let p = map(libc::PROT_READ | libc::PROT_WRITE);
         let w = p + 64;
         unsafe { *(w as *mut u64) = STATE };
         let (mask, value) = (0xffff_ffffu64, STATE >> 32); // bytes 4..12: the word's high half, then zeros
-        let read = (state_check(w + 4, mask, value), state_check(w + 4, mask, value + 1));
-        crate::guestmem::REFUSE_READS_IN.with(|c| c.set((p, p + page() as u64)));
-        let refused = (state_check(w + 4, mask, value), state_check(w + 4, mask, value + 1));
-        crate::guestmem::REFUSE_READS_IN.with(|c| c.set((0, 0)));
-        assert!(read == (0, libc::ESTALE as i64), "control: an unaligned word read normally answered {read:?}");
-        assert!(refused == read, "after a refusal an unaligned word answered {refused:?}, where the read answered {read:?}");
+        assert!(state_check(w, mask, STATE) == 0, "control: the aligned word must apply");
+        assert!(state_check(w + 4, mask, value) == libc::EINVAL as i64, "an unaligned state word must answer EINVAL");
+        unsafe { libc::munmap(p as *mut libc::c_void, page()) };
+    }
+
+    #[test]
+    fn a_failed_state_check_hands_back_the_word_it_saw() {
+        // kevent_id with KEVENT_FLAG_ERROR_EVENTS: the error event is the change with EV_ERROR, the errno, and the word
+        // the check loaded in ext[3], which libdispatch compares and tries again with.
+        let p = map(libc::PROT_READ | libc::PROT_WRITE);
+        let w = p + 64;
+        unsafe { *(w as *mut u64) = STATE };
+        let ask = |addr: u64, value: u64| {
+            let change = Kev { ident: 0x1234, filter: EVFILT_WORKLOOP, flags: EV_ADD, fflags: NOTE_WL_SYNC_WAKE, ext: [7, addr, !0, value], ..Default::default() };
+            let (mut list, mut out) = ([0u8; KEV_SIZE as usize], [0u8; KEV_SIZE as usize]);
+            unsafe { change.write(list.as_mut_ptr() as u64) };
+            let r = kevent_id(&[0x5157_a7e0, list.as_ptr() as u64, 1, out.as_mut_ptr() as u64, 1, 0, 0, KEVENT_FLAG_ERROR_EVENTS]);
+            assert!(!r.carry, "kevent_id failed");
+            (r.rax, unsafe { Kev::read(out.as_ptr() as u64) })
+        };
+        assert_eq!(ask(w, STATE).0, 0, "control: a matching word gives no error event");
+        let (n, e) = ask(w, STATE + 1);
+        assert_eq!((n, e.data, e.flags & EV_ERROR), (1, libc::ESTALE as i64, EV_ERROR));
+        assert_eq!(e.ext, [7, w, !0, STATE], "the error event must carry the word in memory, not the value that failed");
+        let (n, e) = ask(w + 4, STATE + 1);
+        assert_eq!((n, e.data), (1, libc::EINVAL as i64));
+        assert_eq!(e.ext[3], STATE + 1, "nothing was loaded, so the change's own value stays");
         unsafe { libc::munmap(p as *mut libc::c_void, page()) };
     }
 }
