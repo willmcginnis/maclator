@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as d:
     engine = [o.engine] + (["--no-aot"] if o.no_aot else []) + (["--sysroot", o.sysroot] if o.sysroot else [])
     runs = [subprocess.run(c, capture_output=True, text=True, timeout=300) for c in ([exe], engine + [exe])]
 native, ours = (r.stdout.splitlines() for r in runs)
-bad = [r.returncode for r in runs] != [0, 0] or len(native) < 40
+bad = [r.returncode for r in runs] != [0, 0] or native[-1:] != ["end"]
 if bad:
     print(f"NO READING or a failed run: exit codes {[r.returncode for r in runs]}, {len(native)} native lines\n{runs[1].stderr[-2000:]}")
 width = max(map(len, native), default=0)

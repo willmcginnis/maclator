@@ -4171,9 +4171,8 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     let protection = args[4] as u32;
     let args = if n == 14 && args[0] as u32 == crate::guestmem::task() {
         let mut a = args;
-        let now = crate::protections::for_host(a[1], a[2], protection);
-        if now != protection {
-            a[4] = now as u64 | libc::PROT_READ as u64;
+        if protection as u64 & PROT_EXEC != 0 {
+            a[4] = crate::protections::for_host(a[1], a[2], protection) as u64 | libc::PROT_READ as u64;
         }
         a
     } else {

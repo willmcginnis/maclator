@@ -16,14 +16,14 @@ extern "C" {
 }
 
 /// proc_pidinfo's PROC_PIDREGIONPATHINFO2: the first region at or above an address that maps a file, with that file's path.
-/// A struct proc_regioninfo (protection@0, address@80, size@88), then a struct vnode_info_path, its path last.
+/// A struct proc_regioninfo (protection@0, address@80, size@88), then a struct vnode_info_path: its volume's id and its path last.
 const REGION_OF_A_FILE: i32 = 22;
-/// PROC_PIDREGIONINFO: the first region at or above an address, a struct proc_regioninfo alone.
-const REGION: i32 = 7;
+const VOLUME_AT: usize = 240;
 const PATH_AT: usize = 248;
 const REGION_SIZE: usize = PATH_AT + 1024;
 
-/// The volume `path` is on, by where it is mounted; None when that cannot be read (a file removed since, say).
+/// The volume `path` is on, by where it is mounted. Of a file or directory removed since: that of the nearest directory above
+/// it that is there.
 fn volume_of(path: &CStr) -> Option<Vec<u8>> {
     // A test's volume is a directory: what lies in it is on a volume of its own, and not on the one it really is on.
     #[cfg(test)]
@@ -34,7 +34,26 @@ fn volume_of(path: &CStr) -> Option<Vec<u8>> {
         }
     }
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statfs(path.as_ptr(), &mut st) } == 0).then(|| unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes().to_vec())
+    if unsafe { libc::statfs(path.as_ptr(), &mut st) } == 0 {
+        return Some(mounted_at(&st));
+    }
+    let b = path.to_bytes();
+    let above = b[..b.iter().rposition(|&c| c == b'/')?].to_vec();
+    if above.is_empty() { Some(b"/".to_vec()) } else { volume_of(&std::ffi::CString::new(above).ok()?) }
+}
+
+fn mounted_at(st: &libc::statfs) -> Vec<u8> {
+    unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes().to_vec()
+}
+
+/// The volume with the id `id` (an fsid_t), of a file whose path the kernel does not know any more.
+fn volume_with(id: [u8; 8]) -> Option<Vec<u8>> {
+    const MNT_NOWAIT: i32 = 2;
+    let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
+    let mut all: Vec<libc::statfs> = Vec::with_capacity(usize::try_from(n).ok()? + 8);
+    let n = unsafe { libc::getfsstat(all.as_mut_ptr(), (all.capacity() * size_of::<libc::statfs>()) as i32, MNT_NOWAIT) };
+    unsafe { all.set_len(usize::try_from(n).ok()?.min(all.capacity())) };
+    all.iter().find(|st| unsafe { std::ptr::read(std::ptr::addr_of!(st.f_fsid) as *const [u8; 8]) } == id).map(mounted_at)
 }
 
 /// Whether a volume mounted at `mount` stays as long as the machine runs (the system's own), or is one the translator itself
@@ -68,30 +87,43 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
     let mut b = [0u8; REGION_SIZE];
     let mut at = 0u64;
     loop {
-        let mut ask = |flavor, size: usize| {
-            let n = unsafe { proc_pidinfo(libc::getpid(), flavor, at, b.as_mut_ptr() as *mut libc::c_void, size as i32) };
-            if n == size as i32 { Ok(()) } else { Err(unsafe { *libc::__error() }) }
-        };
-        // EINVAL: no more regions of files, or the next one's file is gone (its volume unmounted by force, say). Then the
-        // next region of any kind is passed over; when there is none either, that is all.
-        let of_a_file = match ask(REGION_OF_A_FILE, REGION_SIZE) {
-            Ok(()) => true,
-            Err(libc::EINVAL) => match ask(REGION, 96) {
-                Ok(()) => false,
-                Err(e) => return e == libc::EINVAL || e == 0,
-            },
-            Err(_) => return false,
-        };
+        let n = unsafe { proc_pidinfo(libc::getpid(), REGION_OF_A_FILE, at, b.as_mut_ptr() as *mut libc::c_void, REGION_SIZE as i32) };
+        if n != REGION_SIZE as i32 {
+            if unsafe { *libc::__error() } != libc::EINVAL {
+                return false;
+            }
+            // No more regions of files, or the next one's file is gone (its volume unmounted by force, say). Then the next
+            // region of any kind is passed over; when there is none either, that is all.
+            match end_of_region(at) {
+                Some(end) if end > at => at = end,
+                _ => return true,
+            }
+            continue;
+        }
         let long = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let (start, size, readable) = (long(80), long(88), b[0] & libc::PROT_READ as u8 != 0);
         let Some(end) = start.checked_add(size).filter(|&e| e > at) else { return false };
-        let goes = of_a_file && CStr::from_bytes_until_nul(&b[PATH_AT..]).is_ok_and(|p| !p.is_empty() && may_go(p));
+        let goes = match CStr::from_bytes_until_nul(&b[PATH_AT..]) {
+            Ok(p) if !p.is_empty() => may_go(p),
+            _ => volume_with(b[VOLUME_AT..PATH_AT].try_into().unwrap()).is_some_and(|m| !stays(&m, &own)),
+        };
         let wanted = readable && images.iter().any(|&(s, e)| s < end && start < e);
         if goes && !replace(start, size, wanted) {
             return false;
         }
         at = end;
     }
+}
+
+/// Where the first region of this process's memory at or above `at` ends.
+fn end_of_region(at: u64) -> Option<u64> {
+    extern "C" {
+        fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
+    }
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    let (mut at, mut size, mut info, mut count, mut object) = (at, 0u64, [0i32; 16], 9u32, 0u32);
+    let kr = unsafe { mach_vm_region(crate::guestmem::task(), &mut at, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object) };
+    (kr == 0).then(|| at.saturating_add(size))
 }
 
 /// The file the kernel started this process as.
@@ -176,6 +208,13 @@ mod tests {
             assert!(!stays(m.as_bytes(), &own), "{m}");
         }
         assert_eq!(volume_of(c"/usr/bin/true").as_deref(), Some(&b"/"[..]), "control: a volume is read");
-        assert_eq!(volume_of(c"/no/such/file"), None);
+        // A file that is gone is on the volume of what is left above it; one whose path is gone too is known by its volume's id.
+        assert_eq!(volume_of(c"/usr/bin/no-such/file"), volume_of(c"/usr/bin/true"));
+        assert_eq!(volume_of(c"/no-such-file").as_deref(), Some(&b"/"[..]));
+        let tmp = cstring(&std::env::temp_dir()).unwrap();
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(tmp.as_ptr(), &mut st) }, 0);
+        let id = unsafe { std::ptr::read(std::ptr::addr_of!(st.f_fsid) as *const [u8; 8]) };
+        assert_eq!((volume_with(id), volume_with([0xff; 8])), (volume_of(&tmp), None));
     }
 }

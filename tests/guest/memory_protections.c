@@ -118,5 +118,6 @@ int main(void) {
   void *j = mmap(NULL, PG, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
   printf("%-28s %d\n", "mmap, MAP_JIT", j != MAP_FAILED);
   if (j != MAP_FAILED) region("  the region", page(j), 0);
+  puts("end");
   return 0;
 }

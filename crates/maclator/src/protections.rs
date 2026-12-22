@@ -255,7 +255,7 @@ pub(crate) fn proc_region(asked: u64, info: &mut [u8], path: bool) -> bool {
         return region(&RECORD.lock().unwrap().ranges, asked, info, 0, 8, None, None, None);
     }
     // pri_protection@0, pri_max_protection@4, pri_offset@16, pri_address@80, pri_size@88.
-    region(&RECORD.lock().unwrap().ranges, asked, info, 80, 88, Some(0), Some(4), Some((16, true)))
+    region(&RECORD.lock().unwrap().ranges, asked, info, 80, 88, Some(0), Some(4), Some(16))
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -275,9 +275,9 @@ fn set_u64(b: &mut [u8], o: usize, v: u64) {
 }
 
 /// Make a description of a region the guest's: its address and size at `at` and `size`, its protections at `cur` and
-/// `max`, its offset into its object at `offset` (with whether that has 64 bits), each where the description has it.
+/// `max`, its offset into its object at `offset`, each where the description has it.
 #[allow(clippy::too_many_arguments)]
-fn region(ranges: &Ranges, asked: u64, b: &mut [u8], at: usize, size: usize, cur: Option<usize>, max: Option<usize>, offset: Option<(usize, bool)>) -> bool {
+fn region(ranges: &Ranges, asked: u64, b: &mut [u8], at: usize, size: usize, cur: Option<usize>, max: Option<usize>, offset: Option<usize>) -> bool {
     let (Some(start), Some(len)) = (u64_at(b, at), u64_at(b, size)) else { return false };
     let p = ranges.within(asked, start, len);
     if p.kept == Kept::default() && (p.at, p.end) == (start, start.saturating_add(len)) {
@@ -293,10 +293,8 @@ fn region(ranges: &Ranges, asked: u64, b: &mut [u8], at: usize, size: usize, cur
             set_u32(b, o, v);
         }
     }
-    match offset {
-        Some((o, true)) if o + 8 <= was.len() => set_u64(b, o, u64_at(&was, o).unwrap_or(0).wrapping_add(p.at - start)),
-        Some((o, false)) if o + 4 <= was.len() => set_u32(b, o, u32_at(&was, o).unwrap_or(0).wrapping_add((p.at - start) as u32)),
-        _ => {}
+    if let Some((o, v)) = offset.and_then(|o| u64_at(&was, o).map(|v| (o, v))) {
+        set_u64(b, o, v.wrapping_add(p.at - start));
     }
     b != &was[..]
 }
@@ -329,10 +327,11 @@ pub(crate) struct Request {
     pub(crate) edits: Vec<(usize, u32, u32)>,
 }
 
+const VM_FLAGS_RETURN_DATA_ADDR: u32 = 0x0010_0000;
+
 /// Where a map or remap takes its data from, whole host pages: the first page, and how far from it. Without
 /// VM_FLAGS_RETURN_DATA_ADDR the kernel rounds the start down and the size up, each by itself.
 fn taken(from: u64, size: u64, flags: u32) -> (u64, u64) {
-    const VM_FLAGS_RETURN_DATA_ADDR: u32 = 0x0010_0000;
     if flags & VM_FLAGS_RETURN_DATA_ADDR != 0 {
         let (at, end) = span(from, size);
         (at, end - at)
@@ -352,9 +351,10 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
     const VM_FLAGS_ANYWHERE: u32 = 1;
     let (w, q) = (|o| u32_at(msg, o), |o| u64_at(msg, o));
     let mut edits = Vec::new();
+    // (Read stays or comes in its place: the translator must be able to read what the guest executes.)
     let mut without_execute = |o: usize, v: u32| {
         if v & EXECUTE != 0 {
-            edits.push((o, v, v & !EXECUTE));
+            edits.push((o, v, v & !EXECUTE | READ));
         }
     };
     let asks = match id {
@@ -381,26 +381,28 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
             if r.entries.contains(&w(28)?) {
                 without_execute(88, cur);
                 without_execute(92, max);
-                kept = Kept { exec: cur & EXECUTE != 0, max: if max & EXECUTE != 0 { Max::HostAndExecute } else { Max::Host } };
+                // (The kernel cuts the current protection down to the maximum.)
+                kept = Kept { exec: cur & max & EXECUTE != 0, max: if max & EXECUTE != 0 { Max::HostAndExecute } else { Max::Host } };
             }
             Asks::Map { at: (flags & VM_FLAGS_ANYWHERE == 0).then_some(q(48)?), len: taken(q(76)?, q(56)?, flags).1, kept }
         }
         // src_task@28, NDR@40, target_address@48, size@56, mask@64, flags@72, src_address@76, copy@84, then remap_new's
         // cur_protection@88 and max_protection@92.
         4813 | 4821 => {
-            let flags = w(72)?;
+            // (The kernel gives every remap_new VM_FLAGS_RETURN_DATA_ADDR.)
+            let flags = if id == 4821 { w(72)? | VM_FLAGS_RETURN_DATA_ADDR } else { w(72)? };
             let (from, len) = taken(q(76)?, q(56)?, flags);
             // (With VM_FLAGS_RESILIENT_CODESIGN the kernel makes the mapping, and its answer, read only.)
             const VM_FLAGS_RESILIENT_CODESIGN: u32 = 0x20;
             let read_only = flags & VM_FLAGS_RESILIENT_CODESIGN != 0;
             let mut source = vec![Piece { at: 0, end: len, kept: Kept::default() }];
-            if w(28)? == me && !read_only {
+            if w(28)? == me {
                 source = r.ranges.pieces(from, from.saturating_add(len));
                 for p in &mut source {
                     (p.at, p.end) = (p.at - from, p.end - from);
                 }
             }
-            let new = if id == 4821 && !read_only {
+            let mut new = if id == 4821 {
                 let (cur, max) = (w(88)?, w(92)?);
                 let mut kept = Kept { exec: cur & EXECUTE != 0, max: Max::Host };
                 // (A request the host refuses as a Mac does goes to it as it is: write and execute at once, or more than the
@@ -418,6 +420,9 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
             } else {
                 None
             };
+            if read_only {
+                (new, source) = (None, Vec::new());
+            }
             Asks::Remap { at: (flags & VM_FLAGS_ANYWHERE == 0).then_some(q(48)?), len, source, new }
         }
         // parent_handle@28, NDR@40, size@48, offset@56, permission@64. Not a request for a new object
@@ -465,13 +470,13 @@ fn settle_in(r: &mut Record, request: &Request, sent: bool, reply: Option<&mut [
     };
     match &request.asks {
         // address@36, size@44, nesting_depth@52, infoCnt@56, info@60: protection, max_protection, inheritance, offset.
-        Asks::Region { at, flavor: None } => done && region(&r.ranges, *at, b, 36, 44, Some(60), Some(64), Some((72, true))),
+        Asks::Region { at, flavor: None } => done && region(&r.ranges, *at, b, 36, 44, Some(60), Some(64), Some(72)),
         // object_name@28, NDR@40, address@48, size@56, infoCnt@64, info@68.
         Asks::Region { at, flavor: Some(flavor) } => {
             let (cur, max, offset) = match flavor {
-                // VM_REGION_BASIC_INFO_64 and VM_REGION_BASIC_INFO: protection, max_protection, inheritance, shared, reserved, offset.
-                9 => (Some(68), Some(72), Some((88, true))),
-                10 => (Some(68), Some(72), Some((88, false))),
+                // VM_REGION_BASIC_INFO_64, and VM_REGION_BASIC_INFO, which the kernel answers as that: protection,
+                // max_protection, inheritance, shared, reserved, offset.
+                9 | 10 => (Some(68), Some(72), Some(88)),
                 // VM_REGION_EXTENDED_INFO, and the older one: protection.
                 11 | 13 => (Some(68), None, None),
                 // VM_REGION_TOP_INFO: none.
@@ -622,7 +627,7 @@ mod tests {
             let mut b = host.clone();
             assert!(!ask_region(&mut r, id, 0x40000, flavor, &mut b) && b == host, "{id}");
         }
-        // The other flavors: the 32-bit offset, the protection alone, and none.
+        // The other flavors: the older name of the same, the protection alone, and none.
         for (flavor, cur, max, offset) in [(10, 5, 5, 0x24000), (13, 5, 7, 0x20000), (12, 1, 7, 0x20000)] {
             let mut b = region_reply(4816, 0x10000, 0x10000, 1, 7, 0x20000);
             assert!(ask_region(&mut r, 4816, 0x14000, flavor, &mut b));
@@ -636,7 +641,7 @@ mod tests {
             }
         }
         let mut info = bytes(96, &[(0, 1), (4, 7)], &[(16, 0x20000), (80, 0x10000), (88, 0x10000)]);
-        assert!(region(&r.ranges, 0x14000, &mut info, 80, 88, Some(0), Some(4), Some((16, true))));
+        assert!(region(&r.ranges, 0x14000, &mut info, 80, 88, Some(0), Some(4), Some(16)));
         assert_eq!(info, bytes(96, &[(0, 5), (4, 5)], &[(16, 0x24000), (80, 0x14000), (88, 0x4000)]), "proc_regioninfo");
     }
 
@@ -708,6 +713,16 @@ mod tests {
         let q = ask(&r, 0x10000, 1);
         assert!(q.edits.is_empty() && !settle_in(&mut r, &q, true, Some(&mut remap_reply(4821, 0, 0x60000, 1, 5))));
         assert_eq!(listed(&r).len(), 2);
+        // From inside a page: every page touched, whatever the flags say.
+        let q = read_request(&r, 4821, &remap(4821, ME, 0x10ff0, 0x20, 1, 0, (5, 5)), ME).unwrap();
+        settle_in(&mut r, &q, true, Some(&mut remap_reply(4821, 0, 0x70ff0, 1, 5)));
+        assert_eq!(r.ranges.pieces(0x70000, 0x80000)[0], Piece { at: 0x70000, end: 0x72000, kept: X });
+        assert!(read_request(&r, 4821, &remap(4821, ME, 0x17ff0, 0x20, 1, 0, (5, 5)), ME).unwrap().edits.is_empty(), "its second page cannot be executed");
+        // Read only to the kernel (VM_FLAGS_RESILIENT_CODESIGN), of memory that has what is asked.
+        let q = read_request(&r, 4821, &remap(4821, ME, 0x10000, 0x8000, 0x21, 0, (5, 5)), ME).unwrap();
+        assert_eq!(q.edits, [(88, 5, 1)]);
+        assert!(!settle_in(&mut r, &q, true, Some(&mut remap_reply(4821, 0, 0xb0000, 1, 1))));
+        assert_eq!(r.ranges.pieces(0xb0000, 0xb8000)[0].kept, NOTHING);
         // The host's to refuse: a source that cannot be executed, and write and execute at once.
         assert!(ask(&r, 0x14000, 5).edits.is_empty() && ask(&r, 0x10000, 7).edits.is_empty());
         // And more than the maximum asked for.
@@ -750,6 +765,9 @@ mod tests {
         assert_eq!(q.edits, [(52, 5, 1)]);
         settle_in(&mut r, &q, true, Some(&mut bytes(36, &[(4, 36), (20, 4902), (32, 0)], &[])));
         assert_eq!(r.ranges.pieces(0x70000, 0x78000)[0].kept, taken_off(true));
+        // A maximum without execute takes it from the current protection.
+        let q = read_request(&r, 4811, &bytes(100, &[(20, 4811), (28, 0x707), (72, 1), (88, 5), (92, 1)], &[(56, 0x8000)]), ME).unwrap();
+        assert_eq!((q.edits, q.asks), (vec![(88, 5, 1)], Asks::Map { at: None, len: 0x8000, kept: NOTHING }));
         // And remapped, by either call.
         let q = read_request(&r, 4821, &remap(4821, ME, 0x70000, 0x8000, 1, 0, (5, 5)), ME).unwrap();
         assert_eq!(q.edits, [(88, 5, 1), (92, 5, 1)]);
