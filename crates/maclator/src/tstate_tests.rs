@@ -459,6 +459,14 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
         st.tasks.insert(port, saved.unwrap());
     }
     assert!(other(port).is_some(), "control: answered again through its real task");
+    // Whose it is, for a suspend: another process's when read as if by another (a pid not this one's, no table), and this
+    // process's as it is, by its task's pid or by its own table; a name task_threads never gave is no one's.
+    let this = unsafe { libc::getpid() };
+    assert!(of_another_than(0, this + 1, port), "a thread of another process");
+    assert!(!of_another_than(0, this, port), "a thread of this process (by its task's pid)");
+    assert!(!of_another_than(TABLE_AT, this + 1, port), "a thread of this process (in its own table)");
+    assert!(!of_another_than(0, this + 1, 0x7777_0003), "a name never given");
+    assert!(!of_another_process(port));
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");

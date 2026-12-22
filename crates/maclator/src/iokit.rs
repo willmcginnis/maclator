@@ -137,10 +137,13 @@ pub fn intercept(args: &[u64; 8]) -> Option<u64> {
     }
     // Thread suspend/resume/get_state on guest threads (Chromium's stack-sampling profiler).
     // Host threads run guest code, so suspending one can deadlock the whole process and the
-    // host register state is meaningless to the guest: make suspend/resume no-ops, and answer
+    // host register state is meaningless to the guest: make suspend/resume no-ops (but for a
+    // thread of another process, which the kernel suspends and which cannot hold what this one
+    // needs), and answer
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
     // of another engine process, in a system call), a failure otherwise.
     match id {
+        3605 | 3606 if crate::tstate::of_another_process(rport) => None,
         3605 | 3606 => error(&mut m, KERN_SUCCESS),
         3603 => {
             let mut b = [0u8; 40];

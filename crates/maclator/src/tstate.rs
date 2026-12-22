@@ -546,6 +546,23 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
     read_state(&mem, TABLE_AT, i, tid)
 }
 
+/// Whether the thread named `thread` is one of another process's: task_threads gave its name for a task that is not this
+/// process now. A thread of this process, or a name of which nothing is known, is not.
+pub(crate) fn of_another_process(thread: u32) -> bool {
+    of_another_than(BASE.load(Ordering::Relaxed), unsafe { libc::getpid() }, thread)
+}
+
+/// of_another_process with this process's table (0 for none) and pid given, as state_with.
+pub(crate) fn of_another_than(own: u64, own_pid: i32, thread: u32) -> bool {
+    let Some(task) = TASKS.lock().unwrap().as_ref().and_then(|st| st.tasks.get(&thread).copied()) else { return false };
+    let mut pid = 0i32;
+    if unsafe { pid_for_task(task, &mut pid) } != 0 || pid == own_pid {
+        return false;
+    }
+    // The name may have been given up and be one of this process's threads' now.
+    thread_id_of(thread).is_some_and(|tid| own == 0 || find_slot(&Local, own, tid, None).is_none())
+}
+
 /// The state reply and the null trailer the kernel appends to every received message.
 const REPLY_BYTES: u32 = 40 + ARM_THREAD_STATE64_COUNT * 4;
 const TRAILER_BYTES: u32 = 8;
