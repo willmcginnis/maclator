@@ -285,7 +285,6 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
     apple.extend([
         format!("stack_guard=0x{:x}", rnd[1] & !0xff),
         format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], rnd[3]),
-        "arm64e_abi=os".to_string(),
         format!("th_port=0x{:x}", unsafe { libc::mach_thread_self() }),
     ]);
     apple.extend(security_config.into_iter().cloned());
@@ -582,7 +581,7 @@ mod code_signing_tests {
     /// holds the strings the kernel's runtime would hand on, with the CDHash of the slice it runs, read as main reads them
     /// (load_program). With them the guest's libmalloc starts and true exits 0; with a CDHash that is not its slice's the
     /// loader gives it neither and says so on stderr without the trace; a copy under another name starts without them
-    /// (the guest harness works), with the apple list as it was before the strings existed. That the strings are NEEDED (the critical name without them:
+    /// (the guest harness works), with the loader's own strings alone. That the strings are NEEDED (the critical name without them:
     /// libmalloc's trap, the process ending by SIGTRAP) is shown by the must-fail control, which runs only
     /// with MCL_APPLE_FAILING_CONTROL=1 since each run may leave a crash report on the host: this
     /// default run alone does not show it.
@@ -621,8 +620,8 @@ mod code_signing_tests {
         let plain_names = line(&plain, "MCL-APPLE ");
         assert!(plain_names.starts_with("executable_path "), "CONTROL: the child's apple[] line was not read: {plain_names:?}");
         assert!(!plain_names.contains("executable_boothash") && !plain_names.contains("executable_cdhash"), "a guest given nothing got a code-signing string: {plain_names}");
-        const BEFORE: &str = "executable_path ptr_munge main_stack executable_file dyld_file stack_guard malloc_entropy arm64e_abi th_port";
-        assert_eq!(plain_names, BEFORE, "a guest given nothing has another apple list than before the strings existed");
+        const BEFORE: &str = "executable_path ptr_munge main_stack executable_file dyld_file stack_guard malloc_entropy th_port";
+        assert_eq!(plain_names, BEFORE, "a guest given nothing has another apple list than the loader's own strings");
         let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).lines().filter(|l| l.contains("the kernel's code-signing strings for the guest")).map(str::to_string).collect::<Vec<_>>();
         assert!(said(&plain).is_empty(), "an ordinary none was said without the trace: {:?}", said(&plain));
 
@@ -647,7 +646,7 @@ mod code_signing_tests {
         assert!(wrong_names.starts_with("executable_path ") && !wrong_names.contains("executable_cdhash") && !wrong_names.contains("executable_boothash"),
                 "strings for another image reached the guest: {wrong_names:?}");
         assert!(line(&wrong, "MCL-APPLE-LOADER ").contains("not the one the kernel hashed"), "the loader's reason: {}", line(&wrong, "MCL-APPLE-LOADER "));
-        assert_eq!(wrong_names, BEFORE, "a guest refused the strings has another apple list than before the strings existed");
+        assert_eq!(wrong_names, BEFORE, "a guest refused the strings has another apple list than the loader's own strings");
         let refused = said(&wrong);
         assert!(refused.len() == 1 && refused[0].contains("none (the image the guest runs is not the one the kernel hashed"),
                 "a refusal of strings handed on was not said, once, without the trace: {refused:?}");
