@@ -7,7 +7,7 @@ use maclator_core::cpu::Cpu;
 use maclator_core::disasm::disasm;
 use maclator_core::interp::{self, Exit};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 thread_local! {
     static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -497,48 +497,9 @@ pub fn crash(cpu: &Cpu, why: &str, sig: i32) -> ! {
     // cost neither the report nor the signal. A report file that may not grow (RLIMIT_FSIZE) fails rather than ending
     // the process by SIGXFSZ.
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
-    tell_crash_reporter(why, cpu);
     write_crash_report(&crate::aot::cache_dir().join("crash"), &report_header(why, sig), &text);
     write_stderr_bounded(stderr, text.into_bytes());
     end_by_signal(sig)
-}
-
-/// What macOS's crash reporter copies into its own report of a process, as "Application Specific Information": it reads this
-/// structure from the section of this name in every image of the process it reports (crashreporter_annotations_t, version 5,
-/// as LLVM and Swift declare it; `message` is the address of a C string).
-#[repr(C)]
-struct CrashReporterAnnotations {
-    version: u64,
-    message: AtomicU64,
-    signature_string: u64,
-    backtrace: u64,
-    message2: u64,
-    thread: u64,
-    dialog_mode: u64,
-    abort_cause: u64,
-}
-
-#[used]
-#[link_section = "__DATA,__crash_info"]
-static CRASH_REPORTER: CrashReporterAnnotations =
-    CrashReporterAnnotations { version: 5, message: AtomicU64::new(0), signature_string: 0, backtrace: 0, message2: 0, thread: 0, dialog_mode: 0, abort_cause: 0 };
-
-/// Put what happened, in guest terms, where macOS's crash report of this process shows it. The process ends by a signal it
-/// sends itself, so that report has only the translator's own stack; and a sandboxed program, which writes no report file
-/// (write_crash_report), leaves nothing else when its stderr is /dev/null, as a daemon's is. The crash reporter reads the
-/// text from outside, so no sandbox is asked. The first crash's text is kept, for good.
-fn tell_crash_reporter(why: &str, cpu: &Cpu) {
-    use std::fmt::Write as _;
-    let mut text = format!("maclator: {why}\n  at pc {:#x} {}\n  lr {:#x} {}", cpu.pc, crate::symbols::describe(cpu.pc), cpu.x[30], crate::symbols::describe(cpu.x[30]));
-    for line in crate::symbols::backtrace_lines(cpu).iter().take(24) {
-        let _ = write!(text, "\n{line}");
-    }
-    if let Ok(text) = std::ffi::CString::new(text) {
-        let at = text.into_raw();
-        if CRASH_REPORTER.message.compare_exchange(0, at as u64, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            drop(unsafe { std::ffi::CString::from_raw(at) });
-        }
-    }
 }
 
 /// What stderr was, once a crash has put /dev/null on fd 2: -1 before, -2 while a thread is putting it there.

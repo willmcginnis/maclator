@@ -23,7 +23,7 @@ fn fault_in_child(case: &str) {
         l.rlim_cur = 0;
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &l) }, 0, "the file size limit was set");
     }
-    if case.contains("-sandboxed") {
+    if case.ends_with("-sandboxed") {
         assert!(crate::sandboxcheck::tests::apply("(version 2)(allow default)"), "the sandbox was applied");
     }
     if case.contains("-child-during") {
@@ -45,9 +45,6 @@ fn fault_in_child(case: &str) {
             libc::sigaddset(&mut set, libc::SIGTRAP);
             libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         }
-    }
-    if case.contains("-told-") {
-        what_the_crash_reporter_would_read();
     }
     if case.contains("-exit-during") {
         an_exit_comes_once_the_crash_is_under_way();
@@ -250,39 +247,6 @@ fn a_child_start_comes_once_the_crash_is_under_way() {
             }
         });
     }
-}
-
-/// The message in this image's __DATA,__crash_info section, found as the crash reporter finds it (by the section's name, not by
-/// the static): None without one.
-fn crash_reporters_message() -> Option<String> {
-    extern "C" {
-        static _mh_execute_header: u8;
-        fn getsectiondata(mh: *const u8, seg: *const libc::c_char, sect: *const libc::c_char, size: *mut libc::c_ulong) -> *const u64;
-    }
-    let mut size: libc::c_ulong = 0;
-    unsafe {
-        let at = getsectiondata(std::ptr::addr_of!(_mh_execute_header), c"__DATA".as_ptr(), c"__crash_info".as_ptr(), &mut size);
-        assert!(!at.is_null() && size == 64 && at.read_volatile() == 5, "this image has one structure of version 5 there ({size} bytes)");
-        let message = at.add(1).read_volatile() as *const libc::c_char;
-        (!message.is_null()).then(|| std::ffi::CStr::from_ptr(message).to_string_lossy().into_owned())
-    }
-}
-
-/// Before the fault: nothing is there yet; then a thread that writes what is there, once it is, to
-/// <MCL_CHILD_MARKS>/told while the crash path waits on its full stderr.
-fn what_the_crash_reporter_would_read() {
-    let mark = std::path::PathBuf::from(std::env::var_os("MCL_CHILD_MARKS").unwrap()).join("told");
-    assert_eq!(crash_reporters_message(), None, "control: nothing is said before a crash");
-    std::thread::spawn(move || {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while std::time::Instant::now() < end {
-            if let Some(m) = crash_reporters_message() {
-                let _ = std::fs::write(&mark, m);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    });
 }
 
 /// Before the fault: a thread that, once the report file is there (the crash path then waits on its full stderr), asks for
@@ -799,51 +763,4 @@ fn an_exit_asked_for_during_a_crash_does_not_hide_it() {
     }
     assert!(marks.join("asking-exit").exists(), "control: the exit was asked for before the process ended: {status:?}");
     assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTRAP), "the process: {status:?} (None: still running after 40 s)");
-}
-
-const TOLD: &str = "engine::crash_tests::a_sandboxed_programs_fault_is_told_to_the_crash_reporter";
-
-/// A sandboxed program writes no report file, and a daemon's stderr is /dev/null: what stopped it, and where, is left where
-/// macOS's own crash report takes it from.
-#[test]
-fn a_sandboxed_programs_fault_is_told_to_the_crash_reporter() {
-    if let Ok(case) = std::env::var("MCL_CRASH_CASE") {
-        fault_in_child(&case);
-        return;
-    }
-    let d = std::env::temp_dir().join(format!("mcl-crash-told-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let (store, marks) = (d.join("cache"), d.join("marks"));
-    std::fs::create_dir_all(&store).unwrap();
-    std::fs::create_dir_all(&marks).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let guard = Store(d);
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TOLD, "--test-threads=1", "--nocapture"])
-        .env("MCL_CRASH_CASE", "brk-told-sandboxed-stderr-full")
-        .env("MACLATOR_CACHE", &store)
-        .env("MCL_CHILD_MARKS", &marks)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    let status = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break Some(st);
-        }
-        if std::time::Instant::now() >= end {
-            break None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTRAP), "the process: {status:?} (None: still running after 40 s)");
-    assert_eq!(reports(&guard), vec![], "control: a sandboxed process writes no report file");
-    let told = std::fs::read_to_string(marks.join("told")).unwrap_or_default();
-    assert!(told.starts_with("maclator: guest executed BRK #0x1 (trap)\n  at pc 0x0 "), "what the crash reporter would read: {told:?}");
 }
