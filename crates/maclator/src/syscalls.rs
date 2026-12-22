@@ -2506,6 +2506,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             }
         }
         SYS_EXIT => {
+            // A process ending for a crash ends by its signal, whatever another thread asks for meanwhile.
+            crate::engine::park_if_crashing();
             crate::engine::flush_profile();
             let r = hostsys::unix(SYS_EXIT, &args);
             set_res(cpu, r);

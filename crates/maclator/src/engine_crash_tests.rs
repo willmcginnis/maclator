@@ -36,6 +36,9 @@ fn fault_in_child(case: &str) {
         register_an_image_to_save();
         a_child_start_comes_once_the_crash_is_under_way();
     }
+    if case.contains("-exit-during") {
+        an_exit_comes_once_the_crash_is_under_way();
+    }
     if case.contains("-child-recheck") {
         a_child_start_is_reached_as_the_crash_begins();
     }
@@ -219,6 +222,24 @@ fn a_child_start_comes_once_the_crash_is_under_way() {
             }
         });
     }
+}
+
+/// Before the fault: a thread that, once the report file is there (the crash path then waits on its full stderr), asks for
+/// the guest's exit with status 0, having written <MCL_CHILD_MARKS>/asking-exit.
+fn an_exit_comes_once_the_crash_is_under_way() {
+    let crash_dir = std::path::PathBuf::from(std::env::var_os("MACLATOR_CACHE").unwrap()).join("crash");
+    let asking = std::path::PathBuf::from(std::env::var_os("MCL_CHILD_MARKS").unwrap()).join("asking-exit");
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let written = || std::fs::read_dir(&crash_dir).map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".log"))).unwrap_or(false);
+        while !written() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::write(&asking, "");
+        let mut cpu = Cpu::new();
+        cpu.x[16] = 1; // SYS_EXIT
+        crate::syscalls::handle_svc(&mut cpu);
+    });
 }
 
 struct Store(std::path::PathBuf);
@@ -660,4 +681,49 @@ fn a_guest_fault_in_a_background_job_reports_to_its_terminal_and_ends_by_its_sig
     assert!(st.success(), "the session's leader: {st}");
     assert_eq!(how, format!("signal {}", libc::SIGTRAP), "the background job (SIGTTOU is {}): what reached the terminal: {text:?}", libc::SIGTTOU);
     assert!(text.contains("maclator: guest executed BRK #0x1 (trap)"), "the report did not reach the terminal: {text:?}");
+}
+
+const EXITS: &str = "engine::crash_tests::an_exit_asked_for_during_a_crash_does_not_hide_it";
+
+/// A guest exit(0) on another thread while this process is ending for a crash (its stderr full, so the end takes a moment):
+/// natively the fault ends the process at once, so it still ends by the crash's signal, not with that status.
+#[test]
+fn an_exit_asked_for_during_a_crash_does_not_hide_it() {
+    if let Ok(case) = std::env::var("MCL_CRASH_CASE") {
+        fault_in_child(&case);
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("mcl-crash-exits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (store, marks) = (d.join("cache"), d.join("marks"));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&marks).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _guard = Store(d);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", EXITS, "--test-threads=1", "--nocapture"])
+        .env("MCL_CRASH_CASE", "brk-exit-during-stderr-full")
+        .env("MACLATOR_CACHE", &store)
+        .env("MCL_CHILD_MARKS", &marks)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if std::time::Instant::now() >= end {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(marks.join("asking-exit").exists(), "control: the exit was asked for before the process ended: {status:?}");
+    assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTRAP), "the process: {status:?} (None: still running after 40 s)");
 }
