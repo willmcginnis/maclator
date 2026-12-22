@@ -1458,7 +1458,7 @@ fn a_wait_starts_again_with_each_builder_and_ends_when_it_must() {
     assert_eq!(over_after(&|t| if t.as_secs() % 2 == 0 { a } else { b }), most, "two that pass it to each other every second");
 }
 
-/// Wait until the builder that exit 27 forked has either begun its build, which it does not go on with before `go` is
+/// Wait until the first builder an exit forked has either begun its build, which it does not go on with before `go` is
 /// there, or ended without one. A build begun says it had its turn: then it holds the builder lock. How long after its fork
 /// that was, and which.
 fn turn_or_end(r: &Run) -> (Duration, bool) {
@@ -1526,7 +1526,7 @@ fn a_builder_that_waited_builds_from_the_profile_as_it_is_then() {
     child_or!();
     let r = Run::new("aot::once_tests::a_builder_that_waited_builds_from_the_profile_as_it_is_then", "fresh");
     let held = hold_locks(&r, &["aot-builder.lock"]);
-    r.exit(30, 0, &[]);
+    r.exit(30, 0, &[("MCL_TEST_BUILD_HOLD_FILE", r.dir.join("go").to_str().unwrap())]);
     // Once its builder holds the image's record, no later exit forks another.
     let until = Instant::now() + Duration::from_secs(30);
     while !open_store_file(&r.record(30), false).is_ok_and(|f| locked_elsewhere(&f)) {
@@ -1536,6 +1536,7 @@ fn a_builder_that_waited_builds_from_the_profile_as_it_is_then() {
     r.exit(30, 7, &[]);
     assert_eq!((r.count("start"), r.count("forked")), (0, 1), "control: one builder, waiting: {:?}", r.builds());
     drop(held);
+    assert!(turn_or_end(&r).1, "it had its turn, and with it the builder lock: {:?}", r.builds());
     assert!(r.wait_for("end", 1, 60) && gone(r.pid_of("forked", 0), 30), "it built once its turn came: {:?}", r.builds());
     assert_eq!(r.translation(30).1, vec![CODE_AT, CODE_AT + 28]);
     assert_eq!(BuildRecord::parse(&std::fs::read(r.record(30)).unwrap()).map(|b| b.blocks), Some(2));
