@@ -600,6 +600,15 @@ fn code_offset(n: usize) -> usize {
 const MAX_AOT_BLOCKS: usize = 4_000_000;
 const MAX_AOT_CODE: usize = 512 << 20;
 
+/// MAX_AOT_CODE, or in tests the bytes MCL_TEST_MAX_AOT_CODE gives, so a test builds a translation too large to load.
+fn max_aot_code() -> usize {
+    #[cfg(test)]
+    if let Some(n) = std::env::var("MCL_TEST_MAX_AOT_CODE").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return n;
+    }
+    MAX_AOT_CODE
+}
+
 fn cache_layout(head: &[u8; 32], file_len: u64) -> Option<(usize, usize, usize)> {
     let rd32 = |o| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
     let rd64 = |o| u64::from_le_bytes(head[o..o + 8].try_into().unwrap());
@@ -608,7 +617,7 @@ fn cache_layout(head: &[u8; 32], file_len: u64) -> Option<(usize, usize, usize)>
     }
     let n = usize::try_from(rd64(16)).ok()?;
     let code_len = usize::try_from(rd64(24)).ok()?;
-    if n == 0 || n > MAX_AOT_BLOCKS || code_len == 0 || code_len > MAX_AOT_CODE {
+    if n == 0 || n > MAX_AOT_BLOCKS || code_len == 0 || code_len > max_aot_code() {
         return None;
     }
     let code_off = code_offset(n);
@@ -2022,6 +2031,11 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
     }
     while hdr.len() < code_offset(index.len()) {
         hdr.push(0);
+    }
+    // One no run could load (larger than a load takes) is not published: it would replace a translation that runs load now,
+    // and be found unloadable and built again every hour.
+    if cache_layout(hdr[..32].try_into().unwrap(), (hdr.len() + code.len()) as u64).is_none() {
+        return Err(std::io::Error::other("the translation is not one a run could load"));
     }
     let published = create_private(&tmp).and_then(|mut f| {
         f.write_all(&hdr)?;

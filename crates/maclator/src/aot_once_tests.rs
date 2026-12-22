@@ -18,7 +18,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MACLATOR_AOT_SYNC", "MACLATOR_NO_AOT_BUILD", "MACLATOR_AOT_DONE_FILE", "MACLATOR_AOT_MAP",
     "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES",
     "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
-    "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS",
+    "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS", "MCL_TEST_MAX_AOT_CODE",
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
@@ -1203,6 +1203,29 @@ fn a_killed_rebuild_is_recovered() {
         assert_eq!((r.count("start"), r.count("end")), (3, 2), "the exit after the kill builds it, and the next does not: {:?}", r.builds());
     }
     assert!(r.translation(22).1.contains(&(CODE_AT + 4)), "the translation covers what the killed builder's run ran");
+}
+
+/// An outgrown image whose new translation is too large to load keeps the old one: the build fails, and is not tried again by
+/// this engine.
+#[test]
+fn a_rebuild_too_large_to_load_leaves_the_old_translation() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_rebuild_too_large_to_load_leaves_the_old_translation", "toolarge");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    r.exit(25, 0, &[sync]);
+    let file = r.translation(25).0;
+    let old = std::fs::read(&file).unwrap();
+    // As large as the first translation's code, which one block more exceeds.
+    let limit = u64::from_le_bytes(old[24..32].try_into().unwrap()).to_string();
+    r.grow_profile(25, 3000);
+    let small = [sync, ("MCL_TEST_MAX_AOT_CODE", limit.as_str())];
+    for (block, boot) in [(1, "boot-2"), (2, "boot-3")] {
+        let out = r.exit_cmd(25, block, &[small[0], small[1], ("MCL_TEST_BOOT", boot), ("MACLATOR_STATS", "1")]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.contains("aot: loaded 1 blocks"), "the run loaded the first translation: {err}");
+        assert_eq!((r.count("start"), r.count("fail")), (2, 1), "one build more, which failed: {:?}", r.builds());
+        assert!(std::fs::read(&file).unwrap() == old, "the first translation was replaced");
+    }
 }
 
 /// Two formats sharing a store share a profile, and each is compared with what its own translation was built from: the
