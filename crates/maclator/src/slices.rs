@@ -89,9 +89,11 @@ fn parse<R: Read + Seek>(file: &mut R, len: u64) -> io::Result<Vec<Slice>> {
 /// else (a FIFO, a directory, a socket, a device) is not opened, and is an error (EACCES, the kernel's answer to an exec of
 /// it): an open of a FIFO waits for a writer, and a read of a terminal for its input, where the kernel answers the exec at
 /// once; an open can also release a FIFO's waiting writer. The file is opened without waiting (it may have been replaced
-/// since it was looked at) and kept only if it is still a regular file; it then reads as one File::open gives.
+/// since it was looked at) and kept only if it is still a regular file; it then reads as one File::open gives. The look
+/// only refuses: a sandbox may allow reading a file and not a stat of its path, which the kernel's exec does not ask for,
+/// and the open and its own check (of the open file, which a sandbox is not asked about) then decide.
 pub fn open_program(path: &str) -> io::Result<File> {
-    if !std::fs::metadata(path)?.is_file() {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Err(not_regular());
     }
     open_if_regular(path)
@@ -370,6 +372,59 @@ mod tests {
              refused (the profile is not the one meant), 3 open_program refused the regular file, 8 the sandboxed process \
              asked for the file's flags, 7 it changed them, 4 it did not read all its bytes, 5 the probe did not see the arm64 program, 6 the \
              loader could not open {dyld}"
+        );
+    }
+
+    /// A sandbox that allows a file's data and refuses its metadata by path does not keep open_program from opening it: the
+    /// program, the probes and the loader (its dyld) read it. A FIFO there is still refused, and without waiting.
+    #[test]
+    fn a_program_is_opened_under_a_sandbox_that_refuses_a_stat_of_it() {
+        use crate::sandboxcheck::tests::{apply, in_child};
+        use std::io::Read;
+        let d = std::env::temp_dir().join(format!("mcl-slices-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let (arm, fifo) = (d.join("arm64"), d.join("fifo"));
+        let body = fat(false, true, &[CPU_TYPE_ARM64]);
+        std::fs::write(&arm, &body).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(fifo.to_str().unwrap()).unwrap().as_ptr(), 0o600) }, 0);
+        let (arm, fifo, dyld) = (arm.to_str().unwrap(), fifo.to_str().unwrap(), "/usr/lib/dyld");
+        let code = in_child(|| {
+            let deny: String = [arm, fifo, dyld].iter().map(|p| format!("(literal \"{p}\")")).collect();
+            if !apply(&format!("(version 1)(allow default)(deny file-read-metadata {deny})")) {
+                return 20;
+            }
+            for p in [arm, fifo, dyld] {
+                if !std::fs::metadata(p).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM)) {
+                    return 21;
+                }
+            }
+            if std::fs::File::open(arm).is_err() {
+                return 22;
+            }
+            let Ok(mut f) = open_program(arm) else { return 3 };
+            let mut all = Vec::new();
+            if f.read_to_end(&mut all).is_err() || all != body {
+                return 4;
+            }
+            if !arm64_only(arm) {
+                return 5;
+            }
+            if crate::macho::MachO::open_arm64(dyld, true).is_err() {
+                return 6;
+            }
+            if !open_program(fifo).is_err_and(|e| e.raw_os_error() == Some(libc::EACCES)) {
+                return 7;
+            }
+            0
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            code, 0,
+            "20 the sandbox was not applied, 21 a stat of a path was not refused (EPERM), 22 the file did not open, 3 open_program \
+             refused the regular file, 4 it did not read all its bytes, 5 the probe did not see the arm64 program, 6 the loader \
+             could not open {dyld}, 7 a FIFO was not refused (EACCES)"
         );
     }
 
