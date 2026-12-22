@@ -2577,7 +2577,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             }
             // One table, every answer as native gives it
             if let Some(a) = name.as_deref().and_then(sysctl_override) {
-                sysctl_finish(cpu, sysctl_reply(a, args[2], args[3], args[4], args[5]));
+                sysctl_finish(cpu, name.as_deref().unwrap_or_default(), args[3], sysctl_reply(a, args[2], args[3], args[4], args[5]));
                 return;
             }
             let r = hostsys::unix(n, &args);
@@ -2603,14 +2603,14 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             }
             // sysctl's own questions about a MIB made up for a name the host lacks: the host does not know it.
             if let Some(parts) = mib.as_deref().and_then(synthetic_meta) {
-                sysctl_finish(cpu, sysctl_parts(&parts, args[2], args[3], args[4], args[5]));
+                sysctl_finish(cpu, &format!("{:?}", mib.as_deref().unwrap_or_default()), args[3], sysctl_parts(&parts, args[2], args[3], args[4], args[5]));
                 return;
             }
             if let Some(a) = mib.as_deref().and_then(|m| sysctl_mib_answer(m, host_oid2name)) {
                 if TRACE.load(Ordering::Relaxed) {
                     eprintln!("[sysctl] #{n} mib {:?} overridden: {a:?}", mib.as_deref().unwrap_or_default());
                 }
-                sysctl_finish(cpu, sysctl_reply(a, args[2], args[3], args[4], args[5]));
+                sysctl_finish(cpu, &format!("{:?}", mib.as_deref().unwrap_or_default()), args[3], sysctl_reply(a, args[2], args[3], args[4], args[5]));
                 return;
             }
             let r = hostsys::unix(n, &args);
@@ -2949,7 +2949,7 @@ fn sysctl_name2oid(cpu: &mut Cpu, n: u64, args: &[u64; 8]) {
         eprintln!("[sysctl] #{n} name2oid {name:?}: the host has none, synthetic MIB {:?}", synthetic_mib(&name));
     }
     let size = mib.len() as u64;
-    sysctl_finish(cpu, sysctl_copyout(args[2], args[3], size, |len| (len >= size).then_some(mib)));
+    sysctl_finish(cpu, &format!("name2oid {name:?}"), args[3], sysctl_copyout(args[2], args[3], size, |len| (len >= size).then_some(mib)));
 }
 
 /// The synthetic MIB for `name`, made the first time it is asked for.
@@ -3108,7 +3108,19 @@ fn sysctl_parts(parts: &[Vec<u8>], oldp: u64, oldlenp: u64, newp: u64, newlen: u
     crate::guestmem::write_u64(oldlenp, done).then_some(()).ok_or(efault)
 }
 
-fn sysctl_finish(cpu: &mut Cpu, r: Result<(), u64>) {
+/// What to say when a sysctl answered here got EFAULT because its length word at `oldlenp` cannot be read or written: macOS
+/// does not return from such a call (sysctl_copyout), so a program that natively hangs goes on here, and that is said.
+fn bad_oldlenp_warning(what: &str, oldlenp: u64, r: Result<(), u64>) -> Option<String> {
+    let bad = || !crate::guestmem::read_u64(oldlenp).is_some_and(|v| crate::guestmem::write_u64(oldlenp, v));
+    (r == Err(libc::EFAULT as u64) && bad())
+        .then(|| format!("[maclator] warning: sysctl {what}: its length pointer {oldlenp:#x} cannot be read or written; answered EFAULT, where macOS never returns from this call"))
+}
+
+/// Finish a sysctl answered here: `what` names it, `oldlenp` is its length word.
+fn sysctl_finish(cpu: &mut Cpu, what: &str, oldlenp: u64, r: Result<(), u64>) {
+    if let Some(w) = bad_oldlenp_warning(what, oldlenp, r) {
+        eprintln!("{w}");
+    }
     match r {
         Ok(()) => set_ok(cpu, 0, 0),
         Err(e) => set_err(cpu, e),
@@ -5343,6 +5355,16 @@ mod tests {
         assert_eq!(&mem.borrow()[..], b"armzzzzz");
         assert!(guest_copyout(0, b"ab", fake));
         assert_eq!(&mem.borrow()[..2], b"ab");
+        // The EFAULT macOS does not give (it never returns for a bad oldlenp) is said, with the call's name; the EFAULT for a
+        // bad oldp, which macOS gives, is not, nor is a good answer
+        for bad in [0x1000, ro] {
+            let w = bad_oldlenp_warning("hw.machine", bad, sysctl_reply(SysctlAnswer::Str("arm64"), buf, bad, 0, 0));
+            assert!(w.as_deref().is_some_and(|w| w.contains("sysctl hw.machine:") && w.contains(&format!("{bad:#x}"))), "{bad:#x}: {w:?}");
+        }
+        set_len(64);
+        let native = sysctl_reply(SysctlAnswer::Str("arm64"), ro + 64, lenp, 0, 0);
+        assert_eq!((native, bad_oldlenp_warning("hw.machine", lenp, native)), (Err(libc::EFAULT as u64), None), "a bad oldp");
+        assert_eq!(bad_oldlenp_warning("hw.machine", lenp, sysctl_reply(SysctlAnswer::Str("arm64"), buf, lenp, 0, 0)), None);
         // A MIB is called a MIB, a name a name; a name never read gets no trace
         // of "unreadable" (sysctl_name_not_read) and no warning
         assert!(unread_sysctl_warning(202, 0x1000, true, true).unwrap().contains("sysctl MIB at"));
