@@ -20,7 +20,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
     "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS",
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
-    "MCL_ONCE_UNMAPPED", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
+    "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
     "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK",
     "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
@@ -411,6 +411,10 @@ fn exit_in_child() {
     let at = if std::env::var_os("MCL_ONCE_SLID").is_some() { CODE_AT_SLID } else { CODE_AT };
     // MCL_ONCE_UNMAPPED: the image registered but its code not mapped, so nothing of it can be read at the exit.
     let (start, end) = if std::env::var_os("MCL_ONCE_UNMAPPED").is_some() { (at, at + 4 * CODE_INSNS as u64) } else { map_code(at) };
+    // MCL_ONCE_SECOND_PAGE: the image has more code, 16 KiB on: "run", its first block runs too; "hidden", the program has
+    // taken away its own access to that page.
+    let second = std::env::var("MCL_ONCE_SECOND_PAGE").ok().map(|how| (map_code(start + 0x4000).1, how == "hidden"));
+    let end = second.map_or(end, |(end, _)| end);
     register_main(&path_of(tag), uuid(tag), start, end, vec![start]);
     // MCL_ONCE_TAG2: a second image in the same exit, at the slid address, built after the first.
     if let Ok(tag2) = std::env::var("MCL_ONCE_TAG2") {
@@ -433,6 +437,11 @@ fn exit_in_child() {
         std::fs::write(report, format!("before {before} after {}", crate::jit::lookup(start).is_some())).unwrap();
     }
     note_translated(start + 4 * (block % CODE_INSNS as u64));
+    match second {
+        Some((_, true)) => assert_eq!(unsafe { libc::mprotect((start + 0x4000) as *mut _, 0x4000, libc::PROT_NONE) }, 0),
+        Some((_, false)) => note_translated(start + 0x4000),
+        None => {}
+    }
     save_profile();
     // MCL_ONCE_DUP2_DURING_SAVE (a report file): what became of the guest's dup2 made during the save (save_section_hook).
     if let Ok(report) = std::env::var("MCL_ONCE_DUP2_DURING_SAVE") {
@@ -671,6 +680,24 @@ impl Run {
     /// The pid on the `n`th build log line of `what`.
     fn pid_of(&self, what: &str, n: usize) -> u32 {
         self.builds().iter().filter(|b| b.0 == what).nth(n).map(|b| b.1).unwrap()
+    }
+
+    /// The translation of image `tag` in this process's format, and the guest addresses its index lists.
+    fn translation(&self, tag: u8) -> (std::path::PathBuf, Vec<u64>) {
+        let path = self.cache().join(format!("{}.{}.aot", key_of(tag), format_tag()));
+        let bytes = std::fs::read(&path).unwrap();
+        let rd = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        (path, (0..rd(16) as usize).map(|i| rd(32 + 16 * i)).collect())
+    }
+
+    /// Make image `tag`'s profile hold `n` blocks, as other runs would: those it has, and blocks at addresses where nothing
+    /// is mapped (a build skips what it cannot read, so they reach no translation).
+    fn grow_profile(&self, tag: u8, n: usize) {
+        let path = self.cache().join(format!("{}.profile", key_of(tag)));
+        let mut blocks = read_profile(&path);
+        blocks.extend((blocks.len() as u64..n as u64).map(|i| 0x7d00_0000_0000 + 4 * i));
+        assert_eq!(blocks.len(), n);
+        std::fs::write(&path, blocks.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     }
 }
 
@@ -1060,6 +1087,159 @@ fn a_dropped_request_says_whether_the_builder_lock_could_not_be_opened_or_is_not
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o666)).unwrap();
     });
     assert_eq!(not_ours, Some((BuildState::Dropped, "the-builder-lock-is-not-a-file-of-ours".into())));
+}
+
+/// An image whose profile has outgrown its translation (twice the blocks it was built from, and AOT_GROWN_MIN more) is built
+/// again by a run that loaded that translation: once, from the whole profile, in a later boot (or after the hour), not
+/// at once. A profile twice as large but by fewer blocks, and one larger by more but not twice as large, build nothing. A
+/// process that has the old translation open keeps it as it was.
+#[test]
+fn an_image_whose_profile_has_outgrown_its_translation_is_built_again_once() {
+    child_or!();
+    let r = Run::new("aot::once_tests::an_image_whose_profile_has_outgrown_its_translation_is_built_again_once", "grown");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    let at = |i: u64| CODE_AT + 4 * i;
+    r.exit(21, 0, &[sync]);
+    assert_eq!(r.count("end"), 1, "the first exit builds: {:?}", r.builds());
+    let (file, first) = r.translation(21);
+    assert_eq!(first, vec![at(0)], "the first translation covers what the first run ran");
+    r.grow_profile(21, AOT_GROWN_MIN);
+    r.exit(21, 0, &[sync, ("MCL_TEST_BOOT", "boot-2")]);
+    assert_eq!(r.count("start"), 1, "a profile {AOT_GROWN_MIN} times as large, but by fewer than {AOT_GROWN_MIN} blocks: {:?}", r.builds());
+    r.grow_profile(21, 3000);
+    let out = r.exit_cmd(21, 1, &[sync, ("MACLATOR_STATS", "1")]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("aot: loaded 1 blocks"), "control: the run loaded the first translation: {err}");
+    assert!(err.contains("not building (built, and its file gone, unloadable or outgrown since, within the hour)"), "and says why it builds nothing: {err}");
+    assert_eq!(r.count("start"), 1, "outgrown, in the boot and the hour it was built: {:?}", r.builds());
+    let old = std::fs::read(&file).unwrap();
+    let mut open = std::fs::File::open(&file).unwrap();
+    r.exit(21, 2, &[sync, ("MCL_TEST_BOOT", "boot-2")]);
+    assert_eq!((r.count("start"), r.count("end")), (2, 2), "outgrown, in a later boot: {:?}", r.builds());
+    assert_eq!(r.translation(21).1, vec![at(0), at(1), at(2)], "the new translation covers what every run ran");
+    let mut still = Vec::new();
+    open.read_to_end(&mut still).unwrap();
+    assert!(still == old, "the old translation changed under a process that had it open");
+    let rec = BuildRecord::parse(&std::fs::read(r.record(21)).unwrap()).unwrap();
+    assert_eq!((rec.state, rec.blocks, rec.why.as_str()), (BuildState::Built, 3002, REBUILD));
+    r.grow_profile(21, 3002 + 2 * AOT_GROWN_MIN);
+    r.exit(21, 3, &[sync, ("MCL_TEST_BOOT", "boot-3")]);
+    assert_eq!(r.count("start"), 2, "larger by {} blocks, but not twice as large: {:?}", 2 * AOT_GROWN_MIN, r.builds());
+}
+
+/// A rebuild covers what the translation it replaces covered, though the profile lost blocks since (two exits writing it at
+/// once can do that) and grew past it without them: runs that load the old translation do not note its blocks again.
+#[test]
+fn a_rebuild_keeps_what_the_old_translation_covered() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_rebuild_keeps_what_the_old_translation_covered", "keeps");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    let at = |i: u64| CODE_AT + 4 * i;
+    r.exit(28, 5, &[sync]);
+    assert_eq!(r.translation(28).1, vec![at(0), at(5)], "the first translation: the entry point and the block that ran");
+    std::fs::write(r.cache().join(format!("{}.profile", key_of(28))), []).unwrap();
+    r.grow_profile(28, 3000);
+    r.exit(28, 1, &[sync, ("MCL_TEST_BOOT", "a-later-boot")]);
+    assert_eq!(r.count("end"), 2, "control: it was built again: {:?}", r.builds());
+    assert_eq!(r.translation(28).1, vec![at(0), at(1), at(5)], "the new translation");
+}
+
+/// A rebuild that cannot cover all the old translation covered is not made: here the program has hidden a page of its code
+/// before it ended. The old translation stays, and the build is deferred to a later run, which makes it.
+#[test]
+fn a_rebuild_is_not_made_where_a_page_of_the_old_translation_is_hidden() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_rebuild_is_not_made_where_a_page_of_the_old_translation_is_hidden", "hidden");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    let at = |i: u64| CODE_AT + 4 * i;
+    r.exit(31, 0, &[sync, ("MCL_ONCE_SECOND_PAGE", "run")]);
+    let (file, first) = r.translation(31);
+    assert_eq!(first, vec![at(0), CODE_AT + 0x4000], "the first translation covers both pages");
+    let old = std::fs::read(&file).unwrap();
+    r.grow_profile(31, 3000);
+    r.exit(31, 1, &[sync, ("MCL_TEST_BOOT", "boot-2"), ("MCL_ONCE_SECOND_PAGE", "hidden")]);
+    assert_eq!(r.count("start"), 2, "control: the image was asked for again: {:?}", r.builds());
+    assert!(std::fs::read(&file).unwrap() == old, "the old translation was replaced by one that covers less");
+    assert_eq!(BuildRecord::parse(&std::fs::read(r.record(31)).unwrap()).map(|b| b.state), Some(BuildState::Deferred));
+    r.exit(31, 2, &[sync, ("MCL_TEST_BOOT", "boot-3"), ("MCL_ONCE_SECOND_PAGE", "run")]);
+    assert_eq!(r.translation(31).1, vec![at(0), at(1), at(2), CODE_AT + 0x4000], "a later run makes it, whole");
+}
+
+/// A loaded translation whose build record was torn is built once more, and has a record again; it is not left without
+/// one, and so without the rule, for good.
+#[test]
+fn a_loaded_translation_with_a_torn_record_gets_a_record_again() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_loaded_translation_with_a_torn_record_gets_a_record_again", "tornrec");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    r.exit(32, 0, &[sync]);
+    std::fs::write(r.record(32), b"state=built engine=torn").unwrap();
+    for block in [1, 2] {
+        r.exit(32, block, &[sync]);
+        assert_eq!(r.count("end"), 2, "one build more, then none: {:?}", r.builds());
+    }
+    assert_eq!(BuildRecord::parse(&std::fs::read(r.record(32)).unwrap()).map(|b| (b.state, b.blocks)), Some((BuildState::Built, 2)));
+}
+
+/// A builder killed while it builds an outgrown image again is recovered, as a first build's is: the old translation, still
+/// there and still loaded, is not taken for the one that builder was making.
+#[test]
+fn a_killed_rebuild_is_recovered() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_killed_rebuild_is_recovered", "regrow-kill");
+    let sync = ("MACLATOR_AOT_SYNC", "1");
+    let later = ("MCL_TEST_BOOT", "a-later-boot");
+    r.exit(22, 0, &[sync]);
+    r.grow_profile(22, 3000);
+    r.exit(22, 1, &[later, ("MCL_TEST_BUILD_DELAY_MS", "30000")]);
+    assert!(r.wait_for("start", 2, 30), "the exit's builder began to build the image again: {:?}", r.builds());
+    let victim = r.pid_of("start", 1);
+    unsafe { libc::kill(victim as i32, libc::SIGKILL) };
+    assert!(gone(victim, 10), "the builder died");
+    for block in [2, 3] {
+        let out = r.exit_cmd(22, block, &[sync, later, ("MACLATOR_STATS", "1")]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && err.contains("aot: loaded "), "the run loaded a translation: {err}");
+        assert_eq!((r.count("start"), r.count("end")), (3, 2), "the exit after the kill builds it, and the next does not: {:?}", r.builds());
+    }
+    assert!(r.translation(22).1.contains(&(CODE_AT + 4)), "the translation covers what the killed builder's run ran");
+}
+
+/// Two formats sharing a store share a profile, and each is compared with what its own translation was built from: the
+/// one built early is built again, the one built from the grown profile is not.
+#[test]
+fn only_the_format_whose_translation_was_outgrown_is_built_again() {
+    child_or!();
+    let r = Run::new("aot::once_tests::only_the_format_whose_translation_was_outgrown_is_built_again", "fmtgrown");
+    let early = [("MACLATOR_AOT_SYNC", "1")];
+    let late = [("MACLATOR_AOT_SYNC", "1"), ("MACLATOR_JIT_OPERANDS", "0")];
+    r.exit(23, 0, &early);
+    r.grow_profile(23, 3000);
+    r.exit(23, 1, &late);
+    assert_eq!(r.count("end"), 2, "control: each format built the image once: {:?}", r.builds());
+    let later = ("MCL_TEST_BOOT", "a-later-boot");
+    r.exit(23, 2, &[late[0], late[1], later]);
+    assert_eq!(r.count("start"), 2, "the format built from the grown profile: {:?}", r.builds());
+    r.exit(23, 2, &[early[0], later]);
+    assert_eq!(r.count("end"), 3, "the format built before it grew: {:?}", r.builds());
+}
+
+/// A translation with no build record (`maclator --aot` writes none) is not built again by a run that loaded it, whatever
+/// its profile holds: nothing says what it was built from.
+#[test]
+fn a_loaded_translation_with_no_record_is_not_built_again() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_loaded_translation_with_no_record_is_not_built_again", "norecord");
+    let later = [("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_BOOT", "a-later-boot")];
+    r.exit(24, 0, &[("MACLATOR_AOT_SYNC", "1")]);
+    r.grow_profile(24, 3000);
+    let kept = std::fs::read(r.record(24)).unwrap();
+    std::fs::remove_file(r.record(24)).unwrap();
+    r.exit(24, 1, &later);
+    assert_eq!((r.count("start"), r.record(24).exists()), (1, false), "an exit with no record: {:?}", r.builds());
+    std::fs::write(r.record(24), kept).unwrap();
+    r.exit(24, 1, &later);
+    assert_eq!(r.count("end"), 2, "control: with the record back the image is built again: {:?}", r.builds());
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.

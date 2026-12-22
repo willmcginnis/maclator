@@ -13,8 +13,8 @@
 //!
 //! On exit, an image with no translation the run could load is built by a forked child in the background, so the
 //! next launch starts with warm translations: once per image and translation format, by one builder at a time (see
-//! "One build per image" below). Blocks a later run sees beyond the translation go into the profile, which the next
-//! engine's build of the image uses.
+//! "One build per image" below). Blocks a later run sees beyond the translation go into the profile, and once the
+//! profile has outgrown what the translation was built from (`BuildRecord::outgrown`) the image is built again from it.
 //!
 //! A loaded translation is copied into the JIT code cache, or, with `--aot-map` (or MACLATOR_AOT_MAP=1), mapped from its
 //! file (see "Mapped translations" below), so that its pages are the file's and not the process's own memory.
@@ -631,8 +631,9 @@ fn validated(_own: &crate::syscalls::OwnDescriptors, path: &std::path::Path, sta
         return Ok(None);
     }
     let mut head = [0u8; 32];
-    if f.read_exact(&mut head).is_err() {
-        return Ok(None);
+    match f.read_exact(&mut head) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        r => r?,
     }
     let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     let Some((n, code_len, code_off)) = cache_layout(&head, f.metadata()?.len()) else {
@@ -929,7 +930,8 @@ fn read_profile(path: &std::path::Path) -> BTreeSet<u64> {
 }
 
 /// Save this run's profile; if an image has no translation that this run could load, and none has been made or tried
-/// for it (see "One build per image" below), build it in a background (forked) process.
+/// for it, or its profile has outgrown the one it has (see "One build per image" below), build it in a background
+/// (forked) process.
 pub fn save_profile() {
     if !ENABLED.load(Ordering::Relaxed) || SAVED.swap(true, Ordering::SeqCst) {
         return;
@@ -999,8 +1001,8 @@ pub fn save_profile() {
         let before = prof.len();
         prof.extend(seen[i].iter().copied());
         // A file left by an older translator is present but unusable: such an image is built even when this run saw
-        // no blocks beyond the existing profile. An image whose translation was loaded is built already, and blocks
-        // this run saw beyond it only go into its profile, for the next engine's build.
+        // no blocks beyond the existing profile. An image whose translation was loaded is built already: it is asked
+        // about too, but is due only once its profile has outgrown that translation (`due`).
         let aot_missing = !img.cached;
         let wanted = aot_missing && (!prof.is_empty() || !img.entries.is_empty());
         if prof.len() != before || wanted {
@@ -1014,7 +1016,7 @@ pub fn save_profile() {
                 retire_superseded(&dir, &img.key, "save_profile");
             }
         }
-        if wanted {
+        if wanted || img.cached {
             rebuild.push((img.clone(), prof));
         }
     }
@@ -1035,7 +1037,7 @@ pub fn save_profile() {
     // own (a reader keeps the last page it found readable): the guest's other threads run on while this one saves.
     let read = crate::jit::guest_reader();
     rebuild.retain(|(img, _)| still_there(img, &read));
-    rebuild.retain(|(img, _)| wants_build(&own, &dir, img, &me));
+    rebuild.retain(|(img, prof)| wants_build(&own, &dir, img, prof.len(), &me));
     if rebuild.is_empty() {
         return;
     }
@@ -1112,7 +1114,12 @@ pub fn save_profile() {
 //    record, and an image whose record says it was built, or that its build failed with this engine, is not built
 //    again (a failure is retried by another engine, a build deferred for want of space or another passing reason, a
 //    translation found missing or unloadable and an image found at another base, each after an hour or in a later
-//    boot);
+//    boot). Nor is one whose profile grew a little since, as most runs' does: only one whose profile has outgrown its
+//    translation (AOT_GROWN_TIMES the blocks it was built from, and AOT_GROWN_MIN more), after an hour or in a later
+//    boot too. A translation made in the first seconds of a boot lacks most of what the boot runs, but each rebuild at
+//    least doubles what the last one covered, so an image is rebuilt a few times in its life and not at every exit.
+//    The old translation is used until the new one replaces it, and by the processes that mapped it for as long as they
+//    run;
 //  * one builder at a time builds, per store: it holds `aot-builder.lock`. Up to AOT_QUEUE more wait their turn,
 //    each holding one `aot-queue-<n>.lock`; a builder that finds the queue full waits for a place (`wait_turn`), up to
 //    AOT_WAIT_PLACES of them, each holding one `aot-wait-<n>.lock` (a program that runs once in a boot asks once); a
@@ -1158,6 +1165,11 @@ const AOT_MIN_FREE: u64 = 256 << 20;
 /// A deferred build (no space, no descriptors or memory), a translation found missing or unloadable since it was built,
 /// and another engine's failed or dead build are tried again after this long, or in a later boot.
 const AOT_RETRY_S: u64 = 60 * 60;
+/// How far an image's profile must have grown past the one its translation was built from for the image to be built again:
+/// to this many times the blocks, and by at least AOT_GROWN_MIN blocks (a small program's profile doubles with a few
+/// blocks, which are not worth a builder).
+const AOT_GROWN_TIMES: usize = 2;
+const AOT_GROWN_MIN: usize = 1024;
 /// A builder's temporary file this old belongs to a builder that died: no builder lives longer (its queue wait and its
 /// wall deadline), so one paused (a guest suspended) is not swept from under it.
 const AOT_TMP_STALE_S: u64 = AOT_QUEUE_WAIT.as_secs() + AOT_BUILD_WALL_S as u64 + 60 * 60;
@@ -1213,9 +1225,14 @@ struct BuildRecord {
     pid: u32,
     /// Blocks in the profile it was built from.
     blocks: usize,
-    /// Why it was dropped (`Dropped` only; one word, spaces as dashes), else empty and not written.
+    /// Why it was dropped (one word, spaces as dashes), or REBUILD for a build begun with a translation of the image
+    /// already in the store; else empty and not written.
     why: String,
 }
+
+/// `BuildRecord::why` of a build that replaces a translation the store has: a translation found beside such a record may be
+/// the old one, so it does not show that this build published.
+const REBUILD: &str = "rebuild";
 
 impl BuildRecord {
     fn line(&self) -> String {
@@ -1257,6 +1274,11 @@ impl BuildRecord {
         let why = next("why").unwrap_or_default();
         Some(BuildRecord { state, engine, base, boot, attempts, time, pid, blocks, why })
     }
+
+    /// Whether a translation built as this record says has been outgrown by a profile that now holds `blocks` blocks.
+    fn outgrown(&self, blocks: usize) -> bool {
+        blocks / AOT_GROWN_TIMES >= self.blocks && blocks - self.blocks >= AOT_GROWN_MIN
+    }
 }
 
 /// Who is asking whether an image is due: this engine, in this boot, now.
@@ -1286,8 +1308,7 @@ enum Due {
 }
 
 /// Whether the image at `base` is due a build, from its record (read under its lock, or as a hint before forking)
-/// and whether a translation of this format for this base is in the store (`aot_loadable`). The caller already knows
-/// that this run did not load one.
+/// and whether a translation of this format for this base is in the store that need not be made again (`due`).
 fn build_due(rec: Option<&BuildRecord>, me: &Asker, base: u64, loadable: bool) -> Due {
     let Some(r) = rec else { return Due::Yes { attempts: 0 } };
     let later_boot = !me.boot.is_empty() && !r.boot.is_empty() && r.boot != me.boot;
@@ -1302,7 +1323,7 @@ fn build_due(rec: Option<&BuildRecord>, me: &Asker, base: u64, loadable: bool) -
             } else if retry_due {
                 Due::Yes { attempts: 0 }
             } else {
-                Due::No("built, and its file gone or unloadable since, within the hour")
+                Due::No("built, and its file gone, unloadable or outgrown since, within the hour")
             }
         }
         // It moved. In the same boot it is sliding from exec to exec, and a translation for this base would be
@@ -1340,7 +1361,7 @@ fn build_due(rec: Option<&BuildRecord>, me: &Asker, base: u64, loadable: bool) -
         // because the machine is too busy may get through in another boot, and one that dies of the image itself
         // dies AOT_MAX_ATTEMPTS times a boot at most.
         BuildState::Building => {
-            if loadable && r.base == base {
+            if loadable && r.base == base && r.why != REBUILD {
                 // It published before it died, between the rename and the record.
                 Due::No("built")
             } else if later_boot {
@@ -1474,13 +1495,35 @@ fn aot_loadable(own: &crate::syscalls::OwnDescriptors, img: &Image) -> bool {
     validated(own, &file_for(img, "aot"), img.start, img.end).is_ok_and(|v| v.is_some())
 }
 
-/// Before forking: whether `img` is worth a builder (its record says it is due, and no builder holds it).
-fn wants_build(own: &crate::syscalls::OwnDescriptors, dir: &std::path::Path, img: &Image, me: &Asker) -> bool {
+/// Whether the store has a translation of `img`: this run loaded it (its index is not read again), or it could.
+fn has_translation(own: &crate::syscalls::OwnDescriptors, img: &Image) -> bool {
+    img.cached || aot_loadable(own, img)
+}
+
+/// Whether `img` is due a build now that its profile holds `blocks` blocks: a translation the profile has outgrown is built
+/// again as a missing one is, after the hour or in a later boot. An image this run ran from its translation, whose record is
+/// of the image at another base, is not due: that says nothing of this translation. (One with no record at all is not asked
+/// about, `wants_build`; one whose record cannot be read is built once more, as any is, and has a record then.)
+fn due(rec: Option<&BuildRecord>, me: &Asker, img: &Image, blocks: usize, has_translation: bool) -> Due {
+    if img.cached && rec.is_some_and(|r| r.base != img.start) {
+        return Due::No("built");
+    }
+    // A first build whose builder published before it died is a finished one.
+    let published = rec
+        .filter(|r| has_translation && r.state == BuildState::Building && r.base == img.start && r.why != REBUILD)
+        .map(|r| BuildRecord { state: BuildState::Built, ..r.clone() });
+    let rec = published.as_ref().or(rec);
+    build_due(rec, me, img.start, has_translation && !rec.is_some_and(|r| r.outgrown(blocks)))
+}
+
+/// Before forking: whether `img`, whose profile holds `blocks` blocks, is worth a builder (its record says it is due, and no
+/// builder holds it).
+fn wants_build(own: &crate::syscalls::OwnDescriptors, dir: &std::path::Path, img: &Image, blocks: usize, me: &Asker) -> bool {
     let why = match open_store_file(&record_path(dir, img), false) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return !img.cached,
         Err(_) => "its build record is not a file of ours",
         Ok(f) if locked_elsewhere(&f) => "a builder holds it",
-        Ok(f) => match build_due(read_record(&f).as_ref(), me, img.start, aot_loadable(own, img)) {
+        Ok(f) => match due(read_record(&f).as_ref(), me, img, blocks, has_translation(own, img)) {
             Due::Yes { .. } => return true,
             Due::No(why) => why,
         },
@@ -1584,16 +1627,18 @@ unsafe fn set_build_deadline() {
     libc::alarm(AOT_BUILD_WALL_S);
 }
 
-/// An image this builder holds: the open (and locked) record, the builds begun before, and whether the record was empty
-/// (made by this claim, or left empty by an earlier one).
+/// An image this builder holds: the open (and locked) record, the builds begun before, whether the record was empty
+/// (made by this claim, or left empty by an earlier one), and whether the store has a translation of the image already.
 struct Claim {
     file: std::fs::File,
     attempts: u32,
     empty: bool,
+    rebuild: bool,
 }
 
-/// Take `img`'s record and decide under its lock. None: another builder holds it, or it is not due.
-fn claim(dir: &std::path::Path, img: &Image, me: &Asker) -> Option<Claim> {
+/// Take `img`'s record and decide under its lock (its profile holds `blocks` blocks). None: another builder holds it, or it
+/// is not due.
+fn claim(dir: &std::path::Path, img: &Image, blocks: usize, me: &Asker) -> Option<Claim> {
     let own = crate::syscalls::own_descriptor_section();
     let f = open_store_file(&record_path(dir, img), true).ok()?;
     if !try_lock(&f) {
@@ -1601,8 +1646,9 @@ fn claim(dir: &std::path::Path, img: &Image, me: &Asker) -> Option<Claim> {
         return None;
     }
     let rec = read_record(&f);
-    match build_due(rec.as_ref(), me, img.start, aot_loadable(&own, img)) {
-        Due::Yes { attempts } => Some(Claim { empty: f.metadata().is_ok_and(|m| m.len() == 0), file: f, attempts }),
+    let rebuild = has_translation(&own, img);
+    match due(rec.as_ref(), me, img, blocks, rebuild) {
+        Due::Yes { attempts } => Some(Claim { empty: f.metadata().is_ok_and(|m| m.len() == 0), file: f, attempts, rebuild }),
         Due::No(why) => {
             trace_build(format_args!("{}: not building ({why})", img.name));
             None
@@ -1726,7 +1772,7 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
         // Before the de-duplication: a stale registration of a library must not stand in for a live copy of it.
         .filter(|(img, _)| still_there(img, &read))
         .filter(|(img, _)| seen.insert(record_path(dir, img)))
-        .filter_map(|(img, prof)| claim(dir, &img, me).map(|c| (c, img, prof)))
+        .filter_map(|(img, prof)| claim(dir, &img, prof.len(), me).map(|c| (c, img, prof)))
         .collect();
     if claims.is_empty() {
         return None;
@@ -1774,7 +1820,7 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
             time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             pid: std::process::id(),
             blocks: prof.len(),
-            why: String::new(),
+            why: if c.rebuild { REBUILD.into() } else { String::new() },
         };
         // Asked again for each image: the one before may have taken the room.
         if !has_room(dir) {
@@ -1911,6 +1957,20 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
     // Profile-guided expansion: also follow direct branches from hot blocks.
     let hot: Vec<u64> = profile.iter().copied().collect();
     blocks.extend(discover(&hot, img.start, img.end, &read, profile.len() * 4 + 1000));
+    // And what the translation this one replaces covers: the runs that loaded it noted none of that, so a profile that has
+    // lost blocks (two exits writing it at once, a write cut off) lacks it for good. A new translation covers all of it or
+    // is not made: not when the old one cannot be read just now, nor where the program has hidden a page of it (deferred).
+    let own = crate::syscalls::own_descriptor_section();
+    let old: Vec<u64> = match validated(&own, &file_for(img, "aot"), img.start, img.end) {
+        Ok(Some((_, idx, ..))) => idx.chunks_exact(16).map(|entry| u64::from_le_bytes(entry[..8].try_into().unwrap())).collect(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && is_transient(&e) => return Err(e),
+        _ => Vec::new(),
+    };
+    drop(own);
+    if old.iter().any(|&pc| read(pc).is_none()) {
+        return Ok(false);
+    }
+    blocks.extend(&old);
     let blocks: Vec<u64> = blocks.into_iter().filter(|&pc| read(pc).is_some()).collect();
     if blocks.is_empty() {
         return Ok(false);
@@ -1942,6 +2002,9 @@ fn build_image(img: &Image, profile: &BTreeSet<u64>) -> std::io::Result<bool> {
         while code.len() % 16 != 0 {
             code.push(0xcc);
         }
+    }
+    if old.iter().any(|pc| index.binary_search_by_key(pc, |entry| entry.0).is_err()) {
+        return Err(std::io::Error::other("the translation lacks blocks of the one it would replace"));
     }
     let path = file_for(img, "aot");
     // Several applications can finish simultaneously. Each builder writes its
@@ -3022,7 +3085,7 @@ mod build_record_tests {
         let base = 0x5_0000_0000;
         assert_eq!(build_due(None, &m, base, false), Due::Yes { attempts: 0 }, "no record");
         assert_eq!(build_due(Some(&rec(BuildState::Built)), &m, base, true), Due::No("built"));
-        assert_eq!(build_due(Some(&rec(BuildState::Built)), &m, base, false), Due::No("built, and its file gone or unloadable since, within the hour"));
+        assert_eq!(build_due(Some(&rec(BuildState::Built)), &m, base, false), Due::No("built, and its file gone, unloadable or outgrown since, within the hour"));
         let hour = Asker { now: 1000 + AOT_RETRY_S, ..me() };
         assert_eq!(build_due(Some(&rec(BuildState::Built)), &hour, base, false), Due::Yes { attempts: 0 }, "built, and its file gone or unloadable an hour ago");
         let next = Asker { boot: "B2".into(), ..me() };
@@ -3058,6 +3121,59 @@ mod build_record_tests {
         assert_eq!(build_due(Some(&by_other), &m, base, false), Due::No("another engine's builder died within the hour"));
         assert_eq!(build_due(Some(&by_other), &later, base, false), Due::Yes { attempts: 0 }, "another engine's builder died an hour ago");
         assert_eq!(build_due(Some(&by_other), &next_boot, base, false), Due::Yes { attempts: 0 }, "another engine's builder died in an earlier boot");
+    }
+
+    #[test]
+    fn whether_an_outgrown_image_is_due() {
+        let base = 0x5_0000_0000;
+        let img = |start: u64, cached: bool| Image { name: "x".into(), key: format!("main-x-{start:x}"), start, end: start + 0x1000, entries: vec![], loaded: true, cached, changed: false };
+        let built = BuildRecord { blocks: 5000, ..rec(BuildState::Built) };
+        let hour = Asker { now: 1000 + AOT_RETRY_S, ..me() };
+        let next = Asker { boot: "B2".into(), ..me() };
+        let yes = Due::Yes { attempts: 0 };
+        for cached in [true, false] {
+            let i = img(base, cached);
+            assert_eq!(due(Some(&built), &hour, &i, 10_000, true), yes, "twice the blocks, an hour on (loaded: {cached})");
+            assert_eq!(due(Some(&built), &next, &i, 10_000, true), yes, "twice the blocks, in a later boot (loaded: {cached})");
+            assert_eq!(due(Some(&built), &hour, &i, 9_999, true), Due::No("built"), "a block short of twice (loaded: {cached})");
+            assert_eq!(due(Some(&built), &hour, &i, 3, true), Due::No("built"), "a profile that lost blocks (loaded: {cached})");
+            let early = Asker { now: 999 + AOT_RETRY_S, ..me() };
+            assert_eq!(due(Some(&built), &early, &i, 10_000, true), Due::No("built, and its file gone, unloadable or outgrown since, within the hour"), "loaded: {cached}");
+            // A record of few or no blocks: the floor decides.
+            for from in [0, 1, 500] {
+                let small = BuildRecord { blocks: from, ..built.clone() };
+                assert_eq!(due(Some(&small), &hour, &i, from + AOT_GROWN_MIN - 1, true), Due::No("built"), "from {from}, a block short of the floor");
+                assert_eq!(due(Some(&small), &hour, &i, from + AOT_GROWN_MIN, true), yes, "from {from}, at the floor");
+            }
+        }
+        // A count no build could have had does not overflow.
+        assert_eq!(due(Some(&BuildRecord { blocks: usize::MAX, ..built.clone() }), &hour, &img(base, true), 10_000, true), Due::No("built"));
+        // An image that ran from its translation: a record of it elsewhere says nothing of that translation.
+        assert_eq!(due(Some(&built), &hour, &img(base + 0x4000, true), 10_000, true), Due::No("built"), "loaded, recorded at another base");
+        // A record that cannot be read (torn): built once more, whichever run asks, and it has a record then.
+        for cached in [true, false] {
+            assert_eq!(due(None, &me(), &img(base, cached), 3, true), yes, "loaded: {cached}");
+        }
+        // A rebuild that did not end well, the old translation still loading.
+        let died = BuildRecord { why: REBUILD.into(), blocks: 10_000, ..rec(BuildState::Building) };
+        assert_eq!(BuildRecord::parse(died.line().as_bytes()), Some(died.clone()));
+        assert_eq!(due(Some(&died), &me(), &img(base, true), 10_000, true), Due::Yes { attempts: 1 }, "its builder died once");
+        let twice = BuildRecord { attempts: AOT_MAX_ATTEMPTS, ..died.clone() };
+        assert_eq!(due(Some(&twice), &hour, &img(base, true), 10_000, true), Due::No("its builder died every time"));
+        assert_eq!(due(Some(&twice), &next, &img(base, true), 10_000, true), yes, "in a later boot");
+        let deferred = BuildRecord { state: BuildState::Deferred, ..died.clone() };
+        assert_eq!(due(Some(&deferred), &me(), &img(base, true), 10_000, true), Due::No("its build was deferred within the hour"));
+        assert_eq!(due(Some(&deferred), &hour, &img(base, true), 10_000, true), yes, "deferred an hour ago");
+        // A first build whose builder died after it published is a finished one, whichever attempt it was: built again once
+        // outgrown, and then no sooner than another.
+        for attempts in [1, AOT_MAX_ATTEMPTS] {
+            let published = BuildRecord { blocks: 5000, attempts, ..rec(BuildState::Building) };
+            assert_eq!(due(Some(&published), &hour, &img(base, true), 9_999, true), Due::No("built"));
+            assert_eq!(due(Some(&published), &me(), &img(base, true), 10_000, true), Due::No("built, and its file gone, unloadable or outgrown since, within the hour"));
+            assert_eq!(due(Some(&published), &hour, &img(base, true), 10_000, true), yes);
+        }
+        let failed = BuildRecord { state: BuildState::Failed, ..died };
+        assert_eq!(due(Some(&failed), &next, &img(base, true), 50_000, true), Due::No("its build failed with this engine"));
     }
 
     #[test]
