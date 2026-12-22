@@ -1404,6 +1404,28 @@ fn a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on() {
     }
 }
 
+/// An exit that retires its image's translation of an earlier engine's writes nothing to the program's stderr, unless it is
+/// asked to say what it does (MACLATOR_STATS). Seen on file descriptor 2 of the exit itself, past what the test harness prints.
+#[test]
+fn retiring_an_earlier_engines_translation_is_not_said_unasked() {
+    child_or!();
+    let r = Run::new("aot::once_tests::retiring_an_earlier_engines_translation_is_not_said_unasked", "quiet");
+    let old = r.cache().join(format!("{}.v27-9be.aot", key_of(29)));
+    for (stats, said) in [(None, false), (Some("1"), true)] {
+        std::fs::write(&old, b"MCLAOT04 of an earlier engine").unwrap();
+        let mut c = r.exit_cmd(29, said as u64, &[("MACLATOR_AOT_SYNC", "1")]);
+        c.env_remove("MACLATOR_TRACE").env_remove("MACLATOR_STATS");
+        if let Some(v) = stats {
+            c.env("MACLATOR_STATS", v);
+        }
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && !old.exists(), "the exit retired the file: {err}");
+        assert_eq!(err.contains("of another version"), said, "with MACLATOR_STATS {stats:?} the exit's stderr: {err}");
+        assert!(said || err.is_empty(), "the exit wrote to the program's stderr: {err}");
+    }
+}
+
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.
 #[test]
 fn nothing_is_built_without_room() {

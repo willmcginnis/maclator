@@ -342,8 +342,9 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
             Err(e) => eprintln!("[maclator] aot: could not retire {}: {e}", p.display()),
         }
     }
+    // Not in the program's own stderr unasked: every image of a store an earlier engine left has one such line.
     if gone_stale > 0 {
-        eprintln!("[maclator] aot: retired {gone_stale} translation(s) of another version at {site} for {keep_key}");
+        trace_build(format_args!("retired {gone_stale} translation(s) of another version at {site} for {keep_key}"));
     }
     // Say so, in the engine's own shape, and name the call site. Ungated, so a daemon emits it too -- but only
     // when something really went, so a run whose base did not move stays silent. One line per slid exec at most.
