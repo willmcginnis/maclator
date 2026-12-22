@@ -19,7 +19,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES",
     "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
     "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS", "MCL_TEST_MAX_AOT_CODE",
-    "MCL_TEST_WAIT_MAX_MS", "MCL_ONCE_LOCK_TURNS",
+    "MCL_TEST_WAIT_MAX_MS", "MCL_ONCE_LOCK_TURNS", "MCL_TEST_VOLUME_THAT_MAY_GO", "MCL_TEST_STARTED_AS", "MCL_ONCE_FROM_VOLUME",
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
@@ -517,6 +517,20 @@ fn exit_in_child() {
         unsafe { (start as *mut u32).write(0xd280_00e0) }; // movz x0, #7
         crate::jit::invalidate_range(start & !63, 64);
         std::fs::write(report, format!("before {before} after {}", crate::jit::lookup(start).is_some())).unwrap();
+    }
+    // MCL_ONCE_FROM_VOLUME (a directory): the program runs from there: its code, and a page of data, are mapped from a file in
+    // it, and it is the working directory.
+    if let Some(dir) = std::env::var_os("MCL_ONCE_FROM_VOLUME") {
+        use std::os::unix::io::AsRawFd;
+        let file = std::path::Path::new(&dir).join("program");
+        let code = unsafe { std::slice::from_raw_parts(start as *const u8, 0x4000) };
+        std::fs::write(&file, [code, &[7u8; 0x4000][..]].concat()).unwrap();
+        let f = std::fs::File::open(&file).unwrap();
+        for (at, off) in [(start, 0), (LIB_AT, 0x4000)] {
+            let p = unsafe { libc::mmap(at as *mut _, 0x4000, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_FIXED, f.as_raw_fd(), off) };
+            assert_eq!(p as u64, at, "mapped from the volume");
+        }
+        std::env::set_current_dir(&dir).unwrap();
     }
     note_translated(start + 4 * (block % CODE_INSNS as u64));
     match second {
@@ -1351,6 +1365,78 @@ fn a_loaded_translation_with_no_record_is_not_built_again() {
     assert_eq!(r.count("end"), 2, "control: with the record back the image is built again: {:?}", r.builds());
 }
 
+/// Whether the process group `pid` (a builder's own) has anything of `dir` or of the file "program" in it: mapped, open, or as
+/// its working directory.
+fn has_of(pid: u32, dir: &std::path::Path) -> bool {
+    extern "C" {
+        fn proc_listpidspath(kind: u32, info: u32, path: *const libc::c_char, flags: u32, buffer: *mut i32, size: i32) -> i32;
+    }
+    const PROC_PGRP_ONLY: u32 = 2;
+    use std::os::unix::ffi::OsStrExt;
+    [dir.to_path_buf(), dir.join("program")].iter().any(|p| {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let mut pids = [0i32; 64];
+        let n = unsafe { proc_listpidspath(PROC_PGRP_ONLY, pid, c.as_ptr(), 0, pids.as_mut_ptr(), 256) };
+        assert!(n >= 0, "proc_listpidspath of {p:?}: {}", std::io::Error::last_os_error());
+        pids[..n as usize / 4].contains(&(pid as i32))
+    })
+}
+
+/// A builder that waits for its turn keeps nothing of a volume its program ran from, so the volume can be unmounted, and
+/// still builds what the program ran. The control, first: on a volume that stays, it keeps the program's mappings and its
+/// working directory. (The volume is a directory here: volumes::volume_of.)
+#[test]
+fn a_waiting_builder_keeps_nothing_of_a_volume_that_may_go() {
+    child_or!();
+    for goes in [false, true] {
+        let r = Run::new("aot::once_tests::a_waiting_builder_keeps_nothing_of_a_volume_that_may_go", if goes { "volume" } else { "volume-stays" });
+        let volume = r.dir.join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        // As the kernel names it: /var is a link.
+        let volume = std::fs::canonicalize(volume).unwrap();
+        let v = volume.to_str().unwrap();
+        let held = hold_locks(&r, &["aot-builder.lock"]);
+        let mut env = vec![("MCL_ONCE_FROM_VOLUME", v)];
+        if goes {
+            env.push(("MCL_TEST_VOLUME_THAT_MAY_GO", v));
+        }
+        r.exit(33, 0, &env);
+        assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
+        let pid = r.pid_of("forked", 0);
+        // It waits once it has a place in the queue.
+        let place = r.cache().join("aot-queue-0.lock");
+        let until = Instant::now() + Duration::from_secs(30);
+        while lock_holder(&place) != pid.to_string() {
+            assert!(Instant::now() < until && !is_gone(pid), "the builder does not wait: {:?} {:?}", r.builds(), std::fs::read_to_string(r.record(33)));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(has_of(pid, &volume), !goes, "what a waiting builder has of the volume");
+        drop(held);
+        assert!(r.wait_for("end", 1, 60) && gone(pid, 30), "it built once its turn came: {:?}", r.builds());
+        assert_eq!(r.translation(33).1, vec![CODE_AT], "from the code its program ran");
+    }
+}
+
+/// A builder that would keep its volume from being unmounted whatever it lets go, as the kernel started its process from there,
+/// does not wait: with the builder lock taken it ends, and its record says why; with the lock free it builds.
+#[test]
+fn a_builder_the_kernel_started_from_a_volume_that_may_go_does_not_wait() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_builder_the_kernel_started_from_a_volume_that_may_go_does_not_wait", "volume-text");
+    let volume = r.dir.join("volume");
+    std::fs::create_dir(&volume).unwrap();
+    let program = volume.join("program");
+    let env = [("MCL_TEST_VOLUME_THAT_MAY_GO", volume.to_str().unwrap()), ("MCL_TEST_STARTED_AS", program.to_str().unwrap())];
+    let held = hold_locks(&r, &["aot-builder.lock"]);
+    r.exit(34, 0, &env);
+    assert!(r.wait_for("forked", 1, 10) && gone(r.pid_of("forked", 0), 30), "the builder waits: {:?}", r.builds());
+    let rec = BuildRecord::parse(&std::fs::read(r.record(34)).unwrap()).expect("a record");
+    assert!(rec.state == BuildState::Dropped && rec.why.contains("could-not-be-unmounted") && r.count("start") == 0, "{:?} {}", rec.state, rec.why);
+    drop(held);
+    r.exit(34, 1, &env);
+    assert!(r.wait_for("end", 1, 60), "control: with its turn free at once it builds: {:?}", r.builds());
+}
+
 /// How long a builder waits, on a clock of the test's own: the time it has for one builder starts again each time another one
 /// has the turn and at no other time, and however often it does the wait ends when it must, not later.
 #[test]
@@ -1866,7 +1952,7 @@ fn an_image_changed_while_its_save_runs_is_not_built() {
 #[test]
 fn every_test_setting_an_exit_can_read_is_set_or_cleared_by_its_command() {
     let mut names = std::collections::BTreeSet::new();
-    for text in [include_str!("aot.rs"), include_str!("aot_once_tests.rs"), include_str!("aot_map_tests.rs")] {
+    for text in [include_str!("aot.rs"), include_str!("volumes.rs"), include_str!("aot_once_tests.rs"), include_str!("aot_map_tests.rs")] {
         for call in ["var(\"", "var_os(\""] {
             for (i, _) in text.match_indices(call) {
                 let name: String = text[i + call.len()..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();

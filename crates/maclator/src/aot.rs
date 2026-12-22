@@ -1230,7 +1230,8 @@ fn reap(pid: libc::pid_t) {
 //  * one builder at a time builds, per store: it holds `aot-builder.lock`. Up to AOT_QUEUE more wait their turn,
 //    each holding one `aot-queue-<n>.lock`; a builder that finds the queue full waits for a place (`wait_turn`), up to
 //    AOT_WAIT_PLACES of them, each holding one `aot-wait-<n>.lock` (a program that runs once in a boot asks once); a
-//    request that finds those taken too, or whose waits run out, is dropped (a later exit asks again);
+//    request that finds those taken too, or whose waits run out, is dropped (a later exit asks again). A waiting builder
+//    keeps nothing of a volume that may be unmounted (volumes.rs);
 //  * a builder holds a write lock on each image record it took, while it waits and while it builds, so a second
 //    request for an image that is queued or being built is a no-op. The kernel drops a dead process's locks, so a
 //    builder that dies leaves no image held: its record says "building" with its lock free, which the next request
@@ -1842,8 +1843,9 @@ impl Patience {
 /// Rosetta's oahd likewise keeps every request until its translation is made. The waiting places bound how many forked copies of exited programs wait at once, each
 /// holding its program's memory; with every one taken the request is dropped (and the exiting program forks nothing:
 /// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place, nor past `wait` in all: the exit would wait
-/// with them.
-fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -> Turn {
+/// with them. A builder that keeps a volume from being unmounted (`wait` None: volumes::let_go) does not wait at all: a later
+/// exit asks again.
+fn wait_turn(dir: &std::path::Path, wait: Option<std::time::Duration>, overflow: bool) -> Turn {
     let lock = match open_store_file(&dir.join("aot-builder.lock"), true) {
         Ok(lock) => lock,
         // Only open_store_file's own refusal says the file is not ours alone; any other failure (no descriptor free, say)
@@ -1854,6 +1856,9 @@ fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -
     if try_lock(&lock) {
         return Turn::Mine(lock);
     }
+    let Some(wait) = wait else {
+        return Turn::Dropped("a volume its program ran from could not be unmounted while it waits");
+    };
     let mut patience = Patience::new(wait, if overflow { wait_max() } else { wait });
     let place = match take_place(dir, "aot-queue", AOT_QUEUE) {
         Some(p) => p,
@@ -1945,7 +1950,12 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
     if claims.is_empty() {
         return None;
     }
-    let lock = match wait_turn(dir, queue_wait(), !sync) {
+    let wait = if sync || crate::volumes::let_go(&claims.iter().map(|(_, img, _)| (img.start, img.end)).collect::<Vec<_>>(), dir) {
+        Some(queue_wait())
+    } else {
+        None
+    };
+    let lock = match wait_turn(dir, wait, !sync) {
         Turn::Mine(lock) => lock,
         Turn::Dropped(why) => {
             trace_build(format_args!("not building ({why})"));

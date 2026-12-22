@@ -293,6 +293,7 @@ mod tests {
         ("syscalls::protection_tests", "maclator/src/syscalls_protection_tests.rs", include_str!("syscalls_protection_tests.rs")),
         ("threads", "maclator/src/threads.rs", include_str!("threads.rs")),
         ("tstate", "maclator/src/tstate.rs", include_str!("tstate.rs")),
+        ("volumes", "maclator/src/volumes.rs", include_str!("volumes.rs")),
         ("tstate::tests", "maclator/src/tstate_tests.rs", include_str!("tstate_tests.rs")),
         ("workq", "maclator/src/workq.rs", include_str!("workq.rs")),
         ("core", "core/src/lib.rs", include_str!("../../core/src/lib.rs")),

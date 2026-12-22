@@ -50,6 +50,7 @@ mod symbols;
 mod syscalls;
 mod threads;
 mod tstate;
+mod volumes;
 mod workq;
 
 use std::sync::atomic::Ordering;
