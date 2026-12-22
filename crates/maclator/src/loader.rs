@@ -229,12 +229,18 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
     if main_m.filetype != crate::macho::MH_EXECUTE {
         return Err(std::io::Error::other(format!("{exe}: not an executable")));
     }
-    let (dyld_m, dyld_f) = MachO::open_arm64_file(dyld_path, true)?;
-    if dyld_m.filetype != crate::macho::MH_DYLINKER {
-        return Err(std::io::Error::other(format!("{dyld_path}: not dyld (filetype {}, want MH_DYLINKER)", dyld_m.filetype)));
-    }
     let main = map_image(exe, &main_f, &main_m, MAIN_BASE)?;
-    let dyld = match map_image(dyld_path, &dyld_f, &dyld_m, DYLD_BASE) {
+    let (edev, eino) = file_ids(&main_f);
+    // Closed before dyld is opened: a program with one descriptor free starts.
+    drop(main_f);
+    let open_dyld = || {
+        let (m, f) = MachO::open_arm64_file(dyld_path, true)?;
+        if m.filetype != crate::macho::MH_DYLINKER {
+            return Err(std::io::Error::other(format!("{dyld_path}: not dyld (filetype {}, want MH_DYLINKER)", m.filetype)));
+        }
+        Ok((map_image(dyld_path, &f, &m, DYLD_BASE)?, file_ids(&f), m))
+    };
+    let (dyld, (ddev, dino), dyld_m) = match open_dyld() {
         Ok(d) => d,
         Err(e) => {
             unmap_image(&main);
@@ -263,8 +269,6 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
     let stack_hi = stack_lo + STACK_SIZE;
 
     // apple[] strings
-    let (edev, eino) = file_ids(&main_f);
-    let (ddev, dino) = file_ids(&dyld_f);
     let mut rnd = [0u64; 4];
     for r in rnd.iter_mut() {
         let mut b = [0u8; 8];

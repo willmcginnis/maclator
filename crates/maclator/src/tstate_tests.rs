@@ -459,19 +459,8 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
         st.tasks.insert(port, saved.unwrap());
     }
     assert!(other(port).is_some(), "control: answered again through its real task");
-    // Whose it is, for a suspend: another process's when read as if by another (a pid not this one's, no table), and this
-    // process's as it is, by its task's pid or by its own table; a name task_threads never gave is no one's.
-    let this = unsafe { libc::getpid() };
-    assert!(of_another_than(0, this + 1, port), "a thread of another process");
-    assert!(!of_another_than(0, this, port), "a thread of this process (by its task's pid)");
-    assert!(!of_another_than(TABLE_AT, this + 1, port), "a thread of this process (in its own table)");
-    assert!(!of_another_than(0, this + 1, 0x7777_0003), "a name never given");
-    assert!(!of_another_process(port) && !to_the_kernel(true, port) && !to_the_kernel(false, port));
-    // A resume goes where its suspend went, once for each, though whose thread it is can no longer be told.
-    let mut st = Inspect::default();
-    assert!(counted(&mut st, true, 0x1603, true) && counted(&mut st, true, 0x1603, true), "two suspends");
-    assert_eq!([(); 3].map(|()| counted(&mut st, false, 0x1603, false)), [true, true, false], "and three resumes");
-    assert!(counted(&mut st, true, 0x1703, true) && !counted(&mut st, true, 0x1703, false) && !counted(&mut st, false, 0x1703, false), "a name given to a thread of this process since");
+    // For a suspend it is this process's own, by the kernel's list of its threads.
+    assert!(own_thread(port));
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");
@@ -481,4 +470,39 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     h.join().unwrap();
     assert!(other(port).is_none(), "the thread left its call and ended");
     unsafe { libc::munmap(TABLE_AT as *mut libc::c_void, TABLE_SIZE as usize) };
+}
+
+/// A suspend or a resume is answered here for a thread of this process only: for the calling thread and another, asked again
+/// and again (a list's rights are given back, so the names stay as they are), and not for a port that names no thread of it.
+#[test]
+fn a_thread_is_this_processs_when_the_kernel_lists_it() {
+    extern "C" {
+        fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+        fn mach_port_destroy(task: u32, name: u32) -> i32;
+        fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+    }
+    let mine = unsafe { pthread_mach_thread_np(libc::pthread_self()) };
+    let (go, gone) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel();
+    let h = std::thread::spawn(move || {
+        tx.send(unsafe { pthread_mach_thread_np(libc::pthread_self()) }).unwrap();
+        let _ = gone.recv();
+    });
+    let other = rx.recv().unwrap();
+    let refs = || {
+        let mut n = 0u32;
+        assert_eq!(unsafe { mach_port_get_refs(crate::guestmem::task(), other, 0, &mut n) }, 0, "mach_port_get_refs");
+        n
+    };
+    let before = refs();
+    for _ in 0..200 {
+        assert!(own_thread(mine) && own_thread(other));
+    }
+    assert!(refs() < before + 100, "rights to the thread are left behind: {before} then {}", refs());
+    let mut port = 0u32;
+    assert_eq!(unsafe { mach_port_allocate(crate::guestmem::task(), 1, &mut port) }, 0, "mach_port_allocate");
+    assert!(!own_thread(port), "a port that is no thread");
+    unsafe { mach_port_destroy(crate::guestmem::task(), port) };
+    drop(go);
+    h.join().unwrap();
 }

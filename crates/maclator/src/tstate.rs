@@ -428,8 +428,6 @@ pub(crate) fn read_state(mem: &dyn Mem, base: u64, i: usize, tid: u64) -> Option
 pub(crate) struct Inspect {
     /// thread port name -> the task port name task_threads returned it for.
     tasks: HashMap<u32, u32>,
-    /// thread port name -> how many of its suspends went to the kernel and wait for their resume (`to_the_kernel`).
-    stopped: HashMap<u32, u32>,
     /// (task port name, host thread id) -> slot, a hint checked on every read.
     slots: HashMap<(u32, u64), usize>,
 }
@@ -548,48 +546,27 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
     read_state(&mem, TABLE_AT, i, tid)
 }
 
-/// Whether a thread_suspend (`suspend`) or thread_resume of `thread` is the kernel's to answer: a suspend is, for a thread of
-/// another process; a resume is, for a thread whose suspend was, even if the program has given up the task's name since.
-pub(crate) fn to_the_kernel(suspend: bool, thread: u32) -> bool {
-    let another = of_another_process(thread);
-    counted(TASKS.lock().unwrap().get_or_insert_with(Inspect::default), suspend, thread, another)
-}
-
-fn counted(st: &mut Inspect, suspend: bool, thread: u32, another: bool) -> bool {
-    if suspend {
-        if another {
-            *st.stopped.entry(thread).or_insert(0) += 1;
-        } else {
-            // The name is this process's own thread's now: what was counted under it was another's.
-            st.stopped.remove(&thread);
-        }
-        return another;
+/// Whether the port `thread` names a thread of this process: one of those the kernel lists for it, a thread having one name in
+/// a process. When the list cannot be had, yes.
+pub(crate) fn own_thread(thread: u32) -> bool {
+    extern "C" {
+        fn task_threads(task: u32, list: *mut *mut u32, count: *mut u32) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
     }
-    match st.stopped.get_mut(&thread) {
-        Some(n) if *n > 1 => *n -= 1,
-        Some(_) => {
-            st.stopped.remove(&thread);
-        }
-        None => return another,
+    let me = crate::guestmem::task();
+    let (mut list, mut count) = (std::ptr::null_mut::<u32>(), 0u32);
+    if unsafe { task_threads(me, &mut list, &mut count) } != 0 || list.is_null() {
+        return true;
     }
-    true
-}
-
-/// Whether the thread named `thread` is one of another process's: task_threads gave its name for a task that is not this
-/// process now. A thread of this process, or a name of which nothing is known, is not.
-pub(crate) fn of_another_process(thread: u32) -> bool {
-    of_another_than(BASE.load(Ordering::Relaxed), unsafe { libc::getpid() }, thread)
-}
-
-/// of_another_process with this process's table (0 for none) and pid given, as state_with.
-pub(crate) fn of_another_than(own: u64, own_pid: i32, thread: u32) -> bool {
-    let Some(task) = TASKS.lock().unwrap().as_ref().and_then(|st| st.tasks.get(&thread).copied()) else { return false };
-    let mut pid = 0i32;
-    if unsafe { pid_for_task(task, &mut pid) } != 0 || pid == own_pid {
-        return false;
+    let names = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let own = names.contains(&thread);
+    // The list came with a right to each thread, and in memory of its own.
+    for &n in names {
+        unsafe { mach_port_deallocate(me, n) };
     }
-    // The name may have been given up and be one of this process's threads' now.
-    thread_id_of(thread).is_some_and(|tid| own == 0 || find_slot(&Local, own, tid, None).is_none())
+    unsafe { mach_vm_deallocate(me, list as u64, count as u64 * 4) };
+    own
 }
 
 /// The state reply and the null trailer the kernel appends to every received message.

@@ -2514,8 +2514,10 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
         }
         SYS_EXIT => {
             // A process ending for a crash ends by its signal, whatever another thread asks for meanwhile.
+            // Asked again after the save, which can take a while.
             crate::engine::park_if_crashing();
             crate::engine::flush_profile();
+            crate::engine::park_if_crashing();
             let r = hostsys::unix(SYS_EXIT, &args);
             set_res(cpu, r);
         }
@@ -3077,17 +3079,17 @@ fn sysctl_copyout(oldp: u64, oldlenp: u64, query: u64, answer: impl FnOnce(u64) 
     if oldlenp == 0 {
         return if oldp == 0 { Ok(()) } else { Err(enomem) };
     }
-    let oldlen = crate::guestmem::read_u64(oldlenp).ok_or(efault)?;
+    let oldlen = crate::guestmem::read_u64(oldlenp).ok_or(BAD_OLDLENP)?;
     if oldp == 0 {
-        return crate::guestmem::write_u64(oldlenp, query).then_some(()).ok_or(efault);
+        return crate::guestmem::write_u64(oldlenp, query).then_some(()).ok_or(BAD_OLDLENP);
     }
     let Some(bytes) = answer(oldlen) else {
-        return Err(if crate::guestmem::write_u64(oldlenp, 0) { enomem } else { efault });
+        return Err(if crate::guestmem::write_u64(oldlenp, 0) { enomem } else { BAD_OLDLENP });
     };
     if !guest_copyout(oldp, &bytes, crate::guestmem::write) {
         return Err(efault);
     }
-    crate::guestmem::write_u64(oldlenp, bytes.len() as u64).then_some(()).ok_or(efault)
+    crate::guestmem::write_u64(oldlenp, bytes.len() as u64).then_some(()).ok_or(BAD_OLDLENP)
 }
 
 /// Hand back an answer XNU gives in pieces (one SYSCTL_OUT each: sysctl_old_user, then sys_sysctl): as sysctl_copyout, but
@@ -3101,12 +3103,12 @@ fn sysctl_parts(parts: &[Vec<u8>], oldp: u64, oldlenp: u64, newp: u64, newlen: u
     if oldlenp == 0 {
         return if oldp == 0 { Ok(()) } else { Err(enomem) };
     }
-    let oldlen = crate::guestmem::read_u64(oldlenp).ok_or(efault)?;
+    let oldlen = crate::guestmem::read_u64(oldlenp).ok_or(BAD_OLDLENP)?;
     let mut done = 0u64;
     for p in parts {
         if oldp != 0 {
             if oldlen - done < p.len() as u64 {
-                return Err(if crate::guestmem::write_u64(oldlenp, done) { enomem } else { efault });
+                return Err(if crate::guestmem::write_u64(oldlenp, done) { enomem } else { BAD_OLDLENP });
             }
             if !guest_copyout(oldp + done, p, crate::guestmem::write) {
                 return Err(efault);
@@ -3114,14 +3116,16 @@ fn sysctl_parts(parts: &[Vec<u8>], oldp: u64, oldlenp: u64, newp: u64, newlen: u
         }
         done += p.len() as u64;
     }
-    crate::guestmem::write_u64(oldlenp, done).then_some(()).ok_or(efault)
+    crate::guestmem::write_u64(oldlenp, done).then_some(()).ok_or(BAD_OLDLENP)
 }
+
+/// EFAULT for a length word that cannot be read or written, told apart from a bad buffer's until sysctl_finish answers it.
+const BAD_OLDLENP: u64 = libc::EFAULT as u64 | 1 << 32;
 
 /// What to say when a sysctl answered here got EFAULT because its length word at `oldlenp` cannot be read or written: macOS
 /// does not return from such a call (sysctl_copyout), so a program that natively hangs goes on here, and that is said.
 fn bad_oldlenp_warning(what: &str, oldlenp: u64, r: Result<(), u64>) -> Option<String> {
-    let bad = || !crate::guestmem::read_u64(oldlenp).is_some_and(|v| crate::guestmem::write_u64(oldlenp, v));
-    (r == Err(libc::EFAULT as u64) && bad())
+    (r == Err(BAD_OLDLENP))
         .then(|| format!("[maclator] warning: sysctl {what}: its length pointer {oldlenp:#x} cannot be read or written; answered EFAULT, where macOS never returns from this call"))
 }
 
@@ -3132,7 +3136,7 @@ fn sysctl_finish(cpu: &mut Cpu, what: &str, oldlenp: u64, r: Result<(), u64>) {
     }
     match r {
         Ok(()) => set_ok(cpu, 0, 0),
-        Err(e) => set_err(cpu, e),
+        Err(e) => set_err(cpu, e as u32 as u64),
     }
 }
 
@@ -4046,7 +4050,8 @@ mod arena_tests {
 /// pages side by side, so there the range is left as it is.
 fn deallocate_args_16k(mut a: [u64; 8]) -> [u64; 8] {
     let Some(Some(arena)) = ARENA.get() else { return a };
-    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] - arena.base >= arena.size {
+    // (Only the part handed out so far: past it nothing is the arena's own allocation.)
+    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] - arena.base >= arena.next.load(Ordering::SeqCst) {
         return a;
     }
     let (at, len) = guest_pages(a[1], a[2]);

@@ -180,6 +180,8 @@ fn a_translation_made_by_hand_waits_for_the_builder() {
             }
         }
         assert!(other > 0, "fork");
+        // Its ends only, so that the read below ends if it dies.
+        unsafe { libc::close(held[1]) };
         let mut b = [0u8];
         assert!(unsafe { libc::read(held[0], b.as_mut_ptr().cast(), 1) } == 1 && b[0] == 1, "control: the other process has the lock");
         let build = std::thread::spawn(|| build_standalone("/usr/bin/true"));
@@ -193,5 +195,38 @@ fn a_translation_made_by_hand_waits_for_the_builder() {
         unsafe { libc::waitpid(other, &mut st, 0) };
         assert!(waited && before == 0, "it did not wait for the builder ({before} translations made meanwhile)");
         assert!(blocks > 0 && made() == 1, "control: with the turn it is made ({blocks} blocks)");
+    });
+}
+
+#[test]
+fn a_profile_that_cannot_be_read_or_written_whole_is_left() {
+    in_a_process_of_its_own("aot::save_tests::a_profile_that_cannot_be_read_or_written_whole_is_left", |store| {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = image(store);
+        ran(0..3);
+        save_profile();
+        // One that is there and cannot be read (by its mode, here).
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0)).unwrap();
+        assert!(std::fs::read(&profile).is_err(), "control: this user cannot read it");
+        exec_failed();
+        ran(3..5);
+        save_profile();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_profile(&profile).len(), 3, "a profile that could not be read was replaced");
+        // The program's limit on a file's size: past it a write ends the program, so it is not begun.
+        let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut l) }, 0);
+        let whole = l.rlim_cur;
+        l.rlim_cur = 32;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &l) }, 0);
+        exec_failed();
+        ran(5..6);
+        save_profile();
+        l.rlim_cur = whole;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &l) }, 0);
+        assert_eq!(read_profile(&profile).len(), 3, "past the limit: the old profile stays");
+        exec_failed();
+        save_profile();
+        assert_eq!(read_profile(&profile).len(), 6, "control: without the limit it is written");
     });
 }

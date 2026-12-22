@@ -1866,7 +1866,9 @@ fn a_record_that_does_not_parse_is_as_none() {
     let r = Run::new("aot::once_tests::a_record_that_does_not_parse_is_as_none", "badrec");
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(r.record(73)).unwrap();
-    f.write_all(b"state=built engine=v28 base=7e0000000000 boot=x attempts=1 time=1 pid=1 blocks=9 sum=0\n").unwrap();
+    // This engine's own record of a failed build, which would keep it from building the image, but for its checksum.
+    let failed = BuildRecord { state: BuildState::Failed, engine: engine_id(), base: CODE_AT, boot: "x".into(), attempts: 1, time: 1, pid: 1, blocks: 9, why: String::new() };
+    f.write_all(failed.line().replace("attempts=1", "attempts=2").as_bytes()).unwrap();
     drop(f);
     for i in 0..3 {
         r.exit(73, i, &[("MACLATOR_AOT_SYNC", "1")]);

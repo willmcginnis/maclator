@@ -956,20 +956,28 @@ fn map_code(f: &std::fs::File, off: usize, len: usize) -> Result<u64, NotMapped>
 }
 
 fn read_profile(path: &std::path::Path) -> BTreeSet<u64> {
-    let mut s = BTreeSet::new();
-    if let Ok(d) = std::fs::read(path) {
-        for c in d.chunks_exact(8) {
-            s.insert(u64::from_le_bytes(c.try_into().unwrap()));
-        }
+    try_read_profile(path).unwrap_or_default()
+}
+
+/// The profile at `path`, empty when there is none; an error when there is one that cannot be read just now.
+fn try_read_profile(path: &std::path::Path) -> std::io::Result<BTreeSet<u64>> {
+    match std::fs::read(path) {
+        Ok(d) => Ok(d.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e),
     }
-    s
 }
 
 /// Write a profile through a temporary file of this process's own, renamed into place: a reader finds the old one or the
 /// new one whole, and a process ended while it writes, or a write the volume has no room for, leaves the old one. One such
 /// save at a time runs in a process (SAVE_RUNNING), so the name is its own. The temporary file of a process that was ended
-/// there is swept with the builders' (`sweep_stale_tmps`).
+/// there is swept with the builders' (`sweep_stale_tmps`). Not begun past the program's own limit on a file's size, where the
+/// write would end the program by SIGXFSZ.
 fn write_profile(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } == 0 && limit.rlim_cur < bytes.len() as libc::rlim_t {
+        return Err(std::io::Error::from_raw_os_error(libc::EFBIG));
+    }
     let tmp = path.with_extension(format!("profile.{}.tmp", std::process::id()));
     let r = create_private(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
@@ -1066,7 +1074,11 @@ fn save(goes_on: bool) {
             continue;
         }
         let path = file_for(img, "profile");
-        let mut prof = read_profile(&path);
+        // One that is there and cannot be read is left as it is: written again it would hold this run's blocks alone.
+        let Ok(mut prof) = try_read_profile(&path) else {
+            written = false;
+            continue;
+        };
         let before = prof.len();
         prof.extend(seen[i].iter().copied());
         // A file left by an older translator is present but unusable: such an image is built even when this run saw
