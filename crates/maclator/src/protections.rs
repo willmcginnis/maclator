@@ -31,15 +31,31 @@ const PAGE: u64 = 0x1000;
 struct Kept {
     /// The guest may execute it.
     exec: bool,
-    /// Its maximum protection, where the host's is not the guest's.
-    max: Option<u32>,
+    max: Max,
+}
+
+/// A range's maximum protection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Max {
+    /// The host's.
+    #[default]
+    Host,
+    /// The host's and execute, which was taken off what the host was asked for.
+    HostAndExecute,
+    /// This.
+    Is(u32),
 }
 
 impl Kept {
     /// The protections to tell the guest, given the host's.
     fn answer(self, cur: u32, max: u32) -> (u32, u32) {
         let cur = if self.exec { cur | EXECUTE } else { cur };
-        (cur, self.max.unwrap_or(max) | cur)
+        let max = match self.max {
+            Max::Host => max,
+            Max::HostAndExecute => max | EXECUTE,
+            Max::Is(m) => m,
+        };
+        (cur, max | cur)
     }
 }
 
@@ -109,6 +125,14 @@ impl Ranges {
         all
     }
 
+    fn for_host(&self, at: u64, end: u64, prot: u32) -> u32 {
+        if prot & EXECUTE != 0 && self.pieces(at, end).iter().any(|p| p.kept.max == Max::HostAndExecute) {
+            prot & !EXECUTE
+        } else {
+            prot
+        }
+    }
+
     fn change(&mut self, at: u64, end: u64, to: impl Fn(Kept) -> Kept) {
         for p in self.pieces(at, end) {
             self.put(p.at, p.end, to(p.kept));
@@ -141,21 +165,31 @@ impl Record {
 /// the parent recorded, as it keeps the memory.
 pub(crate) static RECORD: FMutex<Record> = FMutex::new(Record::new());
 
-/// The host pages [at, at + len) touches.
+/// The host pages [at, at + len) touches: none for no bytes, wherever in a page.
 fn span(at: u64, len: u64) -> (u64, u64) {
+    if len == 0 {
+        return (at, at);
+    }
     (at & !(PAGE - 1), at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1))
 }
 
 /// New memory was mapped for the guest at [at, at + len), to be executed or not; its maximum protection is the host's.
 pub(crate) fn mapped(at: u64, len: u64, exec: bool) {
     let (at, end) = span(at, len);
-    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec, max: None });
+    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec, max: Max::Host });
 }
 
 /// A segment of an image, or a mapping of the shared cache, was mapped with these initial and maximum protections.
 pub(crate) fn segment(at: u64, len: u64, initial: u32, max: u32) {
     let (at, end) = span(at, len);
-    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec: initial & EXECUTE != 0, max: Some(max & ALL) });
+    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec: initial & EXECUTE != 0, max: Max::Is(max & ALL) });
+}
+
+/// What the host is asked for when the guest asks mach_vm_protect for `prot` on [at, at + len): without execute where the
+/// host's maximum lacks it for having been asked without.
+pub(crate) fn for_host(at: u64, len: u64, prot: u32) -> u32 {
+    let (at, end) = span(at, len);
+    RECORD.lock().unwrap().ranges.for_host(at, end, prot)
 }
 
 /// The guest gave [at, at + len) the protection `prot`.
@@ -171,13 +205,25 @@ pub(crate) fn limited(at: u64, len: u64, max: u32) {
 }
 
 impl Kept {
-    /// (Where the host allowed more than the recorded maximum, that is the maximum now.)
+    /// (Where the host allowed more than the recorded maximum, that is the maximum now. With VM_PROT_COPY the memory becomes
+    /// a copy, whose maximum is what was asked, and write.)
     fn given(self, prot: u32) -> Kept {
-        Kept { exec: prot & EXECUTE != 0, max: self.max.map(|m| m | prot & ALL) }
+        const VM_PROT_COPY: u32 = 0x10;
+        let max = match self.max {
+            Max::Is(_) if prot & VM_PROT_COPY != 0 => Max::Is(prot & ALL | WRITE),
+            Max::Is(m) => Max::Is(m | prot & ALL),
+            m => m,
+        };
+        Kept { exec: prot & EXECUTE != 0, max }
     }
 
     fn limited(self, max: u32) -> Kept {
-        Kept { exec: self.exec && max & EXECUTE != 0, max: self.max.map(|_| max & ALL) }
+        let to = match self.max {
+            Max::Is(_) => Max::Is(max & ALL),
+            Max::HostAndExecute if max & EXECUTE != 0 => Max::HostAndExecute,
+            _ => Max::Host,
+        };
+        Kept { exec: self.exec && max & EXECUTE != 0, max: to }
     }
 }
 
@@ -196,9 +242,18 @@ pub(crate) fn still_mapped(pieces: Vec<Piece>) {
     }
 }
 
-/// proc_pidinfo's answer about the region at or above `asked`, `info`, a struct proc_regioninfo (or what begins with one),
-/// made the guest's. Whether it changed.
-pub(crate) fn proc_region(asked: u64, info: &mut [u8]) -> bool {
+/// In a fork's child: it does not have the memory entries' ports, so their names may come to name others.
+pub(crate) fn reset_in_child() {
+    RECORD.lock().unwrap().entries.clear();
+}
+
+/// proc_pidinfo's answer about the region at or above `asked`, `info`, a struct proc_regioninfo (or what begins with one), or
+/// with `path` the start of a struct proc_regionpath, made the guest's. Whether it changed.
+pub(crate) fn proc_region(asked: u64, info: &mut [u8], path: bool) -> bool {
+    if path {
+        // prpo_addr@0, prpo_regionlength@8.
+        return region(&RECORD.lock().unwrap().ranges, asked, info, 0, 8, None, None, None);
+    }
     // pri_protection@0, pri_max_protection@4, pri_offset@16, pri_address@80, pri_size@88.
     region(&RECORD.lock().unwrap().ranges, asked, info, 80, 88, Some(0), Some(4), Some((16, true)))
 }
@@ -308,16 +363,25 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
         // NDR@24, address@32, flavor@40, infoCnt@44.
         4816 => Asks::Region { at: q(32)?, flavor: Some(w(40)?) },
         // NDR@24, address@32, size@40, set_maximum@48, new_protection@52.
-        4802 => Asks::Protect { at: q(32)?, len: q(40)?, max: w(48)? != 0, prot: w(52)? },
+        4802 => {
+            let (at, len, prot) = (q(32)?, q(40)?, w(52)?);
+            let (from, end) = span(at, len);
+            if r.ranges.for_host(from, end, prot) != prot {
+                without_execute(52, prot);
+            }
+            Asks::Protect { at, len, max: w(48)? != 0, prot }
+        }
         // object@28, NDR@40, address@48, size@56, mask@64, flags@72, offset@76, copy@84, cur_protection@88,
         // max_protection@92, inheritance@96.
         4811 => {
             let (flags, cur, max) = (w(72)?, w(88)?, w(92)?);
-            let mut kept = Kept { exec: cur & EXECUTE != 0, max: None };
+            // Of an entry noted here, which has execute; of any other object the host is asked for what the guest asks, and
+            // what it gives (less than asked, where the protections are masks) is in its own answers.
+            let mut kept = Kept::default();
             if r.entries.contains(&w(28)?) {
                 without_execute(88, cur);
                 without_execute(92, max);
-                kept.max = Some(max & ALL);
+                kept = Kept { exec: cur & EXECUTE != 0, max: if max & EXECUTE != 0 { Max::HostAndExecute } else { Max::Host } };
             }
             Asks::Map { at: (flags & VM_FLAGS_ANYWHERE == 0).then_some(q(48)?), len: taken(q(76)?, q(56)?, flags).1, kept }
         }
@@ -326,20 +390,31 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
         4813 | 4821 => {
             let flags = w(72)?;
             let (from, len) = taken(q(76)?, q(56)?, flags);
+            // (With VM_FLAGS_RESILIENT_CODESIGN the kernel makes the mapping, and its answer, read only.)
+            const VM_FLAGS_RESILIENT_CODESIGN: u32 = 0x20;
+            let read_only = flags & VM_FLAGS_RESILIENT_CODESIGN != 0;
             let mut source = vec![Piece { at: 0, end: len, kept: Kept::default() }];
-            if w(28)? == me {
+            if w(28)? == me && !read_only {
                 source = r.ranges.pieces(from, from.saturating_add(len));
                 for p in &mut source {
                     (p.at, p.end) = (p.at - from, p.end - from);
                 }
             }
-            let new = if id == 4821 {
-                let cur = w(88)?;
-                // (Write and execute at once is refused by the host too.)
-                if cur & WRITE == 0 && all_exec(&source) {
-                    without_execute(88, cur);
+            let new = if id == 4821 && !read_only {
+                let (cur, max) = (w(88)?, w(92)?);
+                let mut kept = Kept { exec: cur & EXECUTE != 0, max: Max::Host };
+                // (A request the host refuses as a Mac does goes to it as it is: write and execute at once, or more than the
+                // maximum asked for.)
+                if cur & WRITE == 0 && cur & !max == 0 {
+                    if all_exec(&source) {
+                        without_execute(88, cur);
+                    }
+                    if max & EXECUTE != 0 && source.iter().any(|p| p.kept.max == Max::HostAndExecute) {
+                        without_execute(92, max);
+                        kept.max = Max::HostAndExecute;
+                    }
                 }
-                Some(Kept { exec: cur & EXECUTE != 0, max: None })
+                Some(kept)
             } else {
                 None
             };
@@ -429,8 +504,12 @@ fn settle_in(r: &mut Record, request: &Request, sent: bool, reply: Option<&mut [
             let (Some(cur), Some(max)) = (u32_at(b, 44).filter(|_| done), u32_at(b, 48)) else { return false };
             // What the whole of the range allows.
             let exec = new.map_or_else(|| all_exec(source), |k| k.exec);
-            let own = source.iter().filter_map(|p| p.kept.max).reduce(|a, b| a & b).filter(|_| new.is_none());
-            let now = Kept { exec, max: own.map(|m| m & (max | EXECUTE)) }.answer(cur, max);
+            let of_source = || {
+                let and = source.iter().fold(ALL, |m, p| if let Max::Is(own) = p.kept.max { m & own } else { m });
+                let taken_off = source.iter().any(|p| p.kept.max == Max::HostAndExecute);
+                Max::Is(if taken_off { max | EXECUTE } else { max } & and)
+            };
+            let now = Kept { exec, max: new.map_or_else(of_source, |k| k.max) }.answer(cur, max);
             set_u32(b, 44, now.0);
             set_u32(b, 48, now.1);
             now != (cur, max)
@@ -449,8 +528,8 @@ fn settle_in(r: &mut Record, request: &Request, sent: bool, reply: Option<&mut [
 mod tests {
     use super::*;
 
-    const X: Kept = Kept { exec: true, max: None };
-    const NOTHING: Kept = Kept { exec: false, max: None };
+    const X: Kept = Kept { exec: true, max: Max::Host };
+    const NOTHING: Kept = Kept { exec: false, max: Max::Host };
     const ME: u32 = 0x203;
 
     fn record(ranges: &[(u64, u64, Kept)]) -> Record {
@@ -475,7 +554,7 @@ mod tests {
 
     #[test]
     fn a_range_put_over_others_replaces_what_it_covers_and_joins_its_like() {
-        let ro = Kept { exec: false, max: Some(1) };
+        let ro = Kept { exec: false, max: Max::Is(1) };
         let mut r = record(&[(0x1000, 0x9000, X), (0x9000, 0xb000, ro)]);
         r.ranges.put(0x3000, 0x5000, NOTHING);
         assert_eq!(listed(&r), [(0x1000, 0x3000, X), (0x5000, 0x9000, X), (0x9000, 0xb000, ro)]);
@@ -497,14 +576,17 @@ mod tests {
 
     #[test]
     fn a_change_of_protection_keeps_each_parts_own_maximum() {
-        let text = Kept { exec: true, max: Some(5) };
+        let text = Kept { exec: true, max: Max::Is(5) };
         let mut r = record(&[(0x1000, 0x3000, text), (0x3000, 0x4000, X)]);
         r.ranges.change(0x2000, 0x6000, |k| k.given(READ));
-        assert_eq!(listed(&r), [(0x1000, 0x2000, text), (0x2000, 0x3000, Kept { exec: false, max: Some(5) })]);
+        assert_eq!(listed(&r), [(0x1000, 0x2000, text), (0x2000, 0x3000, Kept { exec: false, max: Max::Is(5) })]);
         r.ranges.change(0x2000, 0x6000, |k| k.given(READ | EXECUTE));
         assert_eq!(listed(&r), [(0x1000, 0x3000, text), (0x3000, 0x6000, X)]);
-        assert_eq!(text.given(READ | WRITE), Kept { exec: false, max: Some(7) }, "the host let it: its maximum has it");
-        assert_eq!((text.limited(READ), X.limited(READ), X.limited(5)), (Kept { exec: false, max: Some(1) }, NOTHING, X));
+        assert_eq!(text.given(READ | WRITE), Kept { exec: false, max: Max::Is(7) }, "the host let it: its maximum has it");
+        assert_eq!((text.limited(READ), X.limited(READ), X.limited(5)), (Kept { exec: false, max: Max::Is(1) }, NOTHING, X));
+        assert_eq!(text.given(READ | WRITE | 0x10), Kept { exec: false, max: Max::Is(3) }, "VM_PROT_COPY");
+        // No bytes are no page, wherever they are.
+        assert_eq!((span(0x1234, 0), span(0x1234, 1)), ((0x1234, 0x1234), (0x1000, 0x2000)));
     }
 
     /// A mach_vm_region or region_recurse reply about [at, at + size), with the protections and offset the host has.
@@ -525,7 +607,7 @@ mod tests {
     /// The host's one region 0x10000..0x20000 (read only) is three to a guest that may execute its middle.
     #[test]
     fn a_region_is_told_with_the_guests_protection_and_ends_where_that_does() {
-        let mut r = record(&[(0x14000, 0x18000, Kept { exec: true, max: Some(5) })]);
+        let mut r = record(&[(0x14000, 0x18000, Kept { exec: true, max: Max::Is(5) })]);
         for (id, flavor) in [(4815, 0), (4816, 9)] {
             let (at, size, cur, max, offset) = if id == 4815 { (36, 44, 60, 64, 72) } else { (48, 56, 68, 72, 88) };
             for (asked, want) in [(0x14000, (0x14000, 0x4000, 5, 5, 0x24000)), (0x17fff, (0x14000, 0x4000, 5, 5, 0x24000)), (0x10000, (0x10000, 0x4000, 1, 7, 0x20000)),
@@ -569,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_remap_has_the_protection_of_its_source() {
-        let text = Kept { exec: true, max: Some(5) };
+        let text = Kept { exec: true, max: Max::Is(5) };
         let mut r = record(&[(0x10000, 0x18000, text)]);
         let go = |r: &mut Record, from, size, flags, reply: Option<&mut [u8]>| {
             let q = read_request(r, 4813, &remap(4813, ME, from, size, flags, 0x90000, (0, 0)), ME).unwrap();
@@ -603,6 +685,10 @@ mod tests {
         assert_eq!(listed(&r), before);
         assert!(!go(&mut r, 0x10000, 0x8000, 0, None));
         assert_eq!(r.ranges.pieces(0x90000, 0x98000), [Piece { at: 0x90000, end: 0x98000, kept: text }]);
+        // VM_FLAGS_RESILIENT_CODESIGN: read only, to the kernel and so to the guest.
+        let mut b = remap_reply(4813, 0, 0xb0000, 1, 1);
+        assert!(!go(&mut r, 0x10000, 0x8000, 0x21, Some(&mut b)));
+        assert_eq!(r.ranges.pieces(0xb0000, 0xb8000), [Piece { at: 0xb0000, end: 0xb8000, kept: NOTHING }]);
         // Another task's memory is not this record's.
         let q = read_request(&r, 4813, &remap(4813, ME + 1, 0x10000, 0x8000, 1, 0, (0, 0)), ME).unwrap();
         assert!(!settle_in(&mut r, &q, true, Some(&mut remap_reply(4813, 0, 0xa0000, 1, 7))));
@@ -624,6 +710,8 @@ mod tests {
         assert_eq!(listed(&r).len(), 2);
         // The host's to refuse: a source that cannot be executed, and write and execute at once.
         assert!(ask(&r, 0x14000, 5).edits.is_empty() && ask(&r, 0x10000, 7).edits.is_empty());
+        // And more than the maximum asked for.
+        assert!(read_request(&r, 4821, &remap(4821, ME, 0x10000, 0x8000, 1, 0, (5, 1)), ME).unwrap().edits.is_empty());
     }
 
     #[test]
@@ -642,6 +730,7 @@ mod tests {
             assert_eq!(entry(&r, parent, from, permission), None, "{parent:#x} {from:#x} {permission:#x}: the host's to answer");
         }
         // Mapped: from the entry noted, and from another, which the host is asked for as the guest asks.
+        let taken_off = |exec| Kept { exec, max: Max::HostAndExecute };
         let map = |r: &Record, object, cur| read_request(r, 4811, &bytes(100, &[(20, 4811), (28, object), (72, 1), (88, cur), (92, 5)], &[(56, 0x8000)]), ME).unwrap();
         let q = map(&r, 0x707, 5);
         assert_eq!(q.edits, [(88, 5, 1), (92, 5, 1)]);
@@ -649,9 +738,26 @@ mod tests {
         let q = map(&r, 0x808, 5);
         assert!(q.edits.is_empty());
         settle_in(&mut r, &q, true, Some(&mut remap_reply(4811, 0, 0x60000, 0, 0)[..44]));
-        let q = map(&r, 0x808, 1);
-        settle_in(&mut r, &q, true, Some(&mut remap_reply(4811, 0, 0x64000, 0, 0)[..44]));
-        assert_eq!(listed(&r)[1..], [(0x50000, 0x58000, Kept { exec: true, max: Some(5) }), (0x60000, 0x64000, X)]);
+        assert_eq!(listed(&r)[1..], [(0x50000, 0x58000, taken_off(true))], "the host has what it gave of the other");
+        // Mapped to be read only, it can be given execute later: the host, whose maximum lacks it, is not asked for it.
+        let q = map(&r, 0x707, 1);
+        assert_eq!(q.edits, [(92, 5, 1)]);
+        settle_in(&mut r, &q, true, Some(&mut remap_reply(4811, 0, 0x70000, 0, 0)[..44]));
+        assert_eq!(r.ranges.pieces(0x70000, 0x78000)[0].kept, taken_off(false));
+        assert_eq!(taken_off(false).answer(1, 1), (1, 5));
+        assert_eq!((r.ranges.for_host(0x70000, 0x78000, 5), r.ranges.for_host(0x10000, 0x18000, 5)), (1, 5));
+        let q = read_request(&r, 4802, &bytes(56, &[(20, 4802), (52, 5)], &[(32, 0x70000), (40, 0x8000)]), ME).unwrap();
+        assert_eq!(q.edits, [(52, 5, 1)]);
+        settle_in(&mut r, &q, true, Some(&mut bytes(36, &[(4, 36), (20, 4902), (32, 0)], &[])));
+        assert_eq!(r.ranges.pieces(0x70000, 0x78000)[0].kept, taken_off(true));
+        // And remapped, by either call.
+        let q = read_request(&r, 4821, &remap(4821, ME, 0x70000, 0x8000, 1, 0, (5, 5)), ME).unwrap();
+        assert_eq!(q.edits, [(88, 5, 1), (92, 5, 1)]);
+        for (id, q) in [(4821, q), (4813, read_request(&r, 4813, &remap(4813, ME, 0x70000, 0x8000, 1, 0, (0, 0)), ME).unwrap())] {
+            let mut b = remap_reply(id, 0, 0x90000, 1, 1);
+            assert!(settle_in(&mut r, &q, true, Some(&mut b)));
+            assert_eq!((u32_at(&b, 44), u32_at(&b, 48), r.ranges.pieces(0x90000, 0x98000)[0].kept), (Some(5), Some(5), taken_off(true)), "{id}");
+        }
     }
 
     #[test]

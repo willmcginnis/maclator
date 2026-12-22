@@ -2590,12 +2590,15 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             set_res(cpu, r);
         }
         // proc_info's PROC_INFO_CALL_PIDINFO of this process, about its regions (PROC_PIDREGIONINFO, PROC_PIDREGIONPATHINFO
-        // and the two later forms of that): the answer, a struct proc_regioninfo first, with the guest's protections.
-        336 if args[0] == 2 && args[1] as i32 == unsafe { libc::getpid() } && matches!(args[2] as u32, 7 | 8 | 22 | 23) => {
+        // and the two later forms of that): the answer, a struct proc_regioninfo first, with the guest's protections. And
+        // PROC_PIDREGIONPATH, whose answer has a region's extent and no protection.
+        336 if args[0] == 2 && args[1] as i32 == unsafe { libc::getpid() } && matches!(args[2] as u32, 7 | 8 | 22 | 23 | 31) => {
             let r = hostsys::unix(n, &args);
+            let path = args[2] as u32 == 31;
             let mut info = [0u8; 96];
-            if !r.carry && r.rax >= 96 && crate::guestmem::read_or_directly(args[4], &mut info) && crate::protections::proc_region(args[3], &mut info) {
-                crate::guestmem::write(args[4], &info);
+            let info = &mut info[..if path { 16 } else { 96 }];
+            if !r.carry && r.rax >= info.len() as u64 && crate::guestmem::read_or_directly(args[4], info) && crate::protections::proc_region(args[3], info, path) {
+                crate::guestmem::write(args[4], info);
             }
             set_res(cpu, r);
         }
@@ -4163,6 +4166,19 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         15 => vm_map_args_16k(args),
         _ => args,
     };
+    // mach_vm_protect: what the guest asks, and what the host is asked (protections::for_host). The translator must be able to
+    // read what it is to translate, whatever was asked with execute.
+    let protection = args[4] as u32;
+    let args = if n == 14 && args[0] as u32 == crate::guestmem::task() {
+        let mut a = args;
+        let now = crate::protections::for_host(a[1], a[2], protection);
+        if now != protection {
+            a[4] = now as u64 | libc::PROT_READ as u64;
+        }
+        a
+    } else {
+        args
+    };
     // mach_vm_allocate(VM_FLAGS_ANYWHERE): placed from the arena (Arena), if it is for this task.
     if n == 10 && args[3] & 1 != 0 && args[1] != 0 && args[2] != 0 && arena(trace).is_some_and(|a| a.allocate(&args, trace)) {
         cpu.x[0] = 0;
@@ -4261,10 +4277,10 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
             // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
             14 => {
                 if args[3] as u32 != 0 {
-                    crate::protections::limited(args[1], args[2], args[4] as u32);
+                    crate::protections::limited(args[1], args[2], protection);
                 } else {
-                    crate::protections::protected(args[1], args[2], args[4] as u32);
-                    if args[4] & VM_PROT_EXECUTE != 0 {
+                    crate::protections::protected(args[1], args[2], protection);
+                    if protection as u64 & VM_PROT_EXECUTE != 0 {
                         invalidate_guest_pages(args[1], args[2]);
                     }
                 }

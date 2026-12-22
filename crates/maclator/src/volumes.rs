@@ -18,6 +18,8 @@ extern "C" {
 /// proc_pidinfo's PROC_PIDREGIONPATHINFO2: the first region at or above an address that maps a file, with that file's path.
 /// A struct proc_regioninfo (protection@0, address@80, size@88), then a struct vnode_info_path, its path last.
 const REGION_OF_A_FILE: i32 = 22;
+/// PROC_PIDREGIONINFO: the first region at or above an address, a struct proc_regioninfo alone.
+const REGION: i32 = 7;
 const PATH_AT: usize = 248;
 const REGION_SIZE: usize = PATH_AT + 1024;
 
@@ -58,21 +60,32 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
     if started_as().is_some_and(|p| may_go(&p)) {
         return false;
     }
-    if std::env::current_dir().ok().and_then(|d| cstring(&d)).is_some_and(|d| may_go(&d)) && unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+    // A directory that cannot be read (removed since) may be on one too. (A store named from it stays with it.)
+    let leave = std::env::current_dir().ok().and_then(|d| cstring(&d)).is_none_or(|d| may_go(&d));
+    if leave && (store.is_relative() || unsafe { libc::chdir(c"/".as_ptr()) } != 0) {
         return false;
     }
     let mut b = [0u8; REGION_SIZE];
     let mut at = 0u64;
     loop {
-        let n = unsafe { proc_pidinfo(libc::getpid(), REGION_OF_A_FILE, at, b.as_mut_ptr() as *mut libc::c_void, REGION_SIZE as i32) };
-        if n < REGION_SIZE as i32 {
-            // EINVAL: no more of them. Anything else: the answer is refused.
-            return unsafe { *libc::__error() } == libc::EINVAL;
-        }
+        let mut ask = |flavor, size: usize| {
+            let n = unsafe { proc_pidinfo(libc::getpid(), flavor, at, b.as_mut_ptr() as *mut libc::c_void, size as i32) };
+            if n == size as i32 { Ok(()) } else { Err(unsafe { *libc::__error() }) }
+        };
+        // EINVAL: no more regions of files, or the next one's file is gone (its volume unmounted by force, say). Then the
+        // next region of any kind is passed over; when there is none either, that is all.
+        let of_a_file = match ask(REGION_OF_A_FILE, REGION_SIZE) {
+            Ok(()) => true,
+            Err(libc::EINVAL) => match ask(REGION, 96) {
+                Ok(()) => false,
+                Err(e) => return e == libc::EINVAL || e == 0,
+            },
+            Err(_) => return false,
+        };
         let long = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let (start, size, readable) = (long(80), long(88), b[0] & libc::PROT_READ as u8 != 0);
         let Some(end) = start.checked_add(size).filter(|&e| e > at) else { return false };
-        let goes = CStr::from_bytes_until_nul(&b[PATH_AT..]).is_ok_and(|p| !p.is_empty() && may_go(p));
+        let goes = of_a_file && CStr::from_bytes_until_nul(&b[PATH_AT..]).is_ok_and(|p| !p.is_empty() && may_go(p));
         let wanted = readable && images.iter().any(|&(s, e)| s < end && start < e);
         if goes && !replace(start, size, wanted) {
             return false;
@@ -92,10 +105,11 @@ fn started_as() -> Option<std::ffi::CString> {
     std::ffi::CString::new(b.get(..usize::try_from(n).ok().filter(|&n| n > 0)?)?).ok()
 }
 
-/// Put memory of no file at [at, at + size): with a copy of what is there (`copy`; bytes that cannot be read any more are
-/// zero, which is no code), or with no access.
+/// Put memory of no file at [at, at + size): with a copy of what is there (`copy`; a page that cannot be read any more has no
+/// access, so nothing is translated from it), or with no access.
 fn replace(at: u64, size: u64, copy: bool) -> bool {
     const PIECE: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
     let anon = libc::MAP_ANON | libc::MAP_PRIVATE;
     let len = size as usize;
     let map = |at: u64, prot, flags| unsafe { libc::mmap(at as *mut libc::c_void, len, prot, flags, -1, 0) };
@@ -107,14 +121,22 @@ fn replace(at: u64, size: u64, copy: bool) -> bool {
         return false;
     }
     let bytes = unsafe { std::slice::from_raw_parts_mut(kept as *mut u8, len) };
+    let mut unread = Vec::new();
     for (i, piece) in bytes.chunks_mut(PIECE).enumerate() {
-        crate::guestmem::read(at + (i * PIECE) as u64, piece);
+        let from = at + (i * PIECE) as u64;
+        if !crate::guestmem::read(from, piece) {
+            let pages = piece.chunks_mut(PAGE).enumerate().map(|(k, page)| (from + (k * PAGE) as u64, page));
+            unread.extend(pages.filter_map(|(from, page)| (!crate::guestmem::read(from, page)).then_some(from)));
+        }
     }
     let there = map(at, libc::PROT_READ | libc::PROT_WRITE, anon | libc::MAP_FIXED) as u64 == at;
     if there {
         unsafe {
             std::ptr::copy_nonoverlapping(kept as *const u8, at as *mut u8, len);
             libc::mprotect(at as *mut libc::c_void, len, libc::PROT_READ);
+            for page in unread {
+                libc::mprotect(page as *mut libc::c_void, PAGE, libc::PROT_NONE);
+            }
         }
     }
     unsafe { libc::munmap(kept, len) };
@@ -124,6 +146,25 @@ fn replace(at: u64, size: u64, copy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy has every page that can be read, and no access where one cannot be: not zeros, which would be taken for code.
+    #[test]
+    fn a_page_that_cannot_be_read_is_not_copied_as_zeros() {
+        const LEN: usize = (1 << 20) + 0x3000;
+        let anon = libc::MAP_ANON | libc::MAP_PRIVATE;
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), LEN, libc::PROT_READ | libc::PROT_WRITE, anon, -1, 0) } as u64;
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) }.fill(7);
+        assert_eq!(unsafe { libc::mprotect((at + 0x2000) as *mut libc::c_void, 0x1000, libc::PROT_NONE) }, 0);
+        assert!(replace(at, LEN as u64, true));
+        let has = |o: u64| {
+            let mut b = [0u8; 16];
+            crate::guestmem::read(at + o, &mut b).then_some(b)
+        };
+        assert_eq!((has(0), has(0x1ff0), has(0x2000), has(0x3000), has(LEN as u64 - 16)), (Some([7; 16]), Some([7; 16]), None, Some([7; 16]), Some([7; 16])));
+        assert!(replace(at, LEN as u64, false));
+        assert_eq!(has(0), None, "given up");
+        unsafe { libc::munmap(at as *mut libc::c_void, LEN) };
+    }
 
     #[test]
     fn the_systems_volumes_and_the_translators_own_stay() {

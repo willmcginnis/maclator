@@ -97,10 +97,23 @@ fn fenced(prot: u64) -> u64 {
     map(at, 0x8000, prot)
 }
 
-/// Memory mapped at [at, at + 0x4000), read only, past the engine.
-fn map_unseen(at: u64) {
-    let q = unsafe { libc::mmap(at as *mut libc::c_void, 0x4000, libc::PROT_READ, libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_FIXED, -1, 0) };
-    assert_eq!(q as u64, at);
+/// The first of two executable guest pages, given back by `free` and mapped again, read only, past the engine: so only `free`
+/// can have changed what is told of it.
+fn freed_and_mapped_unseen(free: impl Fn(u64)) -> u64 {
+    extern "C" {
+        fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+    }
+    for _ in 0..200 {
+        let p = fenced(RX);
+        free(p);
+        // At that address, over nothing (flags 0): another test's thread may have been given it meanwhile.
+        let mut at = p;
+        if unsafe { mach_vm_allocate(task() as u32, &mut at, 0x4000, 0) } == 0 {
+            assert_eq!(unsafe { libc::mprotect(at as *mut libc::c_void, 0x4000, libc::PROT_READ) }, 0);
+            return p;
+        }
+    }
+    panic!("no page given back could be mapped again");
 }
 
 fn trap(n: u64, args: [u64; 5]) -> u64 {
@@ -143,10 +156,10 @@ fn memory_given_back_is_no_longer_told_as_executable() {
     bsd(&mut cpu, 73, [p + 1, 0x4000, 0, 0, 0, 0, 0, 0]);
     assert_eq!((cpu.cf, cpu.x[0]), (1, libc::EINVAL as u64), "control: a range that is not on a page");
     assert_eq!(told(p).2, 5);
-    // Mapped past the engine after it, so only the munmap can have changed what is told.
-    ok(73, [p, 0x4000, 0, 0, 0, 0]);
-    map_unseen(p);
-    assert_eq!((told(p).1, told(p).2), (0x4000, 1), "munmap");
+    let p = freed_and_mapped_unseen(|p| {
+        ok(73, [p, 0x4000, 0, 0, 0, 0]);
+    });
+    assert_eq!((told(p).1, told(p).2, told(p + 0x4000).2), (0x4000, 1, 5), "munmap");
     // Mapped over, by mmap and by a vm_allocate at a fixed address (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE).
     let r = fenced(RX);
     map(r, 0x4000, RW);
@@ -155,9 +168,7 @@ fn memory_given_back_is_no_longer_told_as_executable() {
     assert_eq!(trap(10, [task(), &mut at as *mut u64 as u64, 0x4000, 0x4000, 0]), 0);
     assert_eq!(told(at).2, 3, "vm_allocate over it");
     // mach_vm_deallocate, a trap.
-    let d = fenced(RX);
-    assert_eq!(trap(12, [task(), d, 0x4000, 0, 0]), 0);
-    map_unseen(d);
+    let d = freed_and_mapped_unseen(|d| assert_eq!(trap(12, [task(), d, 0x4000, 0, 0]), 0));
     assert_eq!((told(d).2, told(d + 0x4000).2), (1, 5), "vm_deallocate");
 }
 
@@ -191,9 +202,18 @@ fn a_memory_entry_of_executable_memory_can_be_made_and_mapped() {
     let entry = |from: u64| call(4817, 68, Some(0), &[(64, 5)], &[(48, 0x4000), (56, from)]);
     let b = entry(fenced(RX));
     assert_ne!(word(&b, 0) & 1 << 31, 0, "an entry: error {}", word(&b, 32));
-    let b = call(4811, 100, Some(word(&b, 28)), &[(72, 1), (88, 5), (92, 5), (96, 1)], &[(56, 0x4000), (64, 0x3fff)]);
-    assert_eq!(word(&b, 32), 0, "its map");
-    let at = long(&b, 36);
+    let name = word(&b, 28);
+    let map_of_it = |cur| {
+        let b = call(4811, 100, Some(name), &[(72, 1), (88, cur), (92, 5), (96, 1)], &[(56, 0x4000), (64, 0x3fff)]);
+        assert_eq!(word(&b, 32), 0, "its map");
+        long(&b, 36)
+    };
+    let at = map_of_it(5);
+    assert_eq!((told(at).2, told(at).3), (5, 5));
+    // Mapped to be read only, it can be given execute later.
+    let at = map_of_it(1);
+    assert_eq!((told(at).2, told(at).3), (1, 5));
+    assert_eq!(trap(14, [task(), at, 0x4000, 0, RX]), 0, "mach_vm_protect");
     assert_eq!((told(at).2, told(at).3), (5, 5));
     let b = entry(fenced(R));
     assert_eq!((word(&b, 0) & 1 << 31, word(&b, 32)), (0, 2), "control: KERN_PROTECTION_FAILURE for memory that cannot be executed");
