@@ -398,6 +398,18 @@ fn may_exec(path: &str) -> bool {
     CString::new(path).is_ok_and(|c| unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0)
 }
 
+/// The program's path as the re-launched translator is given it. An exec looks a bare name up in the working directory
+/// only; the translator, like a shell, looks one up in PATH, so there another program of that name could start, and takes
+/// one that begins with a dash for an option. Either is given as a path in the working directory. (The program's argv[0] is
+/// this path, as for every re-launch.)
+fn relaunch_name(path: String) -> String {
+    if path.contains('/') && !path.starts_with('-') {
+        path
+    } else {
+        format!("./{path}")
+    }
+}
+
 /// exec_like with the gate and this process's kept reason given (tests give their own).
 fn exec_with(n: u64, args: &[u64; 8], kernel_route: bool, kept: impl FnOnce() -> Option<&'static str>) -> SysResult {
     let (pidx, aidx) = if n == SYS_EXECVE { (0, 1) } else { (1, 3) };
@@ -445,7 +457,7 @@ fn exec_with(n: u64, args: &[u64; 8], kernel_route: bool, kept: impl FnOnce() ->
         new_argv.push("--guest-cwd".into());
         new_argv.push(c);
     }
-    new_argv.push(path);
+    new_argv.push(relaunch_name(path));
     new_argv.extend(argv.into_iter().skip(1));
     let cstrs: Vec<CString> = new_argv.iter().filter_map(|s| CString::new(s.as_str()).ok()).collect();
     let mut ptrs: Vec<u64> = cstrs.iter().map(|c| c.as_ptr() as u64).collect();
@@ -1026,6 +1038,47 @@ int main(int argc, char **argv) {
             let got = std::fs::read_to_string(&mark).unwrap_or_else(|_| panic!("{name}: the re-launch did not run the marker"));
             assert_eq!(got, format!("{exe}\n{path}\n--exact\n{MARKER}\n"), "{name}");
         }
+    }
+
+    /// Run by a re-launch, as MARKER is: writes the file the translator takes its first argument, the program, to be.
+    const RESOLVES: &str = "spawn::tests::re_launch_resolves_its_program";
+
+    #[test]
+    fn re_launch_resolves_its_program() {
+        if let Some(m) = std::env::var_os("MCL_SPAWN_RESOLVED") {
+            std::fs::write(m, crate::resolve_path(&std::env::args().nth(1).unwrap())).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_program_run_by_its_bare_name_is_the_working_directorys_not_paths() {
+        // The guest changes to the program's directory and runs it by its name, with a directory in PATH that has another
+        // program of that name: the re-launched translator (this test binary) must take the first.
+        let f = fx("bare-name");
+        std::fs::create_dir_all(f.dir.join("sub")).unwrap();
+        let decoy = file(&f, "sub/arm64-child", b"another program");
+        let mark = report(&f, "resolved.txt");
+        let env = [format!("PATH={}:/usr/bin", f.dir.join("sub").display()), format!("MCL_SPAWN_RESOLVED={}", mark.display())];
+        let run = |path: &str| {
+            let code = crate::sandboxcheck::tests::in_child(|| {
+                let dir = CString::new(f.dir.to_str().unwrap()).unwrap();
+                if unsafe { libc::chdir(dir.as_ptr()) } != 0 {
+                    return 98;
+                }
+                let p = CString::new(path).unwrap();
+                let (_a, av) = cstrings(&["given-argv0", "--exact", RESOLVES]);
+                let (_e, ev) = cstrings(&[&env[0], &env[1]]);
+                let args = [p.as_ptr() as u64, av.as_ptr() as u64, ev.as_ptr() as u64, 0, 0, 0, 0, 0];
+                let res = exec_with(SYS_EXECVE, &args, false, || None);
+                100 + res.rax as i32
+            });
+            assert_eq!(code, 0, "98 the chdir, 100+errno the exec, 101 also the re-launched test binary's own failure");
+            std::fs::read_to_string(&mark).expect("the re-launch did not run the marker")
+        };
+        assert_eq!(run("sub/arm64-child"), decoy, "control: a name with a slash is that file");
+        assert_eq!(run("arm64-child"), f.child, "the bare name was looked up in PATH");
+        assert_eq!(relaunch_name("-n/x".into()), "./-n/x", "a name with a leading dash is no option");
+        assert_eq!(relaunch_name("/a/b".into()), "/a/b", "control: an absolute path is given as it is");
     }
 
     #[test]
