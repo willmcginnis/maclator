@@ -3377,10 +3377,15 @@ mod build_record_tests {
         for n in names.iter().filter(|n| !new.contains(n)) {
             std::fs::File::options().write(true).open(d.join(n)).unwrap().set_modified(old).unwrap();
         }
+        // One a few minutes short of that age may still be a live builder's.
+        let nearly = std::time::SystemTime::now() - std::time::Duration::from_secs(AOT_TMP_STALE_S - 600);
+        std::fs::write(d.join("k.aot.8.tmp"), b"x").unwrap();
+        std::fs::File::options().write(true).open(d.join("k.aot.8.tmp")).unwrap().set_modified(nearly).unwrap();
+        const { assert!(AOT_TMP_STALE_S > AOT_WAIT_MAX.as_secs() + AOT_BUILD_WALL_S as u64) };
         sweep_stale_tmps(&d);
         let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, vec!["done.123.tmp", "k.aot", "k.aot.123.tmp.keep", "k.aot.9.tmp", "k.aot.x.tmp", "k.profile", "k.profile.9.tmp"], "an old builder's or save's temporary file goes; a new one and anything else stays");
+        assert_eq!(left, vec!["done.123.tmp", "k.aot", "k.aot.123.tmp.keep", "k.aot.8.tmp", "k.aot.9.tmp", "k.aot.x.tmp", "k.profile", "k.profile.9.tmp"], "an old builder's or save's temporary file goes; a new one and anything else stays");
         std::fs::remove_dir_all(&d).ok();
     }
 

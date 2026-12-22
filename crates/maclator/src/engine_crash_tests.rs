@@ -36,6 +36,16 @@ fn fault_in_child(case: &str) {
         register_an_image_to_save();
         a_child_start_comes_once_the_crash_is_under_way();
     }
+    if case.ends_with("-signal-held-off") {
+        // The program ignores the signal it is to end by, and blocks it.
+        unsafe {
+            libc::signal(libc::SIGTRAP, libc::SIG_IGN);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTRAP);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+    }
     if case.contains("-told-") {
         what_the_crash_reporter_would_read();
     }
@@ -371,6 +381,9 @@ fn a_guest_fault_ends_the_process_by_its_signal() {
     let (out, store) = run("brk-fsize");
     assert_eq!(out.status.signal(), Some(libc::SIGTRAP), "no file may grow: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
     assert_eq!(reports(&store), vec![], "no report, nor an empty file left behind");
+    // A process that ignores and blocks that signal ends by it all the same, not with an exit status.
+    let (out, _store) = run("brk-signal-held-off");
+    assert_eq!(out.status.signal(), Some(libc::SIGTRAP), "the signal ignored and blocked: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
     // A sandboxed process leaves the store alone, and still ends by its signal.
     let (out, store) = run("brk-sandboxed");
     assert_eq!(out.status.signal(), Some(libc::SIGTRAP), "sandboxed: {}: {}", out.status, String::from_utf8_lossy(&out.stderr));

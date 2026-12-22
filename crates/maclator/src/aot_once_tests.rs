@@ -1855,3 +1855,48 @@ fn a_programs_file_size_limit_is_not_its_builders() {
     }
     assert_eq!(state(), Some(BuildState::Deferred), "and the build was not put off");
 }
+
+/// A record that is neither empty nor one of ours to read (a torn write, or an engine whose records differ) is as none: the
+/// image is built, once, and has a record again.
+#[test]
+fn a_record_that_does_not_parse_is_as_none() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_record_that_does_not_parse_is_as_none", "badrec");
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(r.record(73)).unwrap();
+    f.write_all(b"state=built engine=v28 base=7e0000000000 boot=x attempts=1 time=1 pid=1 blocks=9 sum=0\n").unwrap();
+    drop(f);
+    for i in 0..3 {
+        r.exit(73, i, &[("MACLATOR_AOT_SYNC", "1")]);
+    }
+    assert_eq!((r.count("start"), r.count("end")), (1, 1), "builds after three exits: {:?}", r.builds());
+    assert_eq!(BuildRecord::parse(&std::fs::read(r.record(73)).unwrap()).map(|b| b.state), Some(BuildState::Built), "the record");
+}
+
+/// A store removed while a builder waits for its turn: once the turn comes the builder ends, and makes no store again.
+#[test]
+fn a_store_removed_while_a_builder_waits_stays_removed() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_store_removed_while_a_builder_waits_stays_removed", "nostore");
+    use std::os::unix::io::AsRawFd;
+    let turn = open_store_file(&r.cache().join("aot-builder.lock"), true).unwrap();
+    let mut l = whole_file_lock(libc::F_WRLCK as libc::c_short);
+    assert_eq!(unsafe { libc::fcntl(turn.as_raw_fd(), libc::F_SETLK, &mut l) }, 0, "the test has the turn");
+    r.exit(74, 0, &[]);
+    assert!(r.wait_for("forked", 1, 30), "a builder was forked");
+    let builder = r.pid_of("forked", 0);
+    let queue = r.cache().join("aot-queue-0.lock");
+    let until = Instant::now() + Duration::from_secs(30);
+    while lock_holder(&queue) != builder.to_string() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(lock_holder(&queue), builder.to_string(), "control: the builder waits in the queue");
+    std::fs::remove_dir_all(r.cache()).unwrap();
+    drop(turn);
+    let ended = gone(builder, 30);
+    if !ended {
+        unsafe { libc::kill(builder as i32, libc::SIGKILL) };
+    }
+    assert!(ended, "the builder ran on without a store");
+    assert!(!r.cache().exists(), "the store was made again");
+}
