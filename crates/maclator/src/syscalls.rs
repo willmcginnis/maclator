@@ -3681,26 +3681,33 @@ impl Arena {
         if args[0] as u32 != crate::guestmem::task() {
             return false;
         }
-        let sz = (args[2] + 0x3fff) & !0x3fff;
-        let off = self.next.fetch_add(sz, Ordering::SeqCst);
-        if off + sz > self.size {
-            return false;
-        }
-        let at = self.base + off;
-        let orig_hint = unsafe { *(args[1] as *const u64) };
-        unsafe { *(args[1] as *mut u64) = at };
+        // Taken only when all of it fits: a request larger than what is left goes to the kernel and leaves the rest to others.
+        let Some(sz) = args[2].checked_add(0x3fff).map(|s| s & !0x3fff) else { return false };
+        let take = |next: u64| next.checked_add(sz).filter(|&end| end <= self.size);
+        let Ok(off) = self.next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, take) else { return false };
+        // Made through a word of the engine's own: the guest's is written once the memory is there. If it cannot be, the
+        // kernel is asked as the guest asked, and answers for it.
+        let mut at = self.base + off;
         let mut fixed = *args;
+        fixed[1] = std::ptr::addr_of_mut!(at) as u64;
         fixed[2] = sz; // whole guest pages, as an arm64 kernel gives
         fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
         let r = hostsys::mach(10, &fixed);
         if r.rax == 0 {
-            return true;
+            if crate::guestmem::write_u64(args[1], at) {
+                return true;
+            }
+            self.reserve_again(at, sz);
         }
         if trace {
-            eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}", r.rax);
+            eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}{}", r.rax, if r.rax == 0 { " (the address word cannot be written)" } else { "" });
         }
-        unsafe { *(args[1] as *mut u64) = orig_hint };
         false
+    }
+
+    /// Put the reservation back over a piece that was allocated and is not used. (The piece is not handed out again.)
+    fn reserve_again(&self, at: u64, len: u64) {
+        unsafe { libc::mmap(at as *mut _, len as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0) };
     }
 }
 
@@ -3820,6 +3827,46 @@ mod arena_tests {
         assert!(at >= a.base && at + 0x4000 <= a.base + a.size && at % 0x4000 == 0, "placed at {at:#x}, not on a 16 KiB boundary inside the arena ({:#x}+{:#x})", a.base, a.size);
         assert!(last.0 <= at + 0x3000 && last.2 == 3, "the end of its 16 KiB page is not its own, to read and write: the region there is {:#x}+{:#x} with protection {}", last.0, last.1, last.2);
         assert!(after.0 >= at + 0x4000, "a part of it is left after it was freed: the region at {:#x}+{:#x} with protection {}", after.0, after.1, after.2);
+    }
+
+    /// An allocation whose address word cannot be read or written gets the kernel's own answer, not a fault in the engine,
+    /// and leaves the piece it took without access. The control: the same request with a good word is placed.
+    #[test]
+    fn an_allocation_with_a_bad_address_word_gets_the_kernels_answer() {
+        let me = crate::guestmem::task() as u64;
+        let page = unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+        assert_ne!(page, libc::MAP_FAILED, "mmap");
+        for (what, bad) in [("nothing mapped", 0x1000u64), ("read-only", page as u64)] {
+            let (a, p, len) = test_arena(1 << 20);
+            let asked = [me, bad, 0x4000, 1, 0, 0, 0, 0];
+            assert!(!a.allocate(&asked, false), "{what}: placed");
+            assert_eq!(region(a.base).2, 0, "{what}: the piece it took was left open");
+            let mut cpu = Cpu::new();
+            cpu.x[..4].copy_from_slice(&asked[..4]);
+            mach_trap(&mut cpu, 10);
+            let direct = hostsys::mach(10, &asked).rax;
+            assert!(direct != 0 && cpu.x[0] == direct, "{what}: the trap answered {:#x}, the kernel {direct:#x}", cpu.x[0]);
+            let mut word = 0u64;
+            assert!(a.allocate(&[me, std::ptr::addr_of_mut!(word) as u64, 0x4000, 1, 0, 0, 0, 0], false) && word >= a.base, "{what}: control");
+            unsafe { libc::munmap(p as *mut libc::c_void, len) };
+        }
+        unsafe { libc::munmap(page, 0x4000) };
+    }
+
+    /// A request larger than what the arena has left takes nothing from it: the next one is placed as if it had not come.
+    #[test]
+    fn a_request_the_arena_has_no_room_for_takes_nothing_from_it() {
+        let (a, p, len) = test_arena(1 << 20);
+        let mut word = 0u64;
+        let w = std::ptr::addr_of_mut!(word) as u64;
+        let mut ask = |size: u64| a.allocate(&[crate::guestmem::task() as u64, w, size, 1, 0, 0, 0, 0], false).then(|| word);
+        assert_eq!(ask(0x4000), Some(a.base), "control: placed at the base");
+        for big in [2 << 20, u64::MAX - 0x5000, u64::MAX] {
+            assert_eq!(ask(big), None, "{big:#x} was placed");
+        }
+        assert_eq!(ask(0x4000), Some(a.base + 0x4000), "a request too large used the arena up");
+        assert_eq!(ask((1 << 20) - 0x8000), Some(a.base + 0x8000), "control: exactly what is left fits");
+        unsafe { libc::munmap(p as *mut libc::c_void, len) };
     }
 
     /// The bases the arena has always been tried at come first, in their order, so a host that gave one keeps its arena
