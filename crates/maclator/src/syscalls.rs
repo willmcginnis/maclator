@@ -4057,29 +4057,25 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         cpu.x[0] = 0;
         return;
     }
-    if n == 47 && crate::iokit::intercept(args[0], args[1], (args[2] >> 32) as u32, args[6] as u32) {
+    if let Some(r) = (n == 47).then(|| crate::iokit::intercept(&args)).flatten() {
         if trace {
-            eprintln!("[mach] msg2 answered by iokit shim");
+            eprintln!("[mach] msg2 answered by iokit shim: {r:#x}");
         }
-        cpu.x[0] = 0;
+        cpu.x[0] = r;
         return;
     }
-    // mach_msg2: remember the request id/size before the reply overwrites the header.
-    let req_id = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 20) as *const u32) } } else { 0 };
-    // ...and the port it was sent to (for task_threads, the task its thread ports belong to).
-    let req_port = if n == 47 && args[0] != 0 { unsafe { *((args[0] + 8) as *const u32) } } else { 0 };
-    // A VM request to this task sent as a message (not vector mode: then x0 is not the message), its id and port read
-    // from the registers, as the kernel reads them: what it would change, read before the reply overwrites it
-    // (message_bytes).
     const MACH_SEND_MSG: u64 = 1;
     const MACH_RCV_MSG: u64 = 2;
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
+    // mach_msg2 of one message (not vector mode: then x0 is not the message). Its header is in the registers, where the
+    // kernel reads it; what is at x0 is read fault-safely, as a bad address there is the kernel's to refuse.
+    let one_message = n == 47 && args[0] != 0 && args[1] & MACH64_MSG_VECTOR == 0;
     let msg_id = (args[4] >> 32) as u32;
-    let vm_msg = if n == 47
+    // A VM request to this task sent as a message: what it would change, read before the reply overwrites it
+    // (message_bytes).
+    let vm_msg = if one_message
         && matches!(msg_id, 4802 | 4811 | 4813 | 4821)
-        && args[0] != 0
         && args[1] & MACH_SEND_MSG != 0
-        && args[1] & MACH64_MSG_VECTOR == 0
         && args[3] as u32 == crate::guestmem::task()
     {
         match message_bytes(args[0], ((args[2] >> 32) as usize).min(100)) {
@@ -4090,25 +4086,21 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     } else {
         None
     };
-    if trace && n == 47 && args[0] != 0 {
-        unsafe {
-            let h = args[0] as *const u32;
-            let size = (*h.add(1)).min(512) as usize;
-            let body = std::slice::from_raw_parts(args[0] as *const u8, size);
-            let mut strs = String::new();
-            let mut cur = String::new();
-            for &b in body {
-                if (0x20..0x7f).contains(&b) {
-                    cur.push(b as char);
-                } else {
-                    if cur.len() >= 4 {
-                        strs.push_str(&format!(" \"{cur}\""));
-                    }
-                    cur.clear();
+    if trace && one_message {
+        let size = (args[2] >> 32) as u32;
+        let mut strs = String::new();
+        let mut cur = String::new();
+        for b in message_bytes(args[0], size.min(512) as usize).unwrap_or_default() {
+            if (0x20..0x7f).contains(&b) {
+                cur.push(b as char);
+            } else {
+                if cur.len() >= 4 {
+                    strs.push_str(&format!(" \"{cur}\""));
                 }
+                cur.clear();
             }
-            eprintln!("[mach] msg2> bits={:#x} size={} rport={:#x} lport={:#x} id={} opt={:#x}{}", *h, *h.add(1), *h.add(2), *h.add(3), *h.add(5), args[1], strs);
         }
+        eprintln!("[mach] msg2> bits={:#x} size={size} rport={:#x} lport={:#x} id={msg_id} opt={:#x}{strs}", args[2] as u32, args[3] as u32, args[3] >> 32, args[1]);
     }
     let r = hostsys::mach(n, &args);
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
@@ -4151,25 +4143,26 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
             _ => {}
         }
     }
-    if n == 47 && args[0] != 0 {
-        let reply_id = unsafe { *((args[0] + 20) as *const u32) };
-        let retcode = unsafe { *((args[0] + 32) as *const u32) };
+    let mut head = [0u8; 36];
+    if one_message && (trace || matches!(msg_id, 3402 | 8000)) && crate::guestmem::read_or_directly(args[0], &mut head) {
+        let word = |o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
+        let (reply_id, retcode) = (word(20), word(32));
         if trace {
-            eprintln!("[mach] msg2 id={req_id} reply_id={reply_id} retcode={retcode:#x}");
-            if (2800..3000).contains(&req_id) {
-                let w: Vec<String> = (0..16).map(|i| format!("{:08x}", unsafe { *((args[0] + i * 4) as *const u32) })).collect();
+            eprintln!("[mach] msg2 id={msg_id} reply_id={reply_id} retcode={retcode:#x}");
+            if (2800..3000).contains(&msg_id) {
+                let w: Vec<String> = message_bytes(args[0], 64).unwrap_or_default().chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
                 eprintln!("[mach] reply words: {}", w.join(" "));
             }
         }
         // task_restartable_ranges_register: the Intel host kernel does not support it, and
         // libobjc treats failure as fatal. Restartable ranges only matter for arm64 threads
         // we already run in the interpreter/JIT, so pretend it worked.
-        if req_id == 8000 && reply_id == req_id + 100 && retcode == 46 {
-            unsafe { *((args[0] + 32) as *mut u32) = 0 };
+        if msg_id == 8000 && reply_id == msg_id + 100 && retcode == 46 {
+            crate::guestmem::write(args[0] + 32, &0u32.to_le_bytes());
         }
         // task_threads: which task each returned thread port is of, for thread_get_state (tstate.rs).
-        if req_id == 3402 && reply_id == req_id + 100 && r.rax == 0 {
-            unsafe { crate::tstate::note_task_threads(req_port, args[0]) };
+        if msg_id == 3402 && reply_id == msg_id + 100 && r.rax == 0 {
+            unsafe { crate::tstate::note_task_threads(args[3] as u32, args[0]) };
         }
     }
     if trace {
@@ -5753,6 +5746,44 @@ mod tests {
                 assert_eq!(sig[0], 0x4000, "{cmd}: the signed extent, with the upper half set");
             }
         }
+    }
+
+    #[test]
+    fn a_message_at_a_bad_address_gets_the_kernels_answer() {
+        // A send and receive whose buffer cannot be read (nothing mapped, no access) or whose reply cannot be written: natively
+        // an error, and the program goes on. In a child: before, each was a fault in the engine. For each request the engine
+        // itself looks at, and for one it does not.
+        extern "C" {
+            fn mig_get_reply_port() -> u32;
+        }
+        let code = crate::sandboxcheck::tests::in_child(|| {
+            let task = crate::guestmem::task() as u64;
+            let reply = unsafe { mig_get_reply_port() } as u64;
+            let page = |prot| unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, prot, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) } as u64;
+            let send = |at: u64, id: u64, size: u64| {
+                let mut cpu = Cpu::new();
+                // MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL; COPY_SEND, MAKE_SEND_ONCE
+                cpu.x[..8].copy_from_slice(&[at, 3 | 1 << 33, 19 | 21 << 8 | size << 32, task | reply << 32, id << 32, reply << 32, 512, 0]);
+                mach_trap(&mut cpu, 47);
+                cpu.x[0]
+            };
+            for (k, id) in [2880u64, 3402, 3603, 4813, 8000, 3405].into_iter().enumerate() {
+                for bad in [0x1000, page(libc::PROT_NONE)] {
+                    if send(bad, id, 40) != 0x1000_0002 {
+                        return 10 + k as i32; // MACH_SEND_INVALID_DATA
+                    }
+                }
+            }
+            // thread_suspend, which the engine answers itself: the reply cannot be written over a read-only message.
+            let read_only = page(libc::PROT_READ);
+            let good = page(libc::PROT_READ | libc::PROT_WRITE);
+            match (send(read_only, 3605, 24), send(good, 3605, 24), unsafe { *((good + 20) as *const u32) }) {
+                (0x1000_4008, 0, 3705) => 0,
+                (0x1000_4008, ..) => 4,
+                _ => 3,
+            }
+        });
+        assert_eq!(code, 0, "10 and up: the request in that place was not MACH_SEND_INVALID_DATA; 3: the reply was not MACH_RCV_INVALID_DATA; 4 control: a good buffer got no reply; 1000 and up: ended by that signal");
     }
 
     #[test]

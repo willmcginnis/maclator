@@ -230,6 +230,19 @@ pub fn write(addr: u64, data: &[u8]) -> bool {
     finish_write(kr, addr, data)
 }
 
+/// `read`, but where the read is refused for a reason that says nothing about the address (Unread::Refused), directly: for
+/// what the guest has just handed the kernel, which would read it. False only for a bad address.
+pub(crate) fn read_or_directly(addr: u64, buf: &mut [u8]) -> bool {
+    match read_or_why(addr, buf) {
+        Ok(()) => true,
+        Err(Unread::BadAddress) => false,
+        Err(Unread::Refused) => {
+            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), buf.len()) };
+            true
+        }
+    }
+}
+
 pub fn read_u64(addr: u64) -> Option<u64> {
     let mut b = [0u8; 8];
     read(addr, &mut b).then(|| u64::from_le_bytes(b))

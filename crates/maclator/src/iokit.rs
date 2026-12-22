@@ -85,45 +85,53 @@ unsafe fn write_service_reply(msg: *mut u32, req_id: u32, reply_port: u32, port:
     *msg.add(9) = 0x11 << 16; // disposition MOVE_SEND, type PORT
 }
 
-/// Called for `mach_msg2` before it reaches the host. Returns true when the
-/// message was answered here. `send_size`: the message's size as the trap is given it (the high
-/// half of its third argument; the kernel's own source for it, not the header word in memory).
-/// `rcv_size`: the receive buffer's size (the low half of the trap's seventh argument).
-pub fn intercept(msg_addr: u64, options: u64, send_size: u32, rcv_size: u32) -> bool {
-    if msg_addr == 0 || options & 1 == 0 || options & 2 == 0 {
-        return false; // only combined send+receive RPCs
+const MACH_RCV_INVALID_DATA: u64 = 0x1000_4008;
+
+/// Called for `mach_msg2` before it reaches the host, with the trap's arguments: the trap's answer when the message was
+/// answered here (its reply written over it), None when it goes to the kernel. The header is taken from the registers, as
+/// the kernel takes it, and the message is read and written fault-safely: one that cannot be read goes to the kernel, which
+/// refuses it, and a reply that cannot be written is the kernel's MACH_RCV_INVALID_DATA.
+pub fn intercept(args: &[u64; 8]) -> Option<u64> {
+    const SEND_AND_RECEIVE: u64 = 3;
+    const VECTOR: u64 = 1 << 32; // MACH64_MSG_VECTOR: x0 is then no message
+    let (at, options) = (args[0], args[1]);
+    if at == 0 || options & SEND_AND_RECEIVE != SEND_AND_RECEIVE || options & VECTOR != 0 {
+        return None; // only combined send+receive RPCs
     }
-    unsafe {
-        let m = msg_addr as *mut u32;
-        let size = (*m.add(1)) as usize;
-        let rport = *m.add(2);
-        let id = *m.add(5);
-        let lport = *m.add(3);
-        let kind = kind_of(rport);
-        if kind == Some(Kind::Service) || matches!(kind, Some(Kind::Iterator { .. }) if id != ID_ITERATOR_NEXT) {
-            write_error_reply(m, id, lport, K_IO_RETURN_UNSUPPORTED);
-            return true;
-        }
-        if let Some(Kind::Iterator { delivered }) = kind {
-            if delivered {
-                write_error_reply(m, id, lport, K_IO_RETURN_NO_DEVICE);
-            } else if let Some(svc) = new_fake_port(Kind::Service) {
+    let (send_size, id) = ((args[2] >> 32) as u32, (args[4] >> 32) as u32);
+    let (rport, lport) = (args[3] as u32, (args[3] >> 32) as u32);
+    let mut m = [0u32; REPLY_WORDS];
+    let reply = |m: &[u32], len: u32| {
+        let bytes: Vec<u8> = m.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+        Some(if crate::guestmem::write(at, &bytes) { 0 } else { MACH_RCV_INVALID_DATA })
+    };
+    let error = |m: &mut [u32], kr: u32| {
+        unsafe { write_error_reply(m.as_mut_ptr(), id, lport, kr) };
+        reply(m, 36)
+    };
+    let service = |m: &mut [u32], port: u32| {
+        unsafe { write_service_reply(m.as_mut_ptr(), id, lport, port) };
+        reply(m, 40)
+    };
+    let kind = kind_of(rport);
+    if kind == Some(Kind::Service) || matches!(kind, Some(Kind::Iterator { .. }) if id != ID_ITERATOR_NEXT) {
+        return error(&mut m, K_IO_RETURN_UNSUPPORTED);
+    }
+    if let Some(Kind::Iterator { delivered }) = kind {
+        if !delivered {
+            if let Some(svc) = new_fake_port(Kind::Service) {
                 FAKE_PORTS.lock().unwrap().as_mut().unwrap().insert(rport, Kind::Iterator { delivered: true });
-                write_service_reply(m, id, lport, svc);
-            } else {
-                write_error_reply(m, id, lport, K_IO_RETURN_NO_DEVICE);
+                return service(&mut m, svc);
             }
-            return true;
         }
-        if (id == ID_GET_MATCHING_SERVICE || id == ID_ADD_NOTIFICATION) && size <= 4096 {
-            let body = std::slice::from_raw_parts(msg_addr as *const u8, size);
-            let text = String::from_utf8_lossy(body);
-            if FAKE_CLASSES.iter().any(|c| text.contains(c)) {
-                let k = if id == ID_ADD_NOTIFICATION { Kind::Iterator { delivered: false } } else { Kind::Service };
-                if let Some(p) = new_fake_port(k) {
-                    write_service_reply(m, id, lport, p);
-                    return true;
-                }
+        return error(&mut m, K_IO_RETURN_NO_DEVICE);
+    }
+    if (id == ID_GET_MATCHING_SERVICE || id == ID_ADD_NOTIFICATION) && send_size <= 4096 {
+        let mut body = vec![0u8; send_size as usize];
+        if crate::guestmem::read_or_directly(at, &mut body) && FAKE_CLASSES.iter().any(|c| String::from_utf8_lossy(&body).contains(c)) {
+            let k = if id == ID_ADD_NOTIFICATION { Kind::Iterator { delivered: false } } else { Kind::Service };
+            if let Some(p) = new_fake_port(k) {
+                return service(&mut m, p);
             }
         }
     }
@@ -132,23 +140,23 @@ pub fn intercept(msg_addr: u64, options: u64, send_size: u32, rcv_size: u32) -> 
     // host register state is meaningless to the guest: make suspend/resume no-ops, and answer
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
     // of another engine process, in a system call), a failure otherwise.
-    if msg_addr != 0 && options & 3 == 3 {
-        let m = msg_addr as *mut u32;
-        unsafe {
-            let id = *m.add(5);
-            let lport = *m.add(3);
-            match id {
-                3605 | 3606 => {
-                    write_error_reply(m, id, lport, KERN_SUCCESS);
-                    return true;
-                }
-                3603 => {
-                    crate::tstate::answer_get_state(m, send_size, rcv_size);
-                    return true;
-                }
-                _ => {}
+    match id {
+        3605 | 3606 => error(&mut m, KERN_SUCCESS),
+        3603 => {
+            let mut b = [0u8; 40];
+            if !crate::guestmem::read_or_directly(at, &mut b[..(send_size as usize).min(40)]) {
+                return None;
             }
+            for (w, c) in m.iter_mut().zip(b.chunks_exact(4)) {
+                *w = u32::from_le_bytes(c.try_into().unwrap());
+            }
+            (m[2], m[3]) = (rport, lport);
+            let len = unsafe { crate::tstate::answer_get_state(m.as_mut_ptr(), send_size, args[6] as u32) };
+            reply(&m, len)
         }
+        _ => None,
     }
-    false
 }
+
+/// The longest reply written here, in words: thread_get_state's with its trailer (tstate.rs).
+const REPLY_WORDS: usize = 80;

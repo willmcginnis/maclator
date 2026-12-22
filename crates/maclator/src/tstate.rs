@@ -559,13 +559,14 @@ const TRAILER_BYTES: u32 = 8;
 /// `m` is a message with msgh_id 3603 of `send_size` bytes (at least a 24-byte header) in a buffer of at least
 /// `rcv_size` bytes (MIG sizes it for THREAD_STATE_MAX words). `send_size` is the trap's, not the header's msgh_size
 /// word, which a sender need not write.
-pub(crate) unsafe fn answer(m: *mut u32, send_size: u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) {
+///
+/// Returns how many bytes it wrote.
+pub(crate) unsafe fn answer(m: *mut u32, send_size: u32, rcv_size: u32, state: impl FnOnce(u32) -> Option<Regs>) -> u32 {
     let thread = *m.add(2);
     let reply_port = *m.add(3);
     // A request shorter than thread_get_state's 40 bytes has no flavor and count to read: the old answer.
     if send_size < 40 {
-        write_error(m, rcv_size, reply_port, KERN_FAILURE);
-        return;
+        return write_error(m, rcv_size, reply_port, KERN_FAILURE);
     }
     let flavor = *m.add(8);
     let count = *m.add(9);
@@ -577,20 +578,22 @@ pub(crate) unsafe fn answer(m: *mut u32, send_size: u32, rcv_size: u32, state: i
         KERN_FAILURE
     } else if let Some(r) = state(thread) {
         write_reply(m, reply_port, &r);
-        return;
+        return REPLY_BYTES + TRAILER_BYTES;
     } else {
         KERN_FAILURE
     };
-    write_error(m, rcv_size, reply_port, kr);
+    write_error(m, rcv_size, reply_port, kr)
 }
 
-/// mig_reply_error_t (36 bytes), as before, and the null trailer after it when the receive buffer holds it.
-unsafe fn write_error(m: *mut u32, rcv_size: u32, reply_port: u32, kr: u32) {
+/// mig_reply_error_t (36 bytes), as before, and the null trailer after it when the receive buffer holds it. Its length.
+unsafe fn write_error(m: *mut u32, rcv_size: u32, reply_port: u32, kr: u32) -> u32 {
     crate::iokit::write_error_reply(m, ID_THREAD_GET_STATE, reply_port, kr);
     if rcv_size >= 36 + TRAILER_BYTES {
         *m.add(9) = 0;
         *m.add(10) = TRAILER_BYTES;
+        return 36 + TRAILER_BYTES;
     }
+    36
 }
 
 unsafe fn write_reply(m: *mut u32, reply_port: u32, r: &Regs) {
@@ -619,8 +622,8 @@ unsafe fn write_reply(m: *mut u32, reply_port: u32, r: &Regs) {
 ///
 /// # Safety
 /// As `answer`.
-pub(crate) unsafe fn answer_get_state(m: *mut u32, send_size: u32, rcv_size: u32) {
-    answer(m, send_size, rcv_size, state_of);
+pub(crate) unsafe fn answer_get_state(m: *mut u32, send_size: u32, rcv_size: u32) -> u32 {
+    answer(m, send_size, rcv_size, state_of)
 }
 
 #[cfg(test)]
