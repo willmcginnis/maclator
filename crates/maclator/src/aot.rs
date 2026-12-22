@@ -55,6 +55,9 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static SAVED: AtomicBool = AtomicBool::new(false);
 /// How many images and blocks the last save that wrote them all had (`save_profile`), u64::MAX before the first.
 static SAVED_COUNTS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How many blocks there were when a save last tried, whether or not it could write, u64::MAX before the first: a program
+/// that forks and cannot write its store must not try again at every fork (`forked`).
+static TRIED_BLOCKS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// An execve came back: it failed, and the process runs on, so what it runs from here belongs in its profile at its
 /// next save (the save before the exec spent the process's one save).
@@ -66,7 +69,7 @@ pub fn exec_failed() {
 /// A guest's fork came back, in the parent and in the child: both run on, so what each runs from here belongs in the
 /// profile at its next save too, which the save before the fork had spent. A program that forks may do so thousands of
 /// times (a shell), and a save reads every image's profile, so such a save is made only when at least AFTER_FORK_MIN blocks
-/// came since the last one: fewer are translated again in less time than the save takes.
+/// came since the last one tried: fewer are translated again in less time than the save takes.
 pub fn forked() {
     AFTER_FORK.store(true, Ordering::SeqCst);
     SAVED.store(false, Ordering::SeqCst);
@@ -1017,13 +1020,14 @@ fn save(goes_on: bool) {
     let n_imgs = IMAGES.lock().unwrap().len() as u64;
     let n_blocks = SEEN.lock().unwrap().iter().map(|s| s.len() as u64).sum::<u64>();
     let counts = (n_imgs << 40) | n_blocks.min((1 << 40) - 1);
-    let last = SAVED_COUNTS.load(Ordering::SeqCst);
-    if last == counts {
+    if SAVED_COUNTS.load(Ordering::SeqCst) == counts {
         return;
     }
-    if last != u64::MAX && AFTER_FORK.load(Ordering::SeqCst) && n_blocks < (last & ((1 << 40) - 1)) + AFTER_FORK_MIN {
+    let tried = TRIED_BLOCKS.load(Ordering::SeqCst);
+    if tried != u64::MAX && AFTER_FORK.load(Ordering::SeqCst) && n_blocks < tried + AFTER_FORK_MIN {
         return;
     }
+    TRIED_BLOCKS.store(n_blocks, Ordering::SeqCst);
     let imgs = IMAGES.lock().unwrap().clone();
     let seen = SEEN.lock().unwrap().clone();
     // The store's files are open from here to the fork, in the table the guest shares: the guest's close and dup2 on a

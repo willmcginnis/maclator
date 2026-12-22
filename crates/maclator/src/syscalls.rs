@@ -5749,7 +5749,8 @@ mod tests {
     #[test]
     fn a_code_signing_fcntl_is_known_by_the_low_half_of_its_command() {
         // fcntl's command is an int: what a program left in the upper half of the register is not part of it. The host
-        // refuses these commands for a file with no signature (the control), so an accepted one was answered here.
+        // refuses these commands for a file with no signature (the control), so an accepted one was answered here. (But for 98,
+        // F_CHECK_LV, which it accepts for a process that needs no library validation.)
         let f = std::fs::File::open("/dev/null").unwrap();
         use std::os::unix::io::AsRawFd;
         let mut sig = [0u64, 0x4000, 0x100];
@@ -5760,7 +5761,7 @@ mod tests {
         };
         let at = sig.as_mut_ptr() as u64;
         for cmd in [59u64, 61, 97, 98, 103] {
-            assert!(hostsys::unix(92, &[f.as_raw_fd() as u64, cmd, at, 0, 0, 0, 0, 0]).carry, "control: the host accepted {cmd}");
+            assert!(cmd == 98 || hostsys::unix(92, &[f.as_raw_fd() as u64, cmd, at, 0, 0, 0, 0, 0]).carry, "control: the host accepted {cmd}");
             sig[0] = 0;
             assert!(call(cmd, at), "control: {cmd}");
             sig[0] = 0;

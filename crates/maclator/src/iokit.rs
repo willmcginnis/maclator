@@ -143,7 +143,7 @@ pub fn intercept(args: &[u64; 8]) -> Option<u64> {
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
     // of another engine process, in a system call), a failure otherwise.
     match id {
-        3605 | 3606 if crate::tstate::of_another_process(rport) => None,
+        3605 | 3606 if crate::tstate::to_the_kernel(id == 3605, rport) => None,
         3605 | 3606 => error(&mut m, KERN_SUCCESS),
         3603 => {
             let mut b = [0u8; 40];

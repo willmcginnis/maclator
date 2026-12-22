@@ -1141,7 +1141,7 @@ int main(int argc, char **argv) {
         // program of that name: the re-launched translator (this test binary) must take the first.
         let f = fx("bare-name");
         std::fs::create_dir_all(f.dir.join("sub")).unwrap();
-        let decoy = file(&f, "sub/arm64-child", b"another program");
+        let decoy = file(&f, "sub/arm64-child", &std::fs::read(&f.child).unwrap());
         let mark = report(&f, "resolved.txt");
         let env = [format!("PATH={}:/usr/bin", f.dir.join("sub").display()), format!("MCL_SPAWN_RESOLVED={}", mark.display())];
         let run = |path: &str| {

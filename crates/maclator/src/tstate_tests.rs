@@ -466,7 +466,11 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     assert!(!of_another_than(0, this, port), "a thread of this process (by its task's pid)");
     assert!(!of_another_than(TABLE_AT, this + 1, port), "a thread of this process (in its own table)");
     assert!(!of_another_than(0, this + 1, 0x7777_0003), "a name never given");
-    assert!(!of_another_process(port));
+    assert!(!of_another_process(port) && !to_the_kernel(true, port) && !to_the_kernel(false, port));
+    // A resume goes where its suspend went, once for each, though whose thread it is can no longer be told.
+    let mut st = Inspect::default();
+    assert!(counted(&mut st, true, 0x1603, true) && counted(&mut st, true, 0x1603, true), "two suspends");
+    assert_eq!([(); 3].map(|()| counted(&mut st, false, 0x1603, false)), [true, true, false], "and three resumes");
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");

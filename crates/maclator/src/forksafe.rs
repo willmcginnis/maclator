@@ -250,6 +250,7 @@ mod tests {
         ("aot", "maclator/src/aot.rs", include_str!("aot.rs")),
         ("aot::map_tests", "maclator/src/aot_map_tests.rs", include_str!("aot_map_tests.rs")),
         ("aot::once_tests", "maclator/src/aot_once_tests.rs", include_str!("aot_once_tests.rs")),
+        ("aot::save_tests", "maclator/src/aot_save_tests.rs", include_str!("aot_save_tests.rs")),
         ("apple_strings", "maclator/src/apple_strings.rs", include_str!("apple_strings.rs")),
         ("appsandbox", "maclator/src/appsandbox.rs", include_str!("appsandbox.rs")),
         ("bundle", "maclator/src/bundle.rs", include_str!("bundle.rs")),

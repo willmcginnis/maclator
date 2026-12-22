@@ -428,6 +428,8 @@ pub(crate) fn read_state(mem: &dyn Mem, base: u64, i: usize, tid: u64) -> Option
 pub(crate) struct Inspect {
     /// thread port name -> the task port name task_threads returned it for.
     tasks: HashMap<u32, u32>,
+    /// thread port name -> how many of its suspends went to the kernel and wait for their resume (`to_the_kernel`).
+    stopped: HashMap<u32, u32>,
     /// (task port name, host thread id) -> slot, a hint checked on every read.
     slots: HashMap<(u32, u64), usize>,
 }
@@ -544,6 +546,30 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
         st.slots.insert((task, tid), i);
     }
     read_state(&mem, TABLE_AT, i, tid)
+}
+
+/// Whether a thread_suspend (`suspend`) or thread_resume of `thread` is the kernel's to answer: a suspend is, for a thread of
+/// another process; a resume is, for a thread whose suspend was, even if the program has given up the task's name since.
+pub(crate) fn to_the_kernel(suspend: bool, thread: u32) -> bool {
+    let another = of_another_process(thread);
+    counted(TASKS.lock().unwrap().get_or_insert_with(Inspect::default), suspend, thread, another)
+}
+
+fn counted(st: &mut Inspect, suspend: bool, thread: u32, another: bool) -> bool {
+    if suspend {
+        if another {
+            *st.stopped.entry(thread).or_insert(0) += 1;
+        }
+        return another;
+    }
+    match st.stopped.get_mut(&thread) {
+        Some(n) if *n > 1 => *n -= 1,
+        Some(_) => {
+            st.stopped.remove(&thread);
+        }
+        None => return another,
+    }
+    true
 }
 
 /// Whether the thread named `thread` is one of another process's: task_threads gave its name for a task that is not this

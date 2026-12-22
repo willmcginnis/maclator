@@ -405,6 +405,8 @@ fn exit_in_child() {
             std::thread::sleep(SAVE_WAIT + Duration::from_secs(1));
             let _ = std::fs::write(&release, "");
         });
+        // The fork above let this process save again: spent here, so the save that waits is the exit's, not this execve's.
+        SAVED.store(true, Ordering::SeqCst);
         execve();
         note_translated(start + 4);
         let mut cpu = maclator_core::cpu::Cpu::new();

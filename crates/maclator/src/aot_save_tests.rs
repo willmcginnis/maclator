@@ -112,6 +112,15 @@ fn both_sides_of_a_fork_save_what_they_run_after_it() {
         ran(5000..5000 + many);
         save_profile();
         assert_eq!(saved(), 1 + 2 * many, "the parent's blocks since its fork are saved at its end, beside the child's");
+        // A store that cannot be written: one save tries, and the forks after it, with little new, do not try again.
+        std::fs::remove_file(&profile).unwrap();
+        std::fs::create_dir(&profile).unwrap();
+        exec_failed();
+        ran(8000..8000 + many);
+        save_profile();
+        assert!(profile.is_dir(), "control: the write failed");
+        std::fs::remove_dir(&profile).unwrap();
+        assert_eq!(fork(8000 + many..8002 + many), 0, "a fork after a failed save tried again with nothing much new");
     });
 }
 
