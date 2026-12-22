@@ -1365,15 +1365,23 @@ fn passing_the_turn(r: &Run) -> Vec<std::process::Child> {
 #[test]
 fn a_waiting_builder_does_not_give_up_while_the_turn_passes_on() {
     child_or!();
+    // Between two holders the lock is free for a moment, and a builder that asks for it just then has its turn early. Such a
+    // run says nothing of the wait: it is made again.
+    assert!((0..6).any(|_| waits_past_its_patience_with_one_builder()), "the builder's turn came early six times running");
+}
+
+/// Whether the builder had to wait longer than it does for one other builder; it must build in any case.
+fn waits_past_its_patience_with_one_builder() -> bool {
     let r = Run::new("aot::once_tests::a_waiting_builder_does_not_give_up_while_the_turn_passes_on", "turns");
     let others = passing_the_turn(&r);
     r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000")]);
     assert!(r.wait_for("end", 1, 60), "the image was not built once the turn was free: {:?} {:?}", r.builds(), std::fs::read_to_string(r.record(27)));
     let at = |what: &str| r.builds().iter().find(|b| b.0 == what).map(|b| b.3).unwrap();
-    assert!(at("start") - at("forked") > 5_000_000_000, "control: it waited longer than it does for one builder: {:?}", r.builds());
+    let waited = at("start").saturating_sub(at("forked"));
     for mut c in others {
         assert!(c.wait().unwrap().success());
     }
+    waited > 5_000_000_000
 }
 
 /// A builder that waited for its turn builds from the profile as it is then: what other runs added while it waited is in the
@@ -1417,7 +1425,7 @@ fn gives_up_unless_its_turn_comes() -> bool {
     assert!(gone(r.pid_of("forked", 0), 30), "the builder did not give up");
     let builds = r.builds();
     let at = |what: &str| builds.iter().find(|b| b.0 == what).map(|b| b.3);
-    let its_turn = at("start").map(|t| Duration::from_nanos((t - at("forked").unwrap()) as u64));
+    let its_turn = at("start").map(|t| Duration::from_nanos(t.saturating_sub(at("forked").unwrap()) as u64));
     if let Some(waited) = its_turn {
         assert!(waited < Duration::from_secs(8), "it still waited after {waited:?}: {builds:?}");
     } else {
