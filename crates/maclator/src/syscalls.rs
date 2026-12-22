@@ -259,7 +259,8 @@ fn guest_descriptor_call(fds: &[i32]) -> Option<crate::forksync::FReadGuard<'sta
 /// _posix_spawn_file_actions, which libSystem passes as it built it (XNU bsd/sys/spawn_internal.h): two ints (allocated,
 /// count), then `count` actions of 1,040 bytes, each with its type at 0, its number at 4 and a dup2's new number at 8
 /// (measured on macOS 27.0.1, for arm64e, arm64 and x86_64 alike). The argument descriptor at `adesc` names it: its size at
-/// 16 and its address at 24, after attr_size and attrp (spawn::binary_preference). None where the list cannot be read or is
+/// 16 and its address at 24, after attr_size and attrp (spawn::binary_preference). An action of a type not known here ends
+/// the walk: the numbers read before it are given. None where the list cannot be read or is
 /// not of that shape (the kernel then refuses the spawn: its size must be that of its count), or has more than
 /// MAX_ACTIONS (65,536) actions (not walked; the kernel bounds a list by the descriptor soft limit, RLIMIT_NOFILE, which
 /// can be higher).
@@ -321,7 +322,8 @@ fn spawn_sources(adesc: u64) -> Option<Vec<i32>> {
             }
             FILEPORT_DUP2 => made.push(to),
             CHDIR => {}
-            _ => return None,
+            // A type not known here: what follows it cannot be told, but what the actions before it read still holds.
+            _ => return Some(sources),
         }
     }
     Some(sources)
@@ -2682,9 +2684,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // fork or load. One whose actions read no number (it has none, or each number it reads an earlier action made)
             // does not ask for the lock at all, so it does not wait while the engine has a store file open. Nor does one
             // whose list the engine cannot read or walk: where a policy refuses the engine's read, holding the lock across
-            // an action that blocks would hang a program that natively runs; a list of another shape the kernel refuses,
-            // and one with an action type not known here it fails (EINVAL) after the actions before it, so its child never
-            // runs (its error can differ from the native one only where an earlier action reads a free number). A list of
+            // an action that blocks would hang a program that natively runs; a list of another shape the kernel refuses.
+            // One with an action type not known here is walked up to it. A list of
             // more than MAX_ACTIONS actions, which the kernel takes where the descriptor soft limit allows, is not walked
             // and holds nothing either.
             let _fds = if n == SYS_POSIX_SPAWN {
@@ -3583,6 +3584,17 @@ mod spawn_sources_tests {
         assert_eq!(sources(&[A::Dup2(45, 46), A::Dup2(46, 1), A::Inherit(46)], None), Some(vec![45]), "a number an earlier dup2 made");
         assert_eq!(sources(&[A::Dup2(1, 47), A::Close(47)], None), Some(vec![1]), "a dup2's target is not read");
         assert_eq!(sources(&[A::Dup2(40, 1)], Some(8 + 1032)), None, "a list whose size is not its count's");
+        // An action of a type not known here (as a later macOS may add) ends the walk, and what was read before it is kept.
+        let mut list = vec![0u8; 8 + 3 * 1040];
+        list[4..8].copy_from_slice(&3i32.to_le_bytes());
+        for (i, (kind, fd, to)) in [(2i32, 40i32, 1i32), (77, 41, 0), (2, 42, 1)].into_iter().enumerate() {
+            for (k, v) in [kind, fd, to].into_iter().enumerate() {
+                list[8 + i * 1040 + k * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut adesc = [0u64; 32];
+        (adesc[2], adesc[3]) = (list.len() as u64, list.as_ptr() as u64);
+        assert_eq!(spawn_sources(adesc.as_ptr() as u64), Some(vec![40]), "an action of an unknown type");
     }
 }
 
