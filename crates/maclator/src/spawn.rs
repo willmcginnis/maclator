@@ -314,6 +314,17 @@ fn binary_preference(adesc: u64) -> Option<bool> {
     Some(prefs.iter().any(|&b| b != 0))
 }
 
+/// Whether posix_spawn's argument descriptor at `adesc` asks for the program in this process (POSIX_SPAWN_SETEXEC, in
+/// psa_flags, the attribute block's first two bytes): an execve by another name. False where it cannot be read.
+pub(crate) fn sets_exec(adesc: u64) -> bool {
+    const POSIX_SPAWN_SETEXEC: u16 = 0x40;
+    if adesc == 0 {
+        return false;
+    }
+    let mut flags = [0u8; 2];
+    matches!(crate::guestmem::read_u64(adesc + 8), Some(at) if at != 0 && crate::guestmem::read(at, &mut flags)) && u16::from_le_bytes(flags) & POSIX_SPAWN_SETEXEC != 0
+}
+
 /// LC_MAIN's stacksize in a Mach-O's header and load commands (0 if it has none).
 fn main_stack_size(h: &[u8]) -> u64 {
     let rd32 = |o: usize| h.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));

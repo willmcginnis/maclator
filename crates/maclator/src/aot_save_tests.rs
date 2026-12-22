@@ -114,3 +114,36 @@ fn both_sides_of_a_fork_save_what_they_run_after_it() {
         assert_eq!(saved(), 1 + 2 * many, "the parent's blocks since its fork are saved at its end, beside the child's");
     });
 }
+
+#[test]
+fn a_spawn_that_replaces_the_process_saves_first() {
+    in_a_process_of_its_own("aot::save_tests::a_spawn_that_replaces_the_process_saves_first", |store| {
+        let profile = image(store);
+        ran(0..3);
+        let spawn = |flags: libc::c_short| {
+            let missing = std::ffi::CString::new(store.join("no-such-program").to_str().unwrap()).unwrap();
+            let (argv, envp) = ([missing.as_ptr() as u64, 0], [0u64]);
+            let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(libc::posix_spawnattr_init(&mut attr), 0);
+                assert_eq!(libc::posix_spawnattr_setflags(&mut attr, flags), 0);
+            }
+            let mut adesc = [0u64; 32];
+            (adesc[0], adesc[1]) = (256, attr as u64);
+            let mut cpu = maclator_core::cpu::Cpu::new();
+            cpu.x[16] = 244; // SYS_POSIX_SPAWN
+            (cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4]) = (missing.as_ptr() as u64, adesc.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
+            crate::syscalls::handle_svc(&mut cpu);
+            unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+            assert!(cpu.cf != 0, "the spawn failed");
+        };
+        spawn(0);
+        assert!(!profile.exists(), "control: a spawn that starts a child saves nothing");
+        spawn(0x40); // POSIX_SPAWN_SETEXEC
+        assert_eq!(read_profile(&profile).len(), 3, "a spawn that sets exec saved nothing before it");
+        // It failed, so the program runs on and saves again.
+        ran(3..5);
+        save_profile();
+        assert_eq!(read_profile(&profile).len(), 5, "the program ran on and saved nothing more");
+    });
+}

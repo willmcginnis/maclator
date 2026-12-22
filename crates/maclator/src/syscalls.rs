@@ -2659,7 +2659,9 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
         SYS_EXECVE | SYS_POSIX_SPAWN => {
             // Nothing more once this process is ending for a crash (engine::park_if_crashing).
             crate::engine::park_if_crashing();
-            if n == SYS_EXECVE {
+            // A spawn that sets exec replaces this process too, so what it ran is saved now as well.
+            let replaces = n == SYS_EXECVE || crate::spawn::sets_exec(args[2]);
+            if replaces {
                 crate::engine::flush_profile_and_go_on();
             }
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
@@ -2687,8 +2689,8 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 None
             };
             let r = crate::spawn::exec_like(n, &args);
-            if n == SYS_EXECVE {
-                // An execve that comes back failed, and the program runs on.
+            if replaces {
+                // An exec that comes back failed, and the program runs on.
                 crate::aot::exec_failed();
             }
             set_res(cpu, r);
