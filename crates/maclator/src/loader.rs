@@ -41,6 +41,7 @@ fn map_image(path: &str, file: &std::fs::File, macho: &MachO, want_base: u64) ->
     // so one munmap releases the segments already mapped as well.
     let release = || unsafe {
         libc::munmap(reserved_base as *mut _, (hi - lo) as usize);
+        crate::protections::mapped(reserved_base, hi - lo, false);
     };
     for seg in &macho.segments {
         if seg.name == "__PAGEZERO" || seg.vmsize == 0 {
@@ -78,6 +79,7 @@ fn map_image(path: &str, file: &std::fs::File, macho: &MachO, want_base: u64) ->
             }
             libc::mprotect(addr as *mut _, seg.vmsize as usize, if prot == 0 { libc::PROT_READ } else { prot });
         }
+        crate::protections::segment(addr, seg.vmsize, seg.initprot, seg.maxprot);
     }
     let base = macho.text_vmaddr().wrapping_add(slide);
     Ok(Image { path: path.to_string(), macho: macho.clone(), slide, base })
@@ -86,6 +88,7 @@ fn map_image(path: &str, file: &std::fs::File, macho: &MachO, want_base: u64) ->
 /// Give back an image's whole mapped range: its reservation and every segment in it.
 fn unmap_image(img: &Image) {
     let (lo, hi) = img.macho.vm_range();
+    crate::protections::mapped(lo.wrapping_add(img.slide), hi - lo, false);
     unsafe { libc::munmap(lo.wrapping_add(img.slide) as *mut _, (hi - lo) as usize) };
 }
 
@@ -504,6 +507,24 @@ mod one_file_tests {
         unmap_image(&img);
         std::fs::remove_dir_all(&d).ok();
         assert!(same, "the bytes mapped are another file's");
+    }
+
+    /// An image's segments are told to the guest with the protections its load commands give them, as the kernel maps them on
+    /// a Mac: its code can be executed and never written.
+    #[test]
+    fn an_images_segments_have_the_protections_its_load_commands_give() {
+        let (macho, file) = MachO::open_arm64_file("/usr/bin/true", true).expect("read the program");
+        let img = map_image("/usr/bin/true", &file, &macho, 0x7c00_0000_0000).expect("map the program");
+        let mut seen = Vec::new();
+        for s in macho.segments.iter().filter(|s| s.name != "__PAGEZERO" && s.vmsize != 0) {
+            let at = s.vmaddr.wrapping_add(img.slide);
+            let (start, size, cur, max) = crate::syscalls::protection_tests::told(at);
+            assert!(start <= at && start + size > at, "{}", s.name);
+            assert_eq!((cur, max), (s.initprot, s.maxprot), "{}", s.name);
+            seen.push(s.name.as_str());
+        }
+        unmap_image(&img);
+        assert!(seen.contains(&"__TEXT") && seen.len() > 1, "control: {seen:?}");
     }
 }
 

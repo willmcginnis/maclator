@@ -2548,9 +2548,14 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
         }
         SYS_MMAP => {
             let was_exec = args[2] & PROT_EXEC != 0;
-            args[2] &= !PROT_EXEC;
+            args[2] = without_exec(args[2]);
             args[3] &= !MAP_JIT;
             let r = mmap_16k(&args);
+            if !r.carry {
+                const MAP_FIXED: u64 = 0x10;
+                let len = if args[3] & MAP_FIXED == 0 { guest_pages(0, args[1]).1 } else { args[1] };
+                crate::protections::mapped(r.rax, len, was_exec);
+            }
             // Code mapped executable where translated code was (a library loaded where an unloaded one was): the range's
             // translations, a translation file's included, are not this code's.
             if !r.carry && was_exec {
@@ -2564,11 +2569,33 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             set_res(cpu, r);
         }
         SYS_MPROTECT => {
-            let exec = args[2] & PROT_EXEC != 0;
-            args[2] &= !PROT_EXEC;
+            let asked = args[2];
+            let exec = asked & PROT_EXEC != 0;
+            args[2] = without_exec(args[2]);
             let r = hostsys::unix(n, &args);
+            if !r.carry {
+                crate::protections::protected(args[0], args[1], asked as u32);
+            }
             if !r.carry && exec {
                 invalidate_guest_pages(args[0], args[1]);
+            }
+            set_res(cpu, r);
+        }
+        SYS_MUNMAP => {
+            let kept = crate::protections::unmapping(args[0], args[1]);
+            let r = hostsys::unix(n, &args);
+            if r.carry {
+                crate::protections::still_mapped(kept);
+            }
+            set_res(cpu, r);
+        }
+        // proc_info's PROC_INFO_CALL_PIDINFO of this process, about its regions (PROC_PIDREGIONINFO, PROC_PIDREGIONPATHINFO
+        // and the two later forms of that): the answer, a struct proc_regioninfo first, with the guest's protections.
+        336 if args[0] == 2 && args[1] as i32 == unsafe { libc::getpid() } && matches!(args[2] as u32, 7 | 8 | 22 | 23) => {
+            let r = hostsys::unix(n, &args);
+            let mut info = [0u8; 96];
+            if !r.carry && r.rax >= 96 && crate::guestmem::read_or_directly(args[4], &mut info) && crate::protections::proc_region(args[3], &mut info) {
+                crate::guestmem::write(args[4], &info);
             }
             set_res(cpu, r);
         }
@@ -2797,6 +2824,12 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             set_res(cpu, r);
         }
     }
+}
+
+/// mmap's or mprotect's protection for the host, which never runs guest code: without execute. Memory that may be executed
+/// can be read (xnu's mmap and mprotect add that themselves), and the translator reads it.
+fn without_exec(prot: u64) -> u64 {
+    if prot & PROT_EXEC != 0 { prot & !PROT_EXEC | libc::PROT_READ as u64 } else { prot }
 }
 
 /// arm64 macOS has 16 KiB pages; the Intel host has 4 KiB. Guest allocators (V8,
@@ -3534,6 +3567,10 @@ fn msg2_sent(rax: u64) -> bool {
 }
 
 #[cfg(test)]
+#[path = "syscalls_protection_tests.rs"]
+pub(crate) mod protection_tests;
+
+#[cfg(test)]
 mod spawn_sources_tests {
     use super::spawn_sources;
 
@@ -4176,7 +4213,21 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         }
         eprintln!("[mach] msg2> bits={:#x} size={size} rport={:#x} lport={:#x} id={msg_id} opt={:#x}{strs}", args[2] as u32, args[3] as u32, args[3] >> 32, args[1]);
     }
+    // What the guest is told of its memory's protection, and what it may ask of memory it can execute (protections).
+    let to_self = args[0] as u32 == crate::guestmem::task();
+    let asked = if one_message && args[1] & MACH_SEND_MSG != 0 && args[3] as u32 == crate::guestmem::task() && crate::protections::MESSAGES.contains(&msg_id) {
+        protection_request(msg_id, &args)
+    } else {
+        None
+    };
+    let kept = (n == 12 && to_self).then(|| crate::protections::unmapping(args[1], args[2]));
     let r = host_trap(n, &args);
+    if let Some(asked) = asked {
+        protection_reply(&asked, &args, msg2_sent(r.rax), r.rax == 0 && args[1] & MACH_RCV_MSG != 0);
+    }
+    if let Some(kept) = kept.filter(|_| r.rax != 0) {
+        crate::protections::still_mapped(kept);
+    }
     // A VM request sent as a message (vm_message): the range its reply, or its request, says it changed has translations
     // that are no longer its code's, as for the traps below.
     if let Some(req) = vm_msg {
@@ -4204,15 +4255,29 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // Code made executable in this task by mach_vm_protect or mach_vm_map, as by mprotect or mmap (bsd_inner): the
     // translations of the pages it touches, a translation file's included, are not this code's. (The same calls sent as
     // messages, and every remap, which is only a message, are taken above.)
-    if r.rax == 0 && args[0] as u32 == crate::guestmem::task() {
+    if r.rax == 0 && to_self {
         const VM_PROT_EXECUTE: u64 = 4;
         match n {
             // mach_vm_protect(target, address, size, set_maximum, new_protection): the current protection only.
-            14 if args[3] as u32 == 0 && args[4] & VM_PROT_EXECUTE != 0 => invalidate_guest_pages(args[1], args[2]),
-            // mach_vm_map(target, *address, size, mask, flags, cur_protection): where it mapped, written back to *address,
-            // which the guest need not have aligned to 8 bytes.
-            15 if args[5] & VM_PROT_EXECUTE != 0 && args[1] != 0 => {
-                invalidate_guest_pages(unsafe { std::ptr::read_unaligned(args[1] as *const u64) }, args[2]);
+            14 => {
+                if args[3] as u32 != 0 {
+                    crate::protections::limited(args[1], args[2], args[4] as u32);
+                } else {
+                    crate::protections::protected(args[1], args[2], args[4] as u32);
+                    if args[4] & VM_PROT_EXECUTE != 0 {
+                        invalidate_guest_pages(args[1], args[2]);
+                    }
+                }
+            }
+            // mach_vm_allocate(target, *address, size, flags) and mach_vm_map(target, *address, size, mask, flags,
+            // cur_protection): where it mapped, written back to *address, which the guest need not have aligned to 8 bytes.
+            10 | 15 if args[1] != 0 => {
+                let at = unsafe { std::ptr::read_unaligned(args[1] as *const u64) };
+                let exec = n == 15 && args[5] & VM_PROT_EXECUTE != 0;
+                crate::protections::mapped(at, args[2], exec);
+                if exec {
+                    invalidate_guest_pages(at, args[2]);
+                }
             }
             _ => {}
         }
@@ -4243,6 +4308,40 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         eprintln!("[mach] trap {}({:#x}, {:#x}, {:#x}, {:#x}) -> {:#x}", n, args[0], args[1], args[2], args[3], r.rax);
     }
     cpu.x[0] = r.rax;
+}
+
+/// The guest's request (one of protections::MESSAGES, to this task, sent by a mach_msg2 with `args`), with what the host
+/// must not see of it changed where the guest has it; protection_reply puts that back.
+fn protection_request(id: u32, args: &[u64; 8]) -> Option<crate::protections::Request> {
+    let mut msg = vec![0u8; ((args[2] >> 32) as usize).min(crate::protections::REQUEST)];
+    if !crate::guestmem::read_or_directly(args[0], &mut msg) {
+        return None;
+    }
+    let request = crate::protections::request(id, &msg, crate::guestmem::task())?;
+    let word = |o: usize, v: u32| crate::guestmem::write(args[0] + o as u64, &v.to_le_bytes());
+    if let Some(i) = request.edits.iter().position(|&(o, _, now)| !word(o, now)) {
+        // A message the engine cannot write takes no reply either: it is sent as it was.
+        for &(o, was, _) in &request.edits[..i] {
+            word(o, was);
+        }
+        return None;
+    }
+    Some(request)
+}
+
+/// Its answer, once it was sent (`sent`) and where a reply was received in the same call (`received`).
+fn protection_reply(request: &crate::protections::Request, args: &[u64; 8], sent: bool, received: bool) {
+    let mut b = vec![0u8; (args[6] as u32 as usize).min(crate::protections::REPLY)];
+    let read = received && crate::guestmem::read_or_directly(args[0], &mut b);
+    // The reply's own length (its header's second word): the buffer past it still holds the request.
+    let len = if read { b.get(4..8).map_or(0, |l| u32::from_le_bytes(l.try_into().unwrap()) as usize) } else { 0 };
+    for &(o, was, _) in request.edits.iter().filter(|e| e.0 >= len) {
+        crate::guestmem::write(args[0] + o as u64, &was.to_le_bytes());
+    }
+    b.truncate(len);
+    if crate::protections::settle(request, sent, read.then_some(&mut b[..])) {
+        crate::guestmem::write(args[0], &b);
+    }
 }
 
 extern "C" {

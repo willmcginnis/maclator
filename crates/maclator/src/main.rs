@@ -41,6 +41,7 @@ mod loader;
 mod macho;
 mod memlimit;
 mod paths;
+mod protections;
 mod sandboxcheck;
 mod signals;
 mod slices;

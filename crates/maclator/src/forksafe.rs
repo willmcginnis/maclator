@@ -103,6 +103,7 @@ pub(crate) fn hold_all() -> Held {
     take(&mut v, &crate::syscalls::FD_VPATHS);
     take(&mut v, &crate::syscalls::CWD_VPATHS);
     take(&mut v, &crate::syscalls::SYNTHETIC_OIDS);
+    take(&mut v, &crate::protections::RECORD);
     take(&mut v, &crate::paths::CACHE_DIR);
     take(&mut v, &crate::paths::OVERLAY_ROOT);
     take(&mut v, &crate::signals::ACTIONS);
@@ -220,6 +221,7 @@ mod tests {
             ("syscalls::FD_VPATHS", || crate::syscalls::FD_VPATHS.try_lock().is_ok()),
             ("syscalls::CWD_VPATHS", || crate::syscalls::CWD_VPATHS.try_lock().is_ok()),
             ("syscalls::SYNTHETIC_OIDS", || crate::syscalls::SYNTHETIC_OIDS.try_lock().is_ok()),
+            ("protections::RECORD", || crate::protections::RECORD.try_lock().is_ok()),
             ("paths::CACHE_DIR", || crate::paths::CACHE_DIR.try_lock().is_ok()),
             ("paths::OVERLAY_ROOT", || crate::paths::OVERLAY_ROOT.try_lock().is_ok()),
             ("signals::ACTIONS", || crate::signals::ACTIONS.try_lock().is_ok()),
@@ -235,7 +237,7 @@ mod tests {
     const HOLD_ORDER: &[&str] = &[
         "jit::TRANSLATE", "jit::INDEX", "aot::IMAGES", "aot::SEEN", "syscalls::GUEST_DESCRIPTOR_CHANGES", "jit::BLOCKS", "jit::TABLES",
         "symbols::CACHE_IMAGES_LOADED", "cache::CACHE", "symbols::IMAGES", "workq::WL", "workq::MANAGER", "workq::IDLE", "workq::ANON_QOS",
-        "workq::WLOG", "workq::ANON_START", "workq::WL_MON_START", "syscalls::FD_VPATHS", "syscalls::CWD_VPATHS", "syscalls::SYNTHETIC_OIDS", "paths::CACHE_DIR",
+        "workq::WLOG", "workq::ANON_START", "workq::WL_MON_START", "syscalls::FD_VPATHS", "syscalls::CWD_VPATHS", "syscalls::SYNTHETIC_OIDS", "protections::RECORD", "paths::CACHE_DIR",
         "paths::OVERLAY_ROOT", "signals::ACTIONS", "iokit::FAKE_PORTS", "spawn::FORWARD", "tstate::TASKS", "jit::HIST",
         "engine::CPUS", "forksync::LAZY_GATE",
     ];
@@ -281,12 +283,14 @@ mod tests {
         ("memlimit", "maclator/src/memlimit.rs", include_str!("memlimit.rs")),
         ("main", "maclator/src/main.rs", include_str!("main.rs")),
         ("paths", "maclator/src/paths.rs", include_str!("paths.rs")),
+        ("protections", "maclator/src/protections.rs", include_str!("protections.rs")),
         ("sandboxcheck", "maclator/src/sandboxcheck.rs", include_str!("sandboxcheck.rs")),
         ("signals", "maclator/src/signals.rs", include_str!("signals.rs")),
         ("slices", "maclator/src/slices.rs", include_str!("slices.rs")),
         ("spawn", "maclator/src/spawn.rs", include_str!("spawn.rs")),
         ("symbols", "maclator/src/symbols.rs", include_str!("symbols.rs")),
         ("syscalls", "maclator/src/syscalls.rs", include_str!("syscalls.rs")),
+        ("syscalls::protection_tests", "maclator/src/syscalls_protection_tests.rs", include_str!("syscalls_protection_tests.rs")),
         ("threads", "maclator/src/threads.rs", include_str!("threads.rs")),
         ("tstate", "maclator/src/tstate.rs", include_str!("tstate.rs")),
         ("tstate::tests", "maclator/src/tstate_tests.rs", include_str!("tstate_tests.rs")),

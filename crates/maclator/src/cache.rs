@@ -369,6 +369,9 @@ fn map_and_slide_at(hint: u64, files_count: u32, files: u64, mappings_count: u32
     let end = ranges.iter().map(|(a, s)| a + s).max().unwrap_or(base);
     *guard = Some(MappedCache { base, slide, ranges });
     drop(guard);
+    for m in maps {
+        crate::protections::segment(m.address.wrapping_add(slide), m.size, m.init_prot, m.max_prot);
+    }
     let mut uuid = [0u8; 16];
     unsafe { std::ptr::copy_nonoverlapping((base + 88) as *const u8, uuid.as_mut_ptr(), 16) };
     crate::aot::register_cache(uuid, base, end);
