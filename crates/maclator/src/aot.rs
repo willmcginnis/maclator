@@ -1032,6 +1032,10 @@ fn save(goes_on: bool) {
     if tried != u64::MAX && AFTER_FORK.load(Ordering::SeqCst) && n_blocks < tried + AFTER_FORK_MIN {
         return;
     }
+    // Nor at every failed execve of a search of PATH: what could not be written is tried again at the exit.
+    if goes_on && n_blocks == tried {
+        return;
+    }
     TRIED_BLOCKS.store(n_blocks, Ordering::SeqCst);
     let imgs = IMAGES.lock().unwrap().clone();
     let seen = SEEN.lock().unwrap().clone();
@@ -2325,12 +2329,16 @@ fn builder_turn(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let lock = open_store_file(&dir.join("aot-builder.lock"), true)?;
     if !try_lock(&lock) {
-        eprintln!("maclator: waiting for another build in this cache to end");
+        if lock_holder(&lock).is_ok_and(|h| h.is_some()) {
+            eprintln!("maclator: waiting for another build in this cache to end");
+        }
         let mut l = whole_file_lock(libc::F_WRLCK as libc::c_short);
         while unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLKW, &mut l) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
+            match std::io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::EINTR) => {}
+                // A volume without such locks: no builder can have the turn there either.
+                e if e.raw_os_error() == Some(libc::ENOTSUP) => break,
+                e => return Err(e),
             }
         }
     }

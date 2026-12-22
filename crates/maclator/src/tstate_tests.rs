@@ -471,6 +471,7 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     let mut st = Inspect::default();
     assert!(counted(&mut st, true, 0x1603, true) && counted(&mut st, true, 0x1603, true), "two suspends");
     assert_eq!([(); 3].map(|()| counted(&mut st, false, 0x1603, false)), [true, true, false], "and three resumes");
+    assert!(counted(&mut st, true, 0x1703, true) && !counted(&mut st, true, 0x1703, false) && !counted(&mut st, false, 0x1703, false), "a name given to a thread of this process since");
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");

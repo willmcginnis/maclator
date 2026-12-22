@@ -74,6 +74,9 @@ fn a_save_whose_write_failed_is_made_again() {
         assert!(profile.is_dir(), "control: the write failed");
         std::fs::remove_dir(&profile).unwrap();
         exec_failed();
+        save_profile_and_go_on();
+        assert!(!profile.exists(), "a program that goes on tried again with nothing new");
+        exec_failed();
         save_profile();
         assert_eq!(read_profile(&profile).len(), 3, "with nothing new run since, the failed write was taken for a save");
         // Control: with it written and nothing new since, a save writes nothing.

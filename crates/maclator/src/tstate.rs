@@ -559,6 +559,9 @@ fn counted(st: &mut Inspect, suspend: bool, thread: u32, another: bool) -> bool 
     if suspend {
         if another {
             *st.stopped.entry(thread).or_insert(0) += 1;
+        } else {
+            // The name is this process's own thread's now: what was counted under it was another's.
+            st.stopped.remove(&thread);
         }
         return another;
     }
