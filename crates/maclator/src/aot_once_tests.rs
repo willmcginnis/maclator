@@ -19,6 +19,7 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_TEST_BUILD_LOG", "MCL_TEST_BUILD_DELAY_MS", "MCL_TEST_BUILD_HOLD_FILE", "MCL_TEST_ENGINE_ID", "MCL_TEST_FREE_BYTES",
     "MCL_TEST_BOOT", "MCL_TEST_NO_ROOM_IF", "MCL_TEST_SAVE_WAIT_MS", "MCL_TEST_CS_FLAGS", "MCL_TEST_VOLUME_FLAGS",
     "MCL_TEST_NO_MAP_PRECHECK", "MCL_TEST_MMAP_ERRNO", "MCL_TEST_FULLFSYNC_ERRNO", "MCL_TEST_QUEUE_WAIT_MS", "MCL_TEST_MAX_AOT_CODE",
+    "MCL_TEST_WAIT_MAX_MS", "MCL_ONCE_LOCK_TURNS",
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
@@ -271,6 +272,20 @@ fn exit_in_child() {
         std::fs::remove_file(&profile).unwrap();
         execve();
         std::fs::write(report, format!("blocks {second:x?} third-wrote {}", profile.exists())).unwrap();
+        return;
+    }
+    // MCL_ONCE_LOCK_TURNS (a number): this process is a builder like others: it takes the builder lock, blocking until it is
+    // free, holds it for a second and lets it go, that many times.
+    if let Some(turns) = std::env::var("MCL_ONCE_LOCK_TURNS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        use std::os::unix::io::AsRawFd;
+        let f = open_store_file(&cache_dir().join("aot-builder.lock"), true).unwrap();
+        for _ in 0..turns {
+            for (kind, then) in [(libc::F_WRLCK, 1000), (libc::F_UNLCK, 100)] {
+                let mut l = whole_file_lock(kind as libc::c_short);
+                assert_eq!(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLKW, &mut l) }, 0);
+                std::thread::sleep(Duration::from_millis(then));
+            }
+        }
         return;
     }
     // MCL_ONCE_GOES_ON (a report file): the program forks, as a guest does, and waits for its child; then a new block, and an
@@ -1317,6 +1332,76 @@ fn a_loaded_translation_with_no_record_is_not_built_again() {
     std::fs::write(r.record(24), kept).unwrap();
     r.exit(24, 1, &later);
     assert_eq!(r.count("end"), 2, "control: with the record back the image is built again: {:?}", r.builds());
+}
+
+/// Two other builders that pass the builder lock to each other every second, five times each, running once the first has it.
+fn passing_the_turn(r: &Run) -> Vec<std::process::Child> {
+    let spawn = || r.exit_cmd(27, 0, &[("MCL_ONCE_LOCK_TURNS", "5")]).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let first = spawn();
+    let until = Instant::now() + Duration::from_secs(30);
+    while !open_store_file(&r.cache().join("aot-builder.lock"), false).is_ok_and(|f| locked_elsewhere(&f)) {
+        assert!(Instant::now() < until, "the first builder did not take the lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    vec![first, spawn()]
+}
+
+/// A waiting builder's patience is with one builder that has the turn: while the turn passes from builder to builder it goes
+/// on waiting, past the wait it has for one (4 s here, in ten turns of a second), and builds when the turn is free.
+/// (a_request_whose_turn_did_not_come_leaves_its_record_saying_so is the other half: one holder, and it gives up.)
+#[test]
+fn a_waiting_builder_does_not_give_up_while_the_turn_passes_on() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_waiting_builder_does_not_give_up_while_the_turn_passes_on", "turns");
+    let others = passing_the_turn(&r);
+    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000")]);
+    assert!(r.wait_for("end", 1, 60), "the image was not built once the turn was free: {:?} {:?}", r.builds(), std::fs::read_to_string(r.record(27)));
+    let at = |what: &str| r.builds().iter().find(|b| b.0 == what).map(|b| b.3).unwrap();
+    assert!(at("start") - at("forked") > 5_000_000_000, "control: it waited longer than it does for one builder: {:?}", r.builds());
+    for mut c in others {
+        assert!(c.wait().unwrap().success());
+    }
+}
+
+/// A builder that waited for its turn builds from the profile as it is then: what other runs added while it waited is in the
+/// translation it makes, and in the count its record gives.
+#[test]
+fn a_builder_that_waited_builds_from_the_profile_as_it_is_then() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_builder_that_waited_builds_from_the_profile_as_it_is_then", "fresh");
+    let held = hold_locks(&r, &["aot-builder.lock"]);
+    r.exit(30, 0, &[]);
+    // Once its builder holds the image's record, no later exit forks another.
+    let until = Instant::now() + Duration::from_secs(30);
+    while !open_store_file(&r.record(30), false).is_ok_and(|f| locked_elsewhere(&f)) {
+        assert!(Instant::now() < until, "no builder holds the record: {:?}", r.builds());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.exit(30, 7, &[]);
+    assert_eq!((r.count("start"), r.count("forked")), (0, 1), "control: one builder, waiting: {:?}", r.builds());
+    drop(held);
+    assert!(r.wait_for("end", 1, 60) && gone(r.pid_of("forked", 0), 30), "it built once its turn came: {:?}", r.builds());
+    assert_eq!(r.translation(30).1, vec![CODE_AT, CODE_AT + 28]);
+    assert_eq!(BuildRecord::parse(&std::fs::read(r.record(30)).unwrap()).map(|b| b.blocks), Some(2));
+}
+
+/// However often the turn passes on, a builder waits no longer than it may in all (6 s here; AOT_WAIT_MAX).
+#[test]
+fn a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_waiting_builder_gives_up_in_the_end_though_the_turn_passes_on", "turnsmax");
+    let others = passing_the_turn(&r);
+    let begun = Instant::now();
+    r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_WAIT_MAX_MS", "6000")]);
+    assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
+    assert!(gone(r.pid_of("forked", 0), 30), "the builder did not give up");
+    assert!(begun.elapsed() > Duration::from_secs(5), "it gave up after {:?}, as if one builder had kept the turn", begun.elapsed());
+    let rec = BuildRecord::parse(&std::fs::read(r.record(27)).unwrap());
+    assert!(rec.is_some_and(|b| b.state == BuildState::Dropped && b.why == "its-turn-did-not-come"), "the record says it gave up");
+    assert_eq!(r.count("start"), 0, "nothing was built: {:?}", r.builds());
+    for mut c in others {
+        assert!(c.wait().unwrap().success());
+    }
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.

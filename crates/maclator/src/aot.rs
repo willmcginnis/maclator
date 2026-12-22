@@ -1179,9 +1179,13 @@ fn reap(pid: libc::pid_t) {
 const AOT_QUEUE: usize = 2;
 /// Builders that may wait for a place in the queue when every place is taken, per store (`wait_turn`).
 const AOT_WAIT_PLACES: usize = 8;
-/// How long a waiting builder waits for a place in the queue, and then again for its turn, before it gives up (a later
-/// exit asks again).
+/// How long a waiting builder waits while one and the same builder has the turn, before it gives up (a later exit asks
+/// again). The wait starts again when the turn passes to another builder: the queue then moves, and has no order, so a
+/// builder that came later may get the turn first.
 const AOT_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+/// The longest a builder waits in all, however often the turn passes: room for the AOT_QUEUE + AOT_WAIT_PLACES builders
+/// that can be ahead of it at some ten minutes each (a shared cache's build).
+const AOT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
 /// AOT_QUEUE_WAIT, or in tests the wait MCL_TEST_QUEUE_WAIT_MS gives, so a test sees a waiting builder give up.
 fn queue_wait() -> std::time::Duration {
@@ -1190,6 +1194,15 @@ fn queue_wait() -> std::time::Duration {
         return std::time::Duration::from_millis(ms);
     }
     AOT_QUEUE_WAIT
+}
+
+/// AOT_WAIT_MAX, or in tests what MCL_TEST_WAIT_MAX_MS gives.
+fn wait_max() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(ms) = std::env::var("MCL_TEST_WAIT_MAX_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return std::time::Duration::from_millis(ms);
+    }
+    AOT_WAIT_MAX
 }
 /// A builder that has used this much CPU is ended (SIGXCPU: a build that loops), and its images count one attempt each.
 /// CPU, not time: a builder at background priority on a busy machine may take long without being stuck.
@@ -1211,7 +1224,7 @@ const AOT_GROWN_TIMES: usize = 2;
 const AOT_GROWN_MIN: usize = 1024;
 /// A builder's temporary file this old belongs to a builder that died: no builder lives longer (its queue wait and its
 /// wall deadline), so one paused (a guest suspended) is not swept from under it.
-const AOT_TMP_STALE_S: u64 = AOT_QUEUE_WAIT.as_secs() + AOT_BUILD_WALL_S as u64 + 60 * 60;
+const AOT_TMP_STALE_S: u64 = AOT_WAIT_MAX.as_secs() + AOT_BUILD_WALL_S as u64 + 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BuildState {
@@ -1505,10 +1518,17 @@ fn try_lock(f: &std::fs::File) -> bool {
 /// Whether another process holds a lock on `f`. When the kernel cannot say, the answer is yes: the caller then leaves
 /// the file alone, which costs at most a build this exit does not ask for.
 fn locked_elsewhere(f: &std::fs::File) -> bool {
+    lock_holder(f) != Ok(None)
+}
+
+/// The process that holds a lock on `f`, None when no other process does. Err: the kernel cannot say.
+fn lock_holder(f: &std::fs::File) -> Result<Option<libc::pid_t>, ()> {
     use std::os::unix::io::AsRawFd;
     let mut l = whole_file_lock(libc::F_WRLCK as libc::c_short);
-    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &mut l) };
-    r != 0 || l.l_type != libc::F_UNLCK as libc::c_short
+    match unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &mut l) } {
+        0 => Ok((l.l_type != libc::F_UNLCK as libc::c_short).then_some(l.l_pid)),
+        _ => Err(()),
+    }
 }
 
 fn read_record(f: &std::fs::File) -> Option<BuildRecord> {
@@ -1631,7 +1651,7 @@ unsafe fn become_background_builder() {
         files.rlim_cur = files.rlim_max.min(1024);
         libc::setrlimit(libc::RLIMIT_NOFILE, &files);
     }
-    libc::alarm(2 * AOT_QUEUE_WAIT.as_secs() as libc::c_uint + AOT_BUILD_WALL_S);
+    libc::alarm(AOT_WAIT_MAX.as_secs() as libc::c_uint + AOT_BUILD_WALL_S);
 }
 
 /// Close every descriptor above stdio but those in `keep`: those /dev/fd lists (the listing's own descriptor is closed
@@ -1708,14 +1728,42 @@ fn take_place(dir: &std::path::Path, prefix: &str, n: usize) -> Option<std::fs::
     (0..n).find_map(|i| open_store_file(&dir.join(format!("{prefix}-{i}.lock")), true).ok().filter(try_lock))
 }
 
-/// Wait for this builder's turn: `aot-builder.lock`, at once, or from a place in the queue for at most `wait`. When every
-/// place in the queue is taken, a forked builder (`overflow`) does not give up: it takes one of AOT_WAIT_PLACES places
-/// waiting for a place in the queue (`aot-wait-<n>.lock`), waits there for one for at most `wait`, and then waits in the
-/// queue for at most `wait` again. Its program's exit may have been the image's only request this boot (a program that
-/// runs once), and a request dropped then was not built until a later boot; Rosetta's oahd likewise keeps every request
-/// until its translation is made. The waiting places bound how many forked copies of exited programs wait at once, each
+/// How long a waiting builder goes on waiting: `each` while one builder has the turn, and never past `last`.
+struct Patience {
+    each: std::time::Duration,
+    end: std::time::Instant,
+    last: std::time::Instant,
+    holder: Option<libc::pid_t>,
+}
+
+impl Patience {
+    fn new(each: std::time::Duration, most: std::time::Duration) -> Self {
+        let now = std::time::Instant::now();
+        Patience { each, end: now + each, last: now + most, holder: None }
+    }
+
+    /// Whether the wait is over; it starts again when another builder has the turn (holds `lock`) than when last asked.
+    fn over(&mut self, lock: &std::fs::File) -> bool {
+        let now = std::time::Instant::now();
+        if let Ok(Some(pid)) = lock_holder(lock) {
+            if self.holder.is_some_and(|h| h != pid) {
+                self.end = now + self.each;
+            }
+            self.holder = Some(pid);
+        }
+        now >= self.end || now >= self.last
+    }
+}
+
+/// Wait for this builder's turn: `aot-builder.lock`, at once, or from a place in the queue for at most `wait` while one
+/// builder has it (`Patience`). When every place in the queue is taken, a forked builder (`overflow`) does not give up: it
+/// takes one of AOT_WAIT_PLACES places waiting for a place in the queue (`aot-wait-<n>.lock`), waits there for one in the
+/// same way, and then waits in the queue afresh; in all it waits at most AOT_WAIT_MAX. Its program's exit may have been the
+/// image's only request this boot (a program that runs once), and a request dropped then was not built until a later boot;
+/// Rosetta's oahd likewise keeps every request until its translation is made. The waiting places bound how many forked copies of exited programs wait at once, each
 /// holding its program's memory; with every one taken the request is dropped (and the exiting program forks nothing:
-/// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place: the exit would wait with them.
+/// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place, nor past `wait` in all: the exit would wait
+/// with them.
 fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -> Turn {
     let lock = match open_store_file(&dir.join("aot-builder.lock"), true) {
         Ok(lock) => lock,
@@ -1727,6 +1775,7 @@ fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -
     if try_lock(&lock) {
         return Turn::Mine(lock);
     }
+    let mut patience = Patience::new(wait, if overflow { wait_max() } else { wait });
     let place = match take_place(dir, "aot-queue", AOT_QUEUE) {
         Some(p) => p,
         None if !overflow => return Turn::Dropped("the queue is full"),
@@ -1734,22 +1783,21 @@ fn wait_turn(dir: &std::path::Path, wait: std::time::Duration, overflow: bool) -
             let Some(waiting) = take_place(dir, "aot-wait", AOT_WAIT_PLACES) else {
                 return Turn::Dropped("the queue and every place waiting for it are full");
             };
-            let end = std::time::Instant::now() + wait;
             loop {
                 if let Some(p) = take_place(dir, "aot-queue", AOT_QUEUE) {
                     drop(waiting);
                     break p;
                 }
                 // The store removed (cleared) while this builder waited: nothing to build into.
-                if std::time::Instant::now() >= end || !dir.is_dir() {
+                if patience.over(&lock) || !dir.is_dir() {
                     return Turn::Dropped("no place in the queue came");
                 }
                 std::thread::sleep(AOT_PLACE_POLL);
             }
         }
     };
-    let end = std::time::Instant::now() + wait;
-    while std::time::Instant::now() < end {
+    patience.end = std::time::Instant::now() + wait;
+    while !patience.over(&lock) {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if try_lock(&lock) {
             drop(place);
@@ -1849,7 +1897,12 @@ fn build_queued(dir: &std::path::Path, rebuild: Vec<(Image, BTreeSet<u64>)>, me:
     sweep_stale_tmps(dir);
     let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
     let images = claims.len();
-    for (c, img, prof) in claims {
+    for (c, img, mut prof) in claims {
+        // The profile as other runs have left it: this builder may have waited long for its turn.
+        {
+            let _own = crate::syscalls::own_descriptor_section();
+            prof.extend(read_profile(&file_for(&img, "profile")));
+        }
         let rec = |state| BuildRecord {
             state,
             engine: me.engine.clone(),
