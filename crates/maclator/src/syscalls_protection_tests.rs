@@ -142,6 +142,16 @@ fn memory_the_guest_may_execute_is_told_as_executable() {
     assert_eq!((told(p + 0x4000).0, told(p + 0x4000).2), (p + 0x4000, 5));
     assert_eq!(protect(p, 0, R), 0);
     assert_eq!((told(p).1, told(p).2), (0x4000, 1));
+    // Execute alone by the Mach calls: the translator can read it all the same.
+    assert_eq!(protect(p, 0, 4), 0);
+    let mut at = 0u64;
+    let mut cpu = Cpu::new();
+    cpu.x[..6].copy_from_slice(&[task(), &mut at as *mut u64 as u64, 0x4000, 0x3fff, 1, 4]);
+    mach_trap(&mut cpu, 15);
+    assert_eq!(cpu.x[0], 0, "mach_vm_map");
+    for a in [p, at] {
+        assert!(told(a).2 & 4 != 0 && crate::guestmem::read_u64(a).is_some(), "{a:#x}: {:?}", told(a));
+    }
     // A lower maximum takes execute with it.
     give(p + 0x4000, 0x4000, RX);
     assert_eq!(protect(p + 0x4000, 1, R), 0);

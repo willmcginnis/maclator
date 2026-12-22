@@ -4169,15 +4169,15 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     // mach_vm_protect: what the guest asks, and what the host is asked (protections::for_host). The translator must be able to
     // read what it is to translate, whatever was asked with execute.
     let protection = args[4] as u32;
-    let args = if n == 14 && args[0] as u32 == crate::guestmem::task() {
-        let mut a = args;
-        if protection as u64 & PROT_EXEC != 0 {
-            a[4] = crate::protections::for_host(a[1], a[2], protection) as u64 | libc::PROT_READ as u64;
-        }
-        a
-    } else {
-        args
-    };
+    let mut args = args;
+    if n == 14 && protection as u64 & PROT_EXEC != 0 && args[0] as u32 == crate::guestmem::task() {
+        let read = if args[3] as u32 == 0 { libc::PROT_READ as u64 } else { 0 };
+        args[4] = crate::protections::for_host(args[1], args[2], protection) as u64 | read;
+    }
+    // mach_vm_map, likewise.
+    if n == 15 && args[5] & PROT_EXEC != 0 && args[0] as u32 == crate::guestmem::task() {
+        args[5] |= libc::PROT_READ as u64;
+    }
     // mach_vm_allocate(VM_FLAGS_ANYWHERE): placed from the arena (Arena), if it is for this task.
     if n == 10 && args[3] & 1 != 0 && args[1] != 0 && args[2] != 0 && arena(trace).is_some_and(|a| a.allocate(&args, trace)) {
         cpu.x[0] = 0;

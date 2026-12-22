@@ -76,7 +76,8 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
         .filter_map(|p| volume_of(&cstring(&p)?))
         .collect();
     let may_go = |path: &CStr| volume_of(path).is_some_and(|m| !stays(&m, &own));
-    if started_as().is_some_and(|p| may_go(&p)) {
+    // (No path: that file was removed since, and is kept all the same.)
+    if started_as().is_none_or(|p| may_go(&p)) {
         return false;
     }
     // A directory that cannot be read (removed since) may be on one too. (A store named from it stays with it.)
