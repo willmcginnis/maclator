@@ -53,7 +53,7 @@ pub(crate) static IMAGES: FMutex<Vec<Image>> = FMutex::new(Vec::new());
 pub(crate) static SEEN: FMutex<Vec<HashSet<u64>>> = FMutex::new(Vec::new());
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SAVED: AtomicBool = AtomicBool::new(false);
-/// How many images and blocks the last save had (`save_profile`), u64::MAX before the first.
+/// How many images and blocks the last save that wrote them all had (`save_profile`), u64::MAX before the first.
 static SAVED_COUNTS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// An execve came back: it failed, and the process runs on, so what it runs from here belongs in its profile at its
@@ -999,7 +999,7 @@ fn save(goes_on: bool) {
     let n_imgs = IMAGES.lock().unwrap().len() as u64;
     let n_blocks = SEEN.lock().unwrap().iter().map(|s| s.len() as u64).sum::<u64>();
     let counts = (n_imgs << 40) | n_blocks.min((1 << 40) - 1);
-    if SAVED_COUNTS.swap(counts, Ordering::SeqCst) == counts {
+    if SAVED_COUNTS.load(Ordering::SeqCst) == counts {
         return;
     }
     let imgs = IMAGES.lock().unwrap().clone();
@@ -1020,6 +1020,7 @@ fn save(goes_on: bool) {
     // identity), and blocks recorded at its addresses since may be another library's. A library only unmapped loses
     // this run's blocks for its next build, a cost in speed only.
     let read = crate::jit::guest_reader();
+    let mut written = true;
     for (i, img) in imgs.iter().enumerate() {
         if !still_there(img, &read) {
             continue;
@@ -1047,11 +1048,17 @@ fn save(goes_on: bool) {
             // the write can fail, and the old entry is then all there is.
             if write_profile(&path, &buf).is_ok() {
                 retire_superseded(&dir, &img.key, "save_profile");
+            } else {
+                written = false;
             }
         }
         if wanted || img.cached {
             rebuild.push((img.clone(), prof));
         }
+    }
+    // Only what is in the store counts as saved: after a write that failed, the next save writes again.
+    if written {
+        SAVED_COUNTS.store(counts, Ordering::SeqCst);
     }
     if rebuild.is_empty() || std::env::var_os("MACLATOR_NO_AOT_BUILD").is_some() {
         return;

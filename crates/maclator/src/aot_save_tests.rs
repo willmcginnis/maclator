@@ -62,3 +62,24 @@ fn a_profile_is_replaced_whole_never_written_over() {
         assert!(left.is_empty(), "temporary files left in the store: {left:?}");
     });
 }
+
+#[test]
+fn a_save_whose_write_failed_is_made_again() {
+    in_a_process_of_its_own("aot::save_tests::a_save_whose_write_failed_is_made_again", |store| {
+        let profile = image(store);
+        // A directory in the profile's place: the write fails, and the store is otherwise well.
+        std::fs::create_dir(&profile).unwrap();
+        ran(0..3);
+        save_profile();
+        assert!(profile.is_dir(), "control: the write failed");
+        std::fs::remove_dir(&profile).unwrap();
+        exec_failed();
+        save_profile();
+        assert_eq!(read_profile(&profile).len(), 3, "with nothing new run since, the failed write was taken for a save");
+        // Control: with it written and nothing new since, a save writes nothing.
+        std::fs::remove_file(&profile).unwrap();
+        exec_failed();
+        save_profile();
+        assert!(!profile.exists(), "control: a save with nothing new wrote again");
+    });
+}
