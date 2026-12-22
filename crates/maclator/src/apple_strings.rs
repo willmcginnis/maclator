@@ -14,6 +14,9 @@
 //! their own names, unchanged, both or neither, and only when the file it runs is the one the kernel started. Anywhere
 //! else (the translator started directly or re-launched) no pair was handed on for the program, and the guest gets
 //! neither, as before.
+//!
+//! With the two goes a third, `security_config=`, which hardenings the program's entitlements ask for (exec_add_apple_strings
+//! too); the kernel computes it for the program's task and the runtime leaves it as it is.
 
 /// The prefix a translator runtime that works with Maclator puts before each of the two names (Maclator's own
 /// convention, not an Apple interface).
@@ -99,7 +102,7 @@ fn kernel_form(v: &str) -> bool {
     v.len() == 40 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The guest's two strings from this process's apple[] list `own`: both, in the kernel's order and with the kernel's
+/// The guest's strings from this process's apple[] list `own`: the two, and with them security_config=; both, in the kernel's order and with the kernel's
 /// values, when `kernel_started_it` (the kernel started this process as the file the guest runs) and the runtime handed
 /// on each exactly once in the kernel's form; otherwise none, and why. The translator's own `executable_cdhash=` and
 /// `executable_boothash=` describe the translator's file, never the program, and are never taken. The loader then gives
@@ -119,7 +122,23 @@ pub(crate) fn for_guest(own: &[String], kernel_started_it: bool) -> Result<Vec<S
             (Some(_), None) => return Err("a value not in the kernel's form"),
         }
     }
+    // The kernel gives every program this one, unchanged by the runtime: here it is the program's own, as the kernel started
+    // this process as the program. It goes with the other two only: without a boot hash a hardened heap does not start.
+    let mut found = own.iter().filter(|s| s.starts_with(SECURITY_CONFIG));
+    if let (Some(s), None) = (found.next(), found.next()) {
+        if security_config_form(&s[SECURITY_CONFIG.len()..]) {
+            out.push(s.clone());
+        }
+    }
     Ok(out)
+}
+
+/// The string that tells a program which hardenings its entitlements ask for: libmalloc takes its hardened heap from it.
+pub(crate) const SECURITY_CONFIG: &str = "security_config=";
+
+/// The form the kernel writes its value in: "0x%x" of 32 bits.
+fn security_config_form(v: &str) -> bool {
+    v.strip_prefix("0x").is_some_and(|h| (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// What the trace says about the two strings (`asked`, for_guest's answer; `given`, the loader's check), and whether it
@@ -262,9 +281,27 @@ mod tests {
         v(&[&format!("executable_cdhash={CD}"), &format!("executable_boothash={BH}")])
     }
 
+    /// What a program the kernel started is given of `handed_on`.
+    fn given() -> Vec<String> {
+        [both(), v(&["security_config=0x18"])].concat()
+    }
+
     #[test]
-    fn a_program_the_kernel_started_gets_both_strings_back_unchanged() {
-        assert_eq!(for_guest(&handed_on(), true), Ok(both()));
+    fn a_program_the_kernel_started_gets_its_strings_back_unchanged() {
+        assert_eq!(for_guest(&handed_on(), true), Ok(given()));
+    }
+
+    /// The security configuration is given as the kernel wrote it, once, or not at all; the other two do not depend on it.
+    #[test]
+    fn the_security_configuration_is_the_kernels_or_none() {
+        let with = |s: &[&str]| -> Vec<String> { handed_on().into_iter().filter(|x| !x.starts_with("security_config")).chain(v(s)).collect() };
+        for good in ["security_config=0x0", "security_config=0x1", "security_config=0xffffffff"] {
+            assert_eq!(for_guest(&with(&[good]), true), Ok([both(), v(&[good])].concat()), "{good}");
+        }
+        for bad in [&[][..], &["security_config="], &["security_config=1"], &["security_config=0x"], &["security_config=0x1G"], &["security_config=0x123456789"], &["security_config=0x1", "security_config=0x1"]] {
+            assert_eq!(for_guest(&with(bad), true), Ok(both()), "{bad:?}");
+        }
+        assert!(for_guest(&with(&["security_config=0x1"]), false).is_err(), "of a program the kernel did not start");
     }
 
     #[test]
@@ -282,7 +319,7 @@ mod tests {
         assert!(for_guest(&own, false).is_err());
         let mut mixed = own.clone();
         mixed.extend(handed_on());
-        assert_eq!(for_guest(&mixed, true), Ok(both()));
+        assert_eq!(for_guest(&mixed, true), Ok(given()));
     }
 
     /// The kernel gives both or neither, so the guest does too.

@@ -279,13 +279,16 @@ pub fn load(exe: &str, dyld_path: &str, argv: &[String], envp: &[String], code_s
         format!("executable_file=0x{:x},0x{:x}", edev, eino),
         format!("dyld_file=0x{:x},0x{:x}", ddev, dino),
     ];
-    apple.extend(code_signing.iter().cloned());
+    // Where the kernel puts them: the two after dyld_file=, the security configuration after th_port=.
+    let (security_config, code_signing): (Vec<&String>, Vec<&String>) = code_signing.iter().partition(|s| s.starts_with(crate::apple_strings::SECURITY_CONFIG));
+    apple.extend(code_signing.into_iter().cloned());
     apple.extend([
         format!("stack_guard=0x{:x}", rnd[1] & !0xff),
         format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], rnd[3]),
         "arm64e_abi=os".to_string(),
         format!("th_port=0x{:x}", unsafe { libc::mach_thread_self() }),
     ]);
+    apple.extend(security_config.into_iter().cloned());
 
     // Build the string area at the top of the stack.
     let mut sp = stack_hi;
@@ -533,8 +536,8 @@ mod code_signing_tests {
         crate::aot::set_enabled(false);
         let fwd = crate::apple_strings::FORWARDED;
         let own = match case {
-            "with" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={}", loaded_slice_cdhash(guest)), &format!("{fwd}executable_boothash={BH}")]),
-            "wrongcd" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={CD}"), &format!("{fwd}executable_boothash={BH}")]),
+            "with" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={}", loaded_slice_cdhash(guest)), &format!("{fwd}executable_boothash={BH}"), "security_config=0x1"]),
+            "wrongcd" => v(&["executable_path=/x/maclator", &format!("{fwd}executable_cdhash={CD}"), &format!("{fwd}executable_boothash={BH}"), "security_config=0x1"]),
             _ => v(&["executable_path=/x/maclator"]),
         };
         let _cp = crate::commpage::CommPage::install();
@@ -559,7 +562,7 @@ mod code_signing_tests {
             out
         };
         println!("MCL-APPLE {}", names.iter().map(|s| s.split('=').next().unwrap_or("")).collect::<Vec<_>>().join(" "));
-        let full: Vec<&String> = names.iter().filter(|s| s.starts_with("executable_cdhash=") || s.starts_with("executable_boothash=")).collect();
+        let full: Vec<&String> = names.iter().filter(|s| s.starts_with("executable_cdhash=") || s.starts_with("executable_boothash=") || s.starts_with("security_config=")).collect();
         println!("MCL-APPLE-VALUES {}", full.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
         println!("MCL-APPLE-LOADER {:?}", loaded.code_signing);
         use std::io::Write as _;
@@ -629,9 +632,13 @@ mod code_signing_tests {
         let at = |n: &str| names.split(' ').position(|x| x == n);
         assert!(at("dyld_file").is_some() && at("executable_cdhash") == at("dyld_file").map(|i| i + 1) && at("executable_boothash") == at("dyld_file").map(|i| i + 2),
                 "the strings are not where the kernel puts them (after dyld_file=): {names}");
-        assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={} executable_boothash={BH}", loaded_slice_cdhash(d.join("wifip2pd").to_str().unwrap())), "the values changed on the way");
+        assert_eq!(line(&with, "MCL-APPLE-VALUES "), format!("executable_cdhash={} executable_boothash={BH} security_config=0x1", loaded_slice_cdhash(d.join("wifip2pd").to_str().unwrap())), "the values changed on the way");
         assert_eq!(line(&with, "MCL-APPLE-LOADER "), "Ok(())", "the loader's decision");
-        assert_eq!(names, BEFORE.replace("dyld_file", "dyld_file executable_cdhash executable_boothash"), "the apple list with the strings");
+        assert_eq!(names, BEFORE.replace("dyld_file", "dyld_file executable_cdhash executable_boothash") + " security_config", "the apple list with the strings");
+        // A name libmalloc does not single out, with the hardened heap its entitlements would ask for (security_config=0x1):
+        // the heap it then gets starts, and true runs to its end.
+        let hardened = run("true-copy", "with");
+        assert!(hardened.status.code() == Some(0) && line(&hardened, "MCL-APPLE-VALUES ").ends_with(" security_config=0x1"), "a program with a hardened heap did not start and exit 0: {}", say(&hardened));
         assert!(said(&with).is_empty(), "strings handed on were said without the trace: {:?}", said(&with));
 
         let wrong = run("wifip2pd", "wrongcd");
