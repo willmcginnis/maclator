@@ -283,7 +283,7 @@ fn main() {
     // The program's path, for a crash report's header (engine.rs), as soon as it is known.
     engine::set_program_path(&exe);
 
-    // Explicit flags win over anything inherited through the environment (see design D5); the
+    // Explicit flags win over anything inherited through the environment; the
     // environment only fills in what the command line left alone.
     let mut source = if gpu_flag { "explicit" } else { "auto" };
     if gpu_enabled.is_none() && std::env::var_os("MACLATOR_GPU").is_some() {
@@ -351,7 +351,7 @@ fn main() {
 
     {
         // Options that re-launched arm64 children must inherit. Built after the decision so the
-        // decision itself reaches them (design D9).
+        // decision itself reaches them.
         let mut fwd: Vec<String> = vec!["--dyld".into(), dyld.clone()];
         if let Some(d) = paths::cache_dir() {
             fwd.push("--sysroot".into());

@@ -1135,8 +1135,8 @@ mod slid_tests {
     /// inherits a once owned by a vanished thread. The failure is a HANG, and the window is a process's FIRST
     /// `BuildLock::take`, so this runs racers as fresh child processes of its own, each with a deadline that kills
     /// its whole process group. MCL_SLID_FORK_RACE makes a process be one racer: a thread makes the first take while
-    /// the main thread forks up to 48 children, each of which takes and drops a `BuildLock` of its own. Mutant m40
-    /// restores the old shape (a Boolean marked, then `pthread_atfork`, under the gate) and must fail this.
+    /// the main thread forks up to 48 children, each of which takes and drops a `BuildLock` of its own. The
+    /// old shape (a Boolean marked, then `pthread_atfork`, under the gate) must fail this.
     #[test]
     fn the_fork_handlers_are_registered_before_the_gate_is_taken() {
         if std::env::var_os("MCL_SLID_FORK_RACE").is_some() {

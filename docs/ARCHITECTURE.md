@@ -83,4 +83,4 @@ Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g
   not maintained by native saturating ops. sNaN-vs-qNaN operand priority differs (x86 prefers
   qNaN) — 1 in ~15000 random self-test cases, not seen in practice.
 - x86 baseline for JIT is SSE2 + selected SSE4.1/SSSE3 (pshufb, pmin/pmax, pmulld, pmovzx…);
-  the Haswell hack and Rosetta (dev Mac) both support these.
+  every x86-64 Mac macOS still runs on, and Rosetta 2, support these.

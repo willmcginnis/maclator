@@ -214,8 +214,8 @@ fn image_key(kind: &str, uuid: &[u8; 16], path: &str, start: u64) -> String {
 /// The store is keyed by identity PLUS the base the image is loaded at (`image_key`, `cache_key`), because
 /// translated code embeds absolute guest addresses and is valid only at the base it was made for. An image whose
 /// preferred base is declined slides to a fresh base on nearly every exec, so nearly every slid load mints a new key. Nothing retired the
-/// old ones, and the store grew without bound: 999 files and 4.03 GiB in one boot, about 70 MiB a minute, until
-/// the volume filled. Keeping the base in the key is what keeps a slid load from running another base's code;
+/// old ones, and the store grew without bound (about 1,000 files and 4 GiB in an hour of a busy system) until the volume
+/// filled. Keeping the base in the key is what keeps a slid load from running another base's code;
 /// retiring what that base left behind is what keeps the store finite.
 const AOT_KEEP: usize = 1;
 
