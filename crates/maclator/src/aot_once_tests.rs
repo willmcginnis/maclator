@@ -1430,7 +1430,7 @@ fn retiring_an_earlier_engines_translation_is_not_said_unasked() {
         let out = c.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && !old.exists(), "the exit retired the file: {err}");
-        assert_eq!(err.contains("of another version"), said, "with MACLATOR_STATS {stats:?} the exit's stderr: {err}");
+        assert_eq!(err.contains("of an earlier version"), said, "with MACLATOR_STATS {stats:?} the exit's stderr: {err}");
         assert!(said || err.is_empty(), "the exit wrote to the program's stderr: {err}");
     }
 }

@@ -257,13 +257,15 @@ fn entry_key(name: &str) -> Option<&str> {
     }
 }
 
-/// Whether the translation file `name` (`<key>.<format>.aot` or `<key>.aot`) is of this TRANSLATOR_VERSION, whatever its
-/// flags: a translation of the current version with other flags is another format's, still read by its processes.
-fn is_this_versions(name: &str) -> bool {
-    let this = format!("v{TRANSLATOR_VERSION}");
-    name.strip_suffix(".aot")
-        .and_then(|stem| stem.rsplit_once('.'))
-        .is_some_and(|(_, format)| is_format_tag(format) && format.split_once('-').is_some_and(|(v, _)| v == this))
+/// Whether the translation file `name` (`<key>.<format>.aot` or `<key>.aot`) is of an earlier TRANSLATOR_VERSION: a name
+/// without a format is from before the format was in it. One of this version with other flags is another format's, still
+/// read by its processes; one of a later version is a newer engine's, which may share the store.
+fn is_an_earlier_versions(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".aot") else { return false };
+    match stem.rsplit_once('.').filter(|(_, format)| is_format_tag(format)).and_then(|(_, format)| format[1..].split_once('-')) {
+        Some((version, _)) => version.parse::<u32>().is_ok_and(|v| v < TRANSLATOR_VERSION),
+        None => true,
+    }
 }
 
 /// Whether `s` has the shape of a `format_tag`: `v<version>-<flags in hex>`.
@@ -305,9 +307,10 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
             None => continue,
         };
         if key == keep_key {
-            // The kept key's translations of another version (an earlier engine's, or one before the format was in the
-            // name) are never read again by this engine, and nothing else retires them: the image keeps this base.
-            if name.ends_with(".aot") && !is_this_versions(name) {
+            // The kept key's translations of an earlier version (or from before the format was in the name) are never read
+            // again by this engine, and nothing else retires them: the image keeps this base. A later version's are left
+            // to the engine that reads them.
+            if name.ends_with(".aot") && is_an_earlier_versions(name) {
                 stale.push(name.to_string());
             }
             continue;
@@ -359,7 +362,7 @@ fn retire_superseded(dir: &std::path::Path, keep_key: &str, site: &str) -> usize
     }
     // Not in the program's own stderr unasked: every image of a store an earlier engine left has one such line.
     if gone_stale > 0 {
-        trace_build(format_args!("retired {gone_stale} translation(s) of another version at {site} for {keep_key}"));
+        trace_build(format_args!("retired {gone_stale} translation(s) of an earlier version at {site} for {keep_key}"));
     }
     // Say so, in the engine's own shape, and name the call site. Ungated, so a daemon emits it too -- but only
     // when something really went, so a run whose base did not move stays silent. One line per slid exec at most.
@@ -2819,6 +2822,9 @@ mod retire_tests {
         }
         std::fs::write(d.join(format!("{old}.notaformat.aot")), [0u8; 16]).unwrap();
         std::fs::write(d.join(format!("{keep}.notaformat.aot")), [0u8; 16]).unwrap();
+        // A newer engine's, for the base the image keeps, in a store both use.
+        let later = format!("v{}-9be.aot", TRANSLATOR_VERSION + 1);
+        std::fs::write(d.join(format!("{keep}.{later}")), [0u8; 16]).unwrap();
         std::fs::write(d.join(format!("{old}.{v}-9be.build")), b"x").unwrap();
         assert_eq!(retire_superseded(&d, &keep, "test"), 1, "one key retired");
         for f in [be.as_str(), bf.as_str(), was.as_str(), "aot", "profile"] {
@@ -2827,10 +2833,12 @@ mod retire_tests {
         for f in [be.as_str(), bf.as_str(), "profile"] {
             assert!(d.join(format!("{keep}.{f}")).exists(), "the kept key lost {keep}.{f}");
         }
-        // The kept key's translations of another version (and the one before the format was in the name) are retired.
+        // The kept key's translations of an earlier version (and the one before the format was in the name) are retired; a
+        // later version's is not.
         for f in [was.as_str(), "aot"] {
-            assert!(!d.join(format!("{keep}.{f}")).exists(), "the kept key's {keep}.{f} of another version was left");
+            assert!(!d.join(format!("{keep}.{f}")).exists(), "the kept key's {keep}.{f} of an earlier version was left");
         }
+        assert!(d.join(format!("{keep}.{later}")).exists(), "a newer engine's translation was removed");
         assert!(d.join(format!("{old}.notaformat.aot")).exists(), "a name that is not an entry's was removed");
         assert!(d.join(format!("{keep}.notaformat.aot")).exists(), "a name of the kept key that is not a translation was removed");
         assert!(d.join(format!("{old}.{v}-9be.build")).exists(), "a build record was removed");
