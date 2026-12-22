@@ -547,8 +547,8 @@ pub(crate) fn state_with(own: u64, own_pid: Option<u64>, thread: u32) -> Option<
 }
 
 /// Whether the port `thread` names a thread of this process: one of those the kernel lists for it, a thread having one name in
-/// a process. When the list cannot be had, yes.
-pub(crate) fn own_thread(thread: u32) -> bool {
+/// a process. None when the list cannot be had.
+pub(crate) fn own_thread(thread: u32) -> Option<bool> {
     extern "C" {
         fn task_threads(task: u32, list: *mut *mut u32, count: *mut u32) -> i32;
         fn mach_port_deallocate(task: u32, name: u32) -> i32;
@@ -557,7 +557,7 @@ pub(crate) fn own_thread(thread: u32) -> bool {
     let me = crate::guestmem::task();
     let (mut list, mut count) = (std::ptr::null_mut::<u32>(), 0u32);
     if unsafe { task_threads(me, &mut list, &mut count) } != 0 || list.is_null() {
-        return true;
+        return None;
     }
     let names = unsafe { std::slice::from_raw_parts(list, count as usize) };
     let own = names.contains(&thread);
@@ -566,7 +566,7 @@ pub(crate) fn own_thread(thread: u32) -> bool {
         unsafe { mach_port_deallocate(me, n) };
     }
     unsafe { mach_vm_deallocate(me, list as u64, count as u64 * 4) };
-    own
+    Some(own)
 }
 
 /// The state reply and the null trailer the kernel appends to every received message.

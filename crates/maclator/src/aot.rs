@@ -2967,6 +2967,10 @@ mod retire_tests {
         if std::env::var_os("MCL_AOT_PROFILE").is_some() {
             let d = std::path::PathBuf::from(std::env::var_os("MACLATOR_CACHE").unwrap());
             register_main("/bin/x", [3u8; 16], 0x5_0000_4000, 0x5_0000_8000, vec![0x5_0000_4000]);
+            // Where the store has a file of this name, a directory takes the place of the profile's temporary file.
+            if d.join("no-profile-write").exists() {
+                std::fs::create_dir(d.join(format!("{new}.profile.{}.tmp", std::process::id()))).unwrap();
+            }
             save_profile();
             assert!(d.join(aot_of(&old)).exists() && d.join(format!("{old}.profile")).exists(), "the old entry is kept");
             std::fs::write(std::env::var_os("MCL_AOT_PROFILE").unwrap(), b"ran").unwrap();
@@ -2986,12 +2990,13 @@ mod retire_tests {
             (st.success(), std::fs::read(&marker).ok().as_deref() == Some(&b"ran"[..]))
         };
         use std::os::unix::fs::PermissionsExt;
-        // The new profile's path is a directory, so its write fails while the store itself stays writable.
+        // The new profile's write fails while the store itself stays writable.
         let d = tmpdir("profile");
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         put(&d, &old, 16);
-        std::fs::create_dir(d.join(format!("{new}.profile"))).unwrap();
+        std::fs::write(d.join("no-profile-write"), b"").unwrap();
         assert_eq!(run(&d), (true, true), "the child kept the old entry and ran its checks");
+        assert!(!d.join(format!("{new}.profile")).exists(), "control: the new profile was not written");
         // Control: with the new profile writable, the same run retires the old entry.
         let c = tmpdir("profile-control");
         std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o700)).unwrap();

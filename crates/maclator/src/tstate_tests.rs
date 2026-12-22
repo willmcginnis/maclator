@@ -460,7 +460,7 @@ fn a_thread_port_from_task_threads_is_answered_from_that_tasks_table() {
     }
     assert!(other(port).is_some(), "control: answered again through its real task");
     // For a suspend it is this process's own, by the kernel's list of its threads.
-    assert!(own_thread(port));
+    assert_eq!(own_thread(port), Some(true));
     // The same thread asked about as what it is, a thread of the asking process: not answered.
     let pid = unsafe { libc::getpid() } as u64;
     assert!(state_with(0, Some(pid), port).is_none(), "a thread of this process (by its task's pid)");
@@ -496,12 +496,12 @@ fn a_thread_is_this_processs_when_the_kernel_lists_it() {
     };
     let before = refs();
     for _ in 0..200 {
-        assert!(own_thread(mine) && own_thread(other));
+        assert_eq!((own_thread(mine), own_thread(other)), (Some(true), Some(true)));
     }
     assert!(refs() < before + 100, "rights to the thread are left behind: {before} then {}", refs());
     let mut port = 0u32;
     assert_eq!(unsafe { mach_port_allocate(crate::guestmem::task(), 1, &mut port) }, 0, "mach_port_allocate");
-    assert!(!own_thread(port), "a port that is no thread");
+    assert_eq!(own_thread(port), Some(false), "a port that is no thread");
     unsafe { mach_port_destroy(crate::guestmem::task(), port) };
     drop(go);
     h.join().unwrap();

@@ -67,12 +67,13 @@ fn a_profile_is_replaced_whole_never_written_over() {
 fn a_save_whose_write_failed_is_made_again() {
     in_a_process_of_its_own("aot::save_tests::a_save_whose_write_failed_is_made_again", |store| {
         let profile = image(store);
-        // A directory in the profile's place: the write fails, and the store is otherwise well.
-        std::fs::create_dir(&profile).unwrap();
+        // A directory in the place of its temporary file: the write fails, and the store is otherwise well.
+        let blocked = profile.with_extension(format!("profile.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
         ran(0..3);
         save_profile();
-        assert!(profile.is_dir(), "control: the write failed");
-        std::fs::remove_dir(&profile).unwrap();
+        assert!(blocked.is_dir() && !profile.exists(), "control: the write failed");
+        std::fs::remove_dir(&blocked).unwrap();
         exec_failed();
         save_profile_and_go_on();
         assert!(!profile.exists(), "a program that goes on tried again with nothing new");
@@ -117,12 +118,13 @@ fn both_sides_of_a_fork_save_what_they_run_after_it() {
         assert_eq!(saved(), 1 + 2 * many, "the parent's blocks since its fork are saved at its end, beside the child's");
         // A store that cannot be written: one save tries, and the forks after it, with little new, do not try again.
         std::fs::remove_file(&profile).unwrap();
-        std::fs::create_dir(&profile).unwrap();
+        let blocked = profile.with_extension(format!("profile.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
         exec_failed();
         ran(8000..8000 + many);
         save_profile();
-        assert!(profile.is_dir(), "control: the write failed");
-        std::fs::remove_dir(&profile).unwrap();
+        assert!(blocked.is_dir() && !profile.exists(), "control: the write failed");
+        std::fs::remove_dir(&blocked).unwrap();
         assert_eq!(fork(8000 + many..8002 + many), 0, "a fork after a failed save tried again with nothing much new");
     });
 }

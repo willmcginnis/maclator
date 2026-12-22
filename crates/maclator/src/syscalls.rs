@@ -4051,11 +4051,12 @@ mod arena_tests {
 fn deallocate_args_16k(mut a: [u64; 8]) -> [u64; 8] {
     let Some(Some(arena)) = ARENA.get() else { return a };
     // (Only the part handed out so far: past it nothing is the arena's own allocation.)
-    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] - arena.base >= arena.next.load(Ordering::SeqCst) {
+    let end = arena.base + arena.next.load(Ordering::SeqCst);
+    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] >= end {
         return a;
     }
     let (at, len) = guest_pages(a[1], a[2]);
-    if len <= arena.base + arena.size - at {
+    if len <= end - at {
         (a[1], a[2]) = (at, len);
     }
     a
@@ -5787,15 +5788,17 @@ mod tests {
         }
         let code = crate::sandboxcheck::tests::in_child(|| {
             let task = crate::guestmem::task() as u64;
+            let thread = unsafe { libc::mach_thread_self() } as u64;
             let reply = unsafe { mig_get_reply_port() } as u64;
             let page = |prot| unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, prot, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) } as u64;
-            let send = |at: u64, id: u64, size: u64| {
+            let send_to = |port: u64, at: u64, id: u64, size: u64| {
                 let mut cpu = Cpu::new();
                 // MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL; COPY_SEND, MAKE_SEND_ONCE
-                cpu.x[..8].copy_from_slice(&[at, 3 | 1 << 33, 19 | 21 << 8 | size << 32, task | reply << 32, id << 32, reply << 32, 512, 0]);
+                cpu.x[..8].copy_from_slice(&[at, 3 | 1 << 33, 19 | 21 << 8 | size << 32, port | reply << 32, id << 32, reply << 32, 512, 0]);
                 mach_trap(&mut cpu, 47);
                 cpu.x[0]
             };
+            let send = |at, id, size| send_to(task, at, id, size);
             for (k, id) in [2880u64, 3402, 3603, 4813, 8000, 3405].into_iter().enumerate() {
                 for bad in [0x1000, page(libc::PROT_NONE)] {
                     if send(bad, id, 40) != 0x1000_0002 {
@@ -5803,11 +5806,14 @@ mod tests {
                     }
                 }
             }
-            // thread_suspend, which the engine answers itself: the reply cannot be written over a read-only message.
+            // thread_suspend of this thread, which the engine answers itself (KERN_SUCCESS, and the thread runs on): the reply
+            // cannot be written over a read-only message.
             let read_only = page(libc::PROT_READ);
             let good = page(libc::PROT_READ | libc::PROT_WRITE);
-            match (send(read_only, 3605, 24), send(good, 3605, 24), unsafe { *((good + 20) as *const u32) }) {
-                (0x1000_4008, 0, 3705) => 0,
+            unsafe { *((good + 32) as *mut u32) = 77 };
+            let answers = (send_to(thread, read_only, 3605, 24), send_to(thread, good, 3605, 24));
+            match (answers.0, answers.1, unsafe { (*((good + 20) as *const u32), *((good + 32) as *const u32)) }) {
+                (0x1000_4008, 0, (3705, 0)) => 0,
                 (0x1000_4008, ..) => 4,
                 _ => 3,
             }

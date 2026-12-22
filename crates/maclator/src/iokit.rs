@@ -143,7 +143,8 @@ pub fn intercept(args: &[u64; 8]) -> Option<u64> {
     // get_state with the guest's own state where a whole one is published (tstate.rs: a thread
     // of another engine process, in a system call), a failure otherwise.
     match id {
-        3605 | 3606 if !crate::tstate::own_thread(rport) => None,
+        // Where that cannot be told, a suspend is not made and a resume is: neither leaves a thread stopped.
+        3605 | 3606 if !crate::tstate::own_thread(rport).unwrap_or(id == 3605) => None,
         3605 | 3606 => error(&mut m, KERN_SUCCESS),
         3603 => {
             let mut b = [0u8; 40];
