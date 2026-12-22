@@ -662,6 +662,16 @@ impl Run {
         let b = self.builds();
         b.iter().filter(|s| s.0 == "start" && !b.iter().any(|e| e.1 == s.1 && (e.0 == "end" || e.0 == "fail"))).map(|s| s.1).collect()
     }
+
+    /// The build record of image `tag` in this process's format.
+    fn record(&self, tag: u8) -> std::path::PathBuf {
+        self.cache().join(format!("{}.{}.build", identity_prefix(&key_of(tag)).unwrap(), format_tag()))
+    }
+
+    /// The pid on the `n`th build log line of `what`.
+    fn pid_of(&self, what: &str, n: usize) -> u32 {
+        self.builds().iter().filter(|b| b.0 == what).nth(n).map(|b| b.1).unwrap()
+    }
 }
 
 impl Drop for Run {
@@ -1007,6 +1017,49 @@ fn a_request_whose_turn_did_not_come_leaves_its_record_saying_so() {
     }
     let recs = record();
     assert!(recs.len() == 1 && recs[0].1.starts_with(b"state=built "), "control: the record says built after the build: {recs:?}");
+}
+
+/// An exit that builds in its own process (MACLATOR_AOT_SYNC) and gives up waiting for its turn writes nothing to the record
+/// it claimed: the record's descriptor is in the table the guest shares, and by then its number may be another file's. The
+/// control: a forked builder that gives up the same way writes the record.
+#[test]
+fn an_in_process_build_that_gives_up_writes_no_record() {
+    child_or!();
+    let r = Run::new("aot::once_tests::an_in_process_build_that_gives_up_writes_no_record", "syncdrop");
+    let _held = hold_locks(&r, &["aot-builder.lock"]);
+    r.exit(75, 0, &[("MACLATOR_AOT_SYNC", "1"), ("MCL_TEST_QUEUE_WAIT_MS", "300")]);
+    let record = r.record(75);
+    assert_eq!(std::fs::read(&record).ok(), Some(vec![]), "the record the in-process build claimed, after it gave up");
+    r.exit(75, 1, &[("MCL_TEST_QUEUE_WAIT_MS", "300")]);
+    assert!(r.wait_for("forked", 1, 10), "control: the exit forked no builder: {:?}", r.builds());
+    assert!(gone(r.pid_of("forked", 0), 30), "control: the forked builder did not give up");
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert!(text.starts_with("state=dropped "), "control: the record after the forked builder gave up: {text:?}");
+    assert_eq!(r.count("start"), 0, "nothing was built while the builder lock was held: {:?}", r.builds());
+}
+
+/// A builder lock that cannot be opened (here a directory has its name: EISDIR) is recorded as that, and only a lock file
+/// that others can write as "not a file of ours".
+#[test]
+fn a_dropped_request_says_whether_the_builder_lock_could_not_be_opened_or_is_not_ours() {
+    child_or!();
+    let test = "aot::once_tests::a_dropped_request_says_whether_the_builder_lock_could_not_be_opened_or_is_not_ours";
+    let why = |tag: u8, make: &dyn Fn(&std::path::Path)| {
+        let r = Run::new(test, &format!("lock{tag}"));
+        make(&r.cache().join("aot-builder.lock"));
+        r.exit(tag, 0, &[]);
+        assert!(r.wait_for("forked", 1, 10), "the exit forked no builder: {:?}", r.builds());
+        assert!(gone(r.pid_of("forked", 0), 30), "the builder did not give up");
+        BuildRecord::parse(&std::fs::read(r.record(tag)).unwrap()).map(|b| (b.state, b.why))
+    };
+    let unopened = why(76, &|p| std::fs::create_dir(p).unwrap());
+    assert_eq!(unopened, Some((BuildState::Dropped, "the-builder-lock-could-not-be-opened".into())));
+    let not_ours = why(77, &|p| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(p, b"").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o666)).unwrap();
+    });
+    assert_eq!(not_ours, Some((BuildState::Dropped, "the-builder-lock-is-not-a-file-of-ours".into())));
 }
 
 /// Under the floor of free space nothing is built, nor forked for; above it the next exit builds.
