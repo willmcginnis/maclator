@@ -4,7 +4,7 @@
 //! libc::fork copies the whole address space but only the calling thread. A lock another host
 //! thread held at that instant is copied held, and nothing in the child will ever release it.
 //! `fork` takes every translator lock first (the pthread_atfork prepare/parent/child pattern,
-//! done at the two places that fork: the guest's fork and vfork, and the AOT builder), forks,
+//! done at the places that fork: the guest's fork and vfork, and the AOT builder), forks,
 //! releases them in the parent, and in the child writes a fresh initialiser over each one
 //! (forksync), so the child starts with every lock free and with no waiter state from the
 //! parent.

@@ -940,8 +940,18 @@ fn read_profile(path: &std::path::Path) -> BTreeSet<u64> {
 
 /// Save this run's profile; if an image has no translation that this run could load, and none has been made or tried
 /// for it, or its profile has outgrown the one it has (see "One build per image" below), build it in a background
-/// (forked) process.
+/// (forked) process. For a process that is ending: that builder is its child.
 pub fn save_profile() {
+    save(false);
+}
+
+/// `save_profile` for a process that goes on (a fork, an execve): its builder is no child of its, so the program neither
+/// waits for a builder nor is told of one by a wait for any child.
+pub fn save_profile_and_go_on() {
+    save(true);
+}
+
+fn save(goes_on: bool) {
     if !ENABLED.load(Ordering::Relaxed) || SAVED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1065,7 +1075,14 @@ pub fn save_profile() {
     // the code it needs to translate.
     let pid = if sync { 0 } else { crate::forksafe::fork() };
     if pid != 0 {
+        if goes_on && pid > 0 {
+            reap(pid);
+        }
         return;
+    }
+    // Of a process that goes on, the builder is a child of this child, which ends at once and is reaped above.
+    if goes_on && !sync && crate::forksafe::fork() != 0 {
+        unsafe { libc::_exit(0) };
     }
     // An image marked changed after this save chose it (another thread changed its code meanwhile, and the invalidation
     // marked it) is not built: what this builder reads is the changed code. In a forked builder the record is the
@@ -1111,6 +1128,19 @@ pub fn save_profile() {
     }
     if !sync {
         unsafe { libc::_exit(0) };
+    }
+}
+
+/// Wait for this process's own child `pid`, which ends at once. ECHILD: another thread's wait for any child took it first,
+/// or the program ignores SIGCHLD and the kernel took it. Asked again and again, never slept on in the kernel: when the
+/// program ignores SIGCHLD the kernel takes the child without waking a wait for it, until the program's last child is gone.
+fn reap(pid: libc::pid_t) {
+    loop {
+        match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
+            0 => std::thread::sleep(std::time::Duration::from_millis(1)),
+            -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            _ => return,
+        }
     }
 }
 

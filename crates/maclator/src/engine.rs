@@ -28,7 +28,12 @@ pub fn invalidate_range(_addr: u64, _len: u64) {
 }
 
 pub fn flush_profile() {
-    crate::jit::flush_profile();
+    crate::jit::flush_profile(false);
+}
+
+/// `flush_profile` before a fork or an execve: the process may go on (aot::save_profile_and_go_on).
+pub fn flush_profile_and_go_on() {
+    crate::jit::flush_profile(true);
 }
 
 /// Registry of running guest CPUs (for SIGUSR1 diagnostics).

@@ -2487,7 +2487,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // fork (not the raw syscall) so the host libSystem re-initialises in the child
             // (mach_task_self, MIG reply ports, ...); the JIT reads guest memory through
             // mach_vm_read with the cached task port.
-            crate::engine::flush_profile();
+            crate::engine::flush_profile_and_go_on();
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
             // crash waits only for the fork itself.
             let _start = crate::engine::child_start();
@@ -2659,7 +2659,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             // Nothing more once this process is ending for a crash (engine::park_if_crashing).
             crate::engine::park_if_crashing();
             if n == SYS_EXECVE {
-                crate::engine::flush_profile();
+                crate::engine::flush_profile_and_go_on();
             }
             // Not once this process is ending for a crash (engine::child_start); taken after the save above, so a
             // crash waits only for the exec or spawn itself.

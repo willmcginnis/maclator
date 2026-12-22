@@ -22,7 +22,8 @@ pub(super) const TEST_SETTINGS: &[&str] = &[
     "MCL_ONCE_ROLE", "MCL_ONCE_TAG", "MCL_ONCE_BLOCK", "MCL_ONCE_SLID", "MCL_ONCE_HOLD", "MCL_ONCE_LIB", "MCL_ONCE_REPLACE",
     "MCL_ONCE_UNMAPPED", "MCL_ONCE_SECOND_PAGE", "MCL_ONCE_NOLOAD", "MCL_ONCE_LIB_AGAIN", "MCL_ONCE_TAG2", "MCL_ONCE_EXEC", "MCL_ONCE_EXEC_REPORT",
     "MCL_ONCE_EXEC_TAG2", "MCL_ONCE_EXEC_FAIL", "MCL_ONCE_SAVE_RACE", "MCL_ONCE_CHILD_STORE", "MCL_ONCE_SAVE_TIMEOUT",
-    "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK",
+    "MCL_ONCE_DUP2_DURING_SAVE", "MCL_ONCE_CHANGE_CODE", "MCL_ONCE_CHANGE_BEFORE_FORK", "MCL_ONCE_GOES_ON",
+    "MCL_ONCE_IGNORES_SIGCHLD",
     "MCL_MAP_ROLE", "MCL_MAP_TAG", "MCL_MAP_AT", "MCL_MAP_BIG", "MCL_MAP_TAG2", "MCL_MAP_SANDBOX", "MCL_MAP_HOLD",
     "MCL_MAP_RERUN", "MCL_MAP_REPORT", "MCL_MAP_SWAP_AFTER_CHECKS", "MCL_MAP_DUP2_AFTER_CHECKS", "MCL_MAP_RUN_IN_CACHE_FIRST",
     "MCL_MAP_PUBLISH_LOG", "MCL_MAP_SLOW_CALL", "MCL_MAP_REPLACE_HOW", "MCL_MAP_OPT", "MCL_MAP_OPT_OUT", "MCL_MAP_WHY",
@@ -270,6 +271,59 @@ fn exit_in_child() {
         std::fs::remove_file(&profile).unwrap();
         execve();
         std::fs::write(report, format!("blocks {second:x?} third-wrote {}", profile.exists())).unwrap();
+        return;
+    }
+    // MCL_ONCE_GOES_ON (a report file): the program forks, as a guest does, and waits for its child; then a new block, and an
+    // execve that fails. After each, a wait for any child, not blocking: its answer and errno go to the report. With
+    // MCL_ONCE_IGNORES_SIGCHLD the program ignores SIGCHLD and has another child, which lives on past the test (a minute).
+    if let Ok(report) = std::env::var("MCL_ONCE_GOES_ON") {
+        let tag: u8 = std::env::var("MCL_ONCE_TAG").unwrap().parse().unwrap();
+        let (start, end) = map_code(CODE_AT);
+        register_main(&path_of(tag), uuid(tag), start, end, vec![start]);
+        note_translated(start);
+        let any_child = || match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            -1 => format!("errno {}", std::io::Error::last_os_error().raw_os_error().unwrap()),
+            pid => format!("{pid}"),
+        };
+        let ignores = std::env::var_os("MCL_ONCE_IGNORES_SIGCHLD").is_some();
+        let mut other = 0;
+        if ignores {
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            other = unsafe { libc::fork() };
+            assert!(other >= 0, "the other child: {}", std::io::Error::last_os_error());
+            if other == 0 {
+                unsafe { libc::sleep(60) };
+                unsafe { libc::_exit(0) };
+            }
+        }
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 2; // SYS_FORK
+        crate::syscalls::handle_svc(&mut cpu);
+        if cpu.x[1] == 1 {
+            unsafe { libc::_exit(0) };
+        }
+        assert!(cpu.cf == 0, "the fork");
+        if !ignores {
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(cpu.x[0] as libc::pid_t, &mut st, 0) }, cpu.x[0] as libc::pid_t, "the program's own child");
+        }
+        let after_fork = any_child();
+        // Another image, so the execve's save has one of its own to ask for (the first is held by its builder).
+        exec_failed();
+        let (s2, e2) = map_code(CODE_AT_SLID);
+        register_main(&path_of(tag + 1), uuid(tag + 1), s2, e2, vec![s2]);
+        note_translated(s2);
+        let missing = std::ffi::CString::new(cache_dir().join("no-such-program").to_str().unwrap()).unwrap();
+        let (argv, envp) = ([missing.as_ptr() as u64, 0u64], [0u64]);
+        let mut cpu = maclator_core::cpu::Cpu::new();
+        cpu.x[16] = 59;
+        (cpu.x[0], cpu.x[1], cpu.x[2]) = (missing.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
+        crate::syscalls::handle_svc(&mut cpu);
+        assert!(cpu.cf != 0, "the execve failed");
+        std::fs::write(report, format!("fork {after_fork}, execve {}", any_child())).unwrap();
+        if ignores {
+            unsafe { libc::kill(other, libc::SIGKILL) };
+        }
         return;
     }
     // MCL_ONCE_SAVE_RACE: a save on another thread that builds in this process (MACLATOR_AOT_SYNC), its build held until
@@ -1456,6 +1510,43 @@ fn a_build_in_the_exiting_process_holds_nothing_across_its_exec() {
     assert_eq!(by(&key_of(46)), vec![pid], "builds of the image built before the exec (and loaded after it): {:?}", r.builds());
     assert_eq!(by(&image_key("main", &uuid(47), &path_of(47), CODE_AT_SLID)), vec![pid], "builds of the exec'd program's own image: {:?}", r.builds());
     assert_eq!(r.count("forked"), 0, "nothing forked in-process builds");
+}
+
+/// A program that goes on after a save (a fork, an execve that failed) has no builder among its children, so a program that
+/// waits for all its children does not wait for a build: with the queue full, the builders of both saves are waiting when
+/// the program asks for any child, and it has none (ECHILD). Both build once the queue frees.
+#[test]
+fn a_program_that_goes_on_has_no_builder_among_its_children() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_program_that_goes_on_has_no_builder_among_its_children", "goeson");
+    let held = hold_locks(&r, &FULL_QUEUE);
+    let report = r.dir.join("children.txt");
+    r.exit(26, 0, &[("MCL_ONCE_GOES_ON", report.to_str().unwrap())]);
+    let none = format!("errno {}", libc::ECHILD);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), format!("fork {none}, execve {none}"));
+    assert!(r.wait_for("forked", 2, 10), "control: a builder for each save: {:?}", r.builds());
+    assert_eq!(r.count("start"), 0, "control: they were waiting: {:?}", r.builds());
+    drop(held);
+    assert!(r.wait_for("end", 2, 60), "both images were built once the queue freed: {:?}", r.builds());
+}
+
+/// A program that ignores SIGCHLD and has another child goes on from its fork, and from an execve that fails, at once: the
+/// kernel takes the engine's own short-lived child there without waking a wait for it while the other child lives.
+#[test]
+fn a_program_that_ignores_its_children_is_not_held_by_the_engines() {
+    child_or!();
+    let r = Run::new("aot::once_tests::a_program_that_ignores_its_children_is_not_held_by_the_engines", "ignores");
+    let held = hold_locks(&r, &FULL_QUEUE);
+    let report = r.dir.join("children.txt");
+    let env = [("MCL_ONCE_GOES_ON", report.to_str().unwrap()), ("MCL_ONCE_IGNORES_SIGCHLD", "1")];
+    let begun = Instant::now();
+    r.exit(26, 0, &env);
+    let took = begun.elapsed();
+    // The other child lives for a minute: a wait that slept would have ended only with it.
+    assert!(took < Duration::from_secs(30), "the program was held for {took:?}");
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "fork 0, execve 0", "control: its other child was alive throughout");
+    assert!(r.wait_for("forked", 2, 10), "control: a builder for each save: {:?}", r.builds());
+    drop(held);
 }
 
 /// An execve that fails, and the program runs on: what it runs afterwards still reaches the profile at its next save
