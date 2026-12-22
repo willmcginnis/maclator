@@ -694,10 +694,10 @@ static PROGRAM_PATH: crate::forksync::FOnceLock<String> = crate::forksync::FOnce
 /// executable as a path inside the bundle, relative or not, maybe a link. Where the sysroot or the overlay stands in for the
 /// path asked for (`asked`), it is the path the guest knows the program by, as a Mac's report has it, not the stand-in's.
 pub(crate) fn set_program_path(path: &str, asked: &str) {
-    PROGRAM_PATH.get_or_init(|| {
-        let host = absolute_program_path(path);
-        crate::paths::as_named(asked, &host).unwrap_or(host)
-    });
+    // (Made first: an initialiser takes no translator lock, and as_named does.)
+    let host = absolute_program_path(path);
+    let known = crate::paths::as_named(asked, &host).unwrap_or(host);
+    PROGRAM_PATH.get_or_init(|| known);
 }
 
 /// `path` made absolute (against this process's directory when it is relative) with its links resolved, as resolve_path

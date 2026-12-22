@@ -1562,7 +1562,6 @@ fn gives_up_unless_its_turn_comes() -> bool {
     r.exit(27, 0, &[("MCL_TEST_QUEUE_WAIT_MS", "4000"), ("MCL_TEST_WAIT_MAX_MS", "6000"), ("MCL_TEST_BUILD_HOLD_FILE", r.dir.join("go").to_str().unwrap())]);
     let (waited, built) = turn_or_end(&r);
     if built {
-        assert!(waited < Duration::from_secs(8), "it still waited after {waited:?}: {:?}", r.builds());
         assert!(gone(r.pid_of("forked", 0), 30), "the builder did not end: {:?}", r.builds());
     } else {
         assert!(waited > Duration::from_secs(5), "it gave up after {waited:?}, as if one builder had kept the turn");

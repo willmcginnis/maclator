@@ -23,7 +23,7 @@ const PATH_AT: usize = 248;
 const REGION_SIZE: usize = PATH_AT + 1024;
 
 /// The volume `path` is on, by where it is mounted. Of a file or directory removed since: that of the nearest directory above
-/// it that is there.
+/// it that is there. None when that cannot be read.
 fn volume_of(path: &CStr) -> Option<Vec<u8>> {
     // A test's volume is a directory: what lies in it is on a volume of its own, and not on the one it really is on.
     #[cfg(test)]
@@ -37,6 +37,9 @@ fn volume_of(path: &CStr) -> Option<Vec<u8>> {
     if unsafe { libc::statfs(path.as_ptr(), &mut st) } == 0 {
         return Some(mounted_at(&st));
     }
+    if !matches!(unsafe { *libc::__error() }, libc::ENOENT | libc::ENOTDIR) {
+        return None;
+    }
     let b = path.to_bytes();
     let above = b[..b.iter().rposition(|&c| c == b'/')?].to_vec();
     if above.is_empty() { Some(b"/".to_vec()) } else { volume_of(&std::ffi::CString::new(above).ok()?) }
@@ -46,7 +49,7 @@ fn mounted_at(st: &libc::statfs) -> Vec<u8> {
     unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes().to_vec()
 }
 
-/// The volume with the id `id` (an fsid_t), of a file whose path the kernel does not know any more.
+/// The volume with the id `id` (an fsid_t).
 fn volume_with(id: [u8; 8]) -> Option<Vec<u8>> {
     const MNT_NOWAIT: i32 = 2;
     let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
@@ -75,14 +78,16 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
         .flatten()
         .filter_map(|p| volume_of(&cstring(&p)?))
         .collect();
-    let may_go = |path: &CStr| volume_of(path).is_some_and(|m| !stays(&m, &own));
+    let may_go = |path: &CStr| volume_of(path).is_none_or(|m| !stays(&m, &own));
     // (No path: that file was removed since, and is kept all the same.)
     if started_as().is_none_or(|p| may_go(&p)) {
         return false;
     }
-    // A directory that cannot be read (removed since) may be on one too. (A store named from it stays with it.)
+    // A directory that cannot be read (removed since) may be on one too. (A store, or a file the builder is to write, named
+    // from it stays with it.)
     let leave = std::env::current_dir().ok().and_then(|d| cstring(&d)).is_none_or(|d| may_go(&d));
-    if leave && (store.is_relative() || unsafe { libc::chdir(c"/".as_ptr()) } != 0) {
+    let done_file = std::env::var_os("MACLATOR_AOT_DONE_FILE").is_some_and(|p| std::path::Path::new(&p).is_relative());
+    if leave && (store.is_relative() || done_file || unsafe { libc::chdir(c"/".as_ptr()) } != 0) {
         return false;
     }
     let mut b = [0u8; REGION_SIZE];
@@ -96,18 +101,20 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
             // No more regions of files, or the next one's file is gone (its volume unmounted by force, say). Then the next
             // region of any kind is passed over; when there is none either, that is all.
             match end_of_region(at) {
-                Some(end) if end > at => at = end,
-                _ => return true,
+                Ok(Some(end)) if end > at => at = end,
+                Ok(None) => return true,
+                _ => return false,
             }
             continue;
         }
         let long = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let (start, size, readable) = (long(80), long(88), b[0] & libc::PROT_READ as u8 != 0);
         let Some(end) = start.checked_add(size).filter(|&e| e > at) else { return false };
-        let goes = match CStr::from_bytes_until_nul(&b[PATH_AT..]) {
-            Ok(p) if !p.is_empty() => may_go(p),
-            _ => volume_with(b[VOLUME_AT..PATH_AT].try_into().unwrap()).is_some_and(|m| !stays(&m, &own)),
-        };
+        // By its volume's id, which it has whatever became of its path; (in a test, by its path first).
+        let path = CStr::from_bytes_until_nul(&b[PATH_AT..]).ok().filter(|p| !p.is_empty());
+        let of_a_test = path.filter(|_| cfg!(test)).and_then(volume_of);
+        let Some(volume) = of_a_test.or_else(|| volume_with(b[VOLUME_AT..PATH_AT].try_into().unwrap())) else { return false };
+        let goes = !stays(&volume, &own);
         let wanted = readable && images.iter().any(|&(s, e)| s < end && start < e);
         if goes && !replace(start, size, wanted) {
             return false;
@@ -116,15 +123,19 @@ pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
     }
 }
 
-/// Where the first region of this process's memory at or above `at` ends.
-fn end_of_region(at: u64) -> Option<u64> {
+/// Where the first region of this process's memory at or above `at` ends, None when there is none; Err: the kernel does not say.
+fn end_of_region(at: u64) -> Result<Option<u64>, i32> {
     extern "C" {
         fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
     }
     const VM_REGION_BASIC_INFO_64: i32 = 9;
     let (mut at, mut size, mut info, mut count, mut object) = (at, 0u64, [0i32; 16], 9u32, 0u32);
     let kr = unsafe { mach_vm_region(crate::guestmem::task(), &mut at, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object) };
-    (kr == 0).then(|| at.saturating_add(size))
+    match kr {
+        0 => Ok(Some(at.saturating_add(size))),
+        1 => Ok(None), // KERN_INVALID_ADDRESS
+        kr => Err(kr),
+    }
 }
 
 /// The file the kernel started this process as.
@@ -163,13 +174,16 @@ fn replace(at: u64, size: u64, copy: bool) -> bool {
             unread.extend(pages.filter_map(|(from, page)| (!crate::guestmem::read(from, page)).then_some(from)));
         }
     }
-    let there = map(at, libc::PROT_READ | libc::PROT_WRITE, anon | libc::MAP_FIXED) as u64 == at;
+    let mut there = map(at, libc::PROT_READ | libc::PROT_WRITE, anon | libc::MAP_FIXED) as u64 == at;
     if there {
         unsafe {
             std::ptr::copy_nonoverlapping(kept as *const u8, at as *mut u8, len);
-            libc::mprotect(at as *mut libc::c_void, len, libc::PROT_READ);
             for page in unread {
-                libc::mprotect(page as *mut libc::c_void, PAGE, libc::PROT_NONE);
+                there &= libc::mprotect(page as *mut libc::c_void, PAGE, libc::PROT_NONE) == 0;
+            }
+            // Rather nothing there than zeros.
+            if !there {
+                libc::munmap(at as *mut libc::c_void, len);
             }
         }
     }

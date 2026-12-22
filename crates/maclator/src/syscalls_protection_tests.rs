@@ -10,6 +10,12 @@ fn task() -> u64 {
 /// A mach_msg2 send and receive of the request `id` with `words` (offset, 32 bits) and `longs` (offset, 64 bits) in its
 /// body, of `size` bytes, with a port descriptor for `port` first where there is one. The reply.
 fn call(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: &[(usize, u64)]) -> [u8; 256] {
+    call_with(id, size, port, words, longs, 0, false)
+}
+
+/// As `call`, with receive options (`receive`: the trailer asked for), and with the answer received by a call of its own
+/// (`apart`), as after an interrupted receive.
+fn call_with(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: &[(usize, u64)], receive: u64, apart: bool) -> [u8; 256] {
     extern "C" {
         fn mig_get_reply_port() -> u32;
     }
@@ -28,9 +34,17 @@ fn call(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: 
     let reply = unsafe { mig_get_reply_port() } as u64;
     let bits = 19 | 21 << 8 | if port.is_some() { 1 << 31 } else { 0 }; // COPY_SEND, MAKE_SEND_ONCE, MACH_MSGH_BITS_COMPLEX
     let mut cpu = Cpu::new();
-    cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, 3 | 1 << 33, bits | (size as u64) << 32, task() | reply << 32, (id as u64) << 32, port.is_some() as u64 | reply << 32, 256, 0]);
+    // MACH_SEND_MSG, MACH_RCV_MSG, MACH64_SEND_KOBJECT_CALL
+    let options = 1 | 1 << 33 | if apart { 0 } else { 2 | receive };
+    cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, options, bits | (size as u64) << 32, task() | reply << 32, (id as u64) << 32, port.is_some() as u64 | reply << 32, 256, 0]);
     mach_trap(&mut cpu, 47);
     assert_eq!(cpu.x[0], 0, "message {id}: the mach_msg2 itself");
+    if apart {
+        assert_eq!(word(&m.0, 20), 0, "control: message {id} has no answer yet");
+        cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, 2 | receive, 0, 0, 0, reply << 32, 256, 0]);
+        mach_trap(&mut cpu, 47);
+        assert_eq!(cpu.x[0], 0, "message {id}: its receive");
+    }
     assert_eq!(word(&m.0, 20), id + 100, "message {id}: its reply");
     m.0
 }
@@ -213,6 +227,7 @@ fn a_memory_entry_of_executable_memory_can_be_made_and_mapped() {
     let b = entry(fenced(RX));
     assert_ne!(word(&b, 0) & 1 << 31, 0, "an entry: error {}", word(&b, 32));
     let name = word(&b, 28);
+    assert!(crate::protections::notes_entry(name));
     let map_of_it = |cur| {
         let b = call(4811, 100, Some(name), &[(72, 1), (88, cur), (92, 5), (96, 1)], &[(56, 0x4000), (64, 0x3fff)]);
         assert_eq!(word(&b, 32), 0, "its map");
@@ -225,8 +240,29 @@ fn a_memory_entry_of_executable_memory_can_be_made_and_mapped() {
     assert_eq!((told(at).2, told(at).3), (1, 5));
     assert_eq!(trap(14, [task(), at, 0x4000, 0, RX]), 0, "mach_vm_protect");
     assert_eq!((told(at).2, told(at).3), (5, 5));
+    // Given up (mach_port_deallocate), its name says nothing any more.
+    assert_eq!(trap(18, [task(), name as u64, 0, 0, 0]), 0);
+    assert!(!crate::protections::notes_entry(name), "a name that may come to be another port's");
     let b = entry(fenced(R));
     assert_eq!((word(&b, 0) & 1 << 31, word(&b, 32)), (0, 2), "control: KERN_PROTECTION_FAILURE for memory that cannot be executed");
+}
+
+/// An answer received by a call of its own, as after a receive that was interrupted, is put right like any other. And what
+/// the kernel wrote after an answer (a trailer the guest asked for) stays as it is, though the engine changed the request there.
+#[test]
+fn an_answer_that_comes_later_or_with_a_trailer_is_right() {
+    let p = fenced(RX);
+    let ask = |apart| {
+        let b = call_with(4816, 48, None, &[(40, 9), (44, 9)], &[(32, p)], 0, apart);
+        (long(&b, 48), word(&b, 68))
+    };
+    assert_eq!((ask(false), ask(true)), ((p, 5), (p, 5)));
+    let words = [(72, 1), (88, 5), (92, 5), (96, 1)];
+    let audit = 3 << 24; // MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT): 52 bytes
+    let b = call_with(4821, 100, Some(task() as u32), &words, &[(56, 0x4000), (64, 0x3fff), (76, p)], audit, false);
+    assert_eq!((word(&b, 4), word(&b, 32), word(&b, 44)), (52, 0, 5), "the answer");
+    assert_eq!(word(&b, 56), 52, "control: its trailer");
+    assert!(word(&b, 88) != 5 && word(&b, 92) != 5, "the kernel's audit token, not the request");
 }
 
 /// The child of a fork has the parent's memory, and what is recorded of it.
