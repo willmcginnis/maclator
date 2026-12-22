@@ -3690,6 +3690,7 @@ impl Arena {
         let orig_hint = unsafe { *(args[1] as *const u64) };
         unsafe { *(args[1] as *mut u64) = at };
         let mut fixed = *args;
+        fixed[2] = sz; // whole guest pages, as an arm64 kernel gives
         fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
         let r = hostsys::mach(10, &fixed);
         if r.rax == 0 {
@@ -3703,10 +3704,11 @@ impl Arena {
     }
 }
 
+static ARENA: crate::forksync::FOnceLock<Option<Arena>> = crate::forksync::FOnceLock::new();
+
 /// This process's arena, reserved at the first ANYWHERE allocation; None if the host gave no base (said once, with
 /// tracing on).
 fn arena(trace: bool) -> Option<&'static Arena> {
-    static ARENA: crate::forksync::FOnceLock<Option<Arena>> = crate::forksync::FOnceLock::new();
     ARENA
         .get_or_init(|| {
             let a = Arena::reserve(&ARENA_BASES, ARENA_SIZE);
@@ -3779,7 +3781,6 @@ mod arena_tests {
 
     extern "C" {
         fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
-        fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
     }
 
     /// The region at or above `addr`: its start, its size and its current protection (VM_REGION_BASIC_INFO_64).
@@ -3793,8 +3794,8 @@ mod arena_tests {
     }
 
     /// This process's arena is made, and an ANYWHERE allocation of this task through the trap is placed in it: at a
-    /// 16 KiB boundary inside it, with nothing else in the rest of its 16 KiB page (the reservation, no access, is still
-    /// there). Before the bases above the range Apple silicon reserves in every process were added, the host gave none
+    /// 16 KiB boundary inside it, and whole guest pages of it, though it asked for less; freed with the size it asked for,
+    /// all of it goes, as an arm64 kernel gives and frees memory. Before the bases above the range Apple silicon reserves in every process were added, the host gave none
     /// of the arena's bases there, under Rosetta 2 too, and every allocation went to the host at 4 KiB, silently: this
     /// test fails wherever no base is free.
     #[test]
@@ -3808,12 +3809,17 @@ mod arena_tests {
         cpu.x[3] = 1;
         mach_trap(&mut cpu, 10);
         assert_eq!(cpu.x[0], 0, "mach_vm_allocate");
-        let after = region(at + 0x1000);
-        assert_eq!(unsafe { mach_vm_deallocate(me, at, 0x1000) }, 0, "mach_vm_deallocate");
+        let last = region(at + 0x3000);
+        cpu.x[0] = me as u64;
+        (cpu.x[1], cpu.x[2]) = (at, 0x1000);
+        mach_trap(&mut cpu, 12);
+        assert_eq!(cpu.x[0], 0, "mach_vm_deallocate");
+        let after = region(at);
         let a = arena(false).expect("no arena: the host gave none of its bases, so ANYWHERE allocations go to the host unplaced");
         assert!(ARENA_BASES.contains(&a.base), "the arena is at {:#x}, not one of its bases", a.base);
         assert!(at >= a.base && at + 0x4000 <= a.base + a.size && at % 0x4000 == 0, "placed at {at:#x}, not on a 16 KiB boundary inside the arena ({:#x}+{:#x})", a.base, a.size);
-        assert!(after.0 == at + 0x1000 && after.1 >= 0x3000 && after.2 == 0, "the rest of its 16 KiB page is not the arena's reservation alone: the region there is {:#x}+{:#x} with protection {}", after.0, after.1, after.2);
+        assert!(last.0 <= at + 0x3000 && last.2 == 3, "the end of its 16 KiB page is not its own, to read and write: the region there is {:#x}+{:#x} with protection {}", last.0, last.1, last.2);
+        assert!(after.0 >= at + 0x4000, "a part of it is left after it was freed: the region at {:#x}+{:#x} with protection {}", after.0, after.1, after.2);
     }
 
     /// The bases the arena has always been tried at come first, in their order, so a host that gave one keeps its arena
@@ -3827,6 +3833,21 @@ mod arena_tests {
             assert!(b >= 0x70_0000_0000 && b % 0x4000 == 0 && b + ARENA_SIZE <= crate::tstate::TABLE_AT, "{b:#x}");
         }
     }
+}
+
+/// mach_vm_deallocate's arguments, for a range in this process's arena made whole guest pages (16 KiB), as an arm64 kernel
+/// frees them: an allocation there has whole ones, whatever size was asked for. Elsewhere the host may have its own 4 KiB
+/// pages side by side, so there the range is left as it is.
+fn deallocate_args_16k(mut a: [u64; 8]) -> [u64; 8] {
+    let Some(Some(arena)) = ARENA.get() else { return a };
+    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] - arena.base >= arena.size {
+        return a;
+    }
+    let (at, len) = guest_pages(a[1], a[2]);
+    if len <= arena.base + arena.size - at {
+        (a[1], a[2]) = (at, len);
+    }
+    a
 }
 
 fn mach_trap(cpu: &mut Cpu, n: u64) {
@@ -3843,7 +3864,11 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         _ => {}
     }
     let args = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7]];
-    let args = if n == 15 { vm_map_args_16k(args) } else { args };
+    let args = match n {
+        12 => deallocate_args_16k(args),
+        15 => vm_map_args_16k(args),
+        _ => args,
+    };
     // mach_vm_allocate(VM_FLAGS_ANYWHERE): placed from the arena (Arena), if it is for this task.
     if n == 10 && args[3] & 1 != 0 && args[1] != 0 && args[2] != 0 && arena(trace).is_some_and(|a| a.allocate(&args, trace)) {
         cpu.x[0] = 0;
