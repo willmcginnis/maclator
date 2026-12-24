@@ -4081,8 +4081,9 @@ mod arena_tests {
             }),
             ("munmap", |cpu, _, at, len| bsd(cpu, SYS_MUNMAP, [at, len, 0, 0, 0, 0, 0, 0])),
         ];
-        // The order the host pages asked for are given back in, and what is mapped after each step, by host page of the first
-        // two guest pages.
+        // The order the host pages asked for are given back in, and what is there after each step, by host page. A page is
+        // there if it still holds what was written to it: under Rosetta 2 the host may put memory of its own in the place of
+        // one that is gone.
         type Case = (u64, &'static [(u64, u64)], &'static [u8]);
         let cases: [Case; 4] = [
             (2, &[(1, 1), (0, 1)], &[0b1, 0]),
@@ -4098,20 +4099,15 @@ mod arena_tests {
                 let what = format!("{how}, {asked} pages at {at:#x}");
                 assert_eq!(cpu.x[0], 0, "{what}: mach_vm_allocate");
                 let given = asked.next_multiple_of(4);
-                let there = |page: u64| {
-                    let r = region(at + (page << 12));
-                    r.0 <= at + (page << 12) && r.2 == 3
-                };
-                assert!((0..given).all(there), "{what}: control: whole guest pages");
-                (0..asked).for_each(|p| unsafe { ((at + (p << 12)) as *mut u64).write_volatile(at + p) });
+                let there = |page: u64| crate::guestmem::read_u64(at + (page << 12)) == Some(at + page);
+                assert!((0..given).all(|p| crate::guestmem::write_u64(at + (p << 12), at + p)), "{what}: whole guest pages, to read and write");
+                assert!((0..given).all(there), "{what}: control: each page holds its own");
                 for (&(page, n), &left) in steps.iter().zip(left) {
                     let mut cpu = Cpu::new();
                     free(&mut cpu, me, at + (page << 12), n << 12);
                     assert_eq!((cpu.cf, cpu.x[0]), (0, 0), "{what}: {n} from {page}");
                     let now = (0..given).filter(|&p| there(p)).fold(0u8, |m, p| m | 1 << p);
-                    assert_eq!(now, left, "{what}: what is mapped once {n} from {page} are given back ({now:#b}, not {left:#b})");
-                    let kept = (0..asked).filter(|p| left & 1 << p != 0).all(|p| unsafe { ((at + (p << 12)) as *const u64).read_volatile() } == at + p);
-                    assert!(kept, "{what}: what is in the parts kept, once {n} from {page} are given back");
+                    assert_eq!(now, left, "{what}: what is there once {n} from {page} are given back ({now:#b}, not {left:#b})");
                 }
             }
         }

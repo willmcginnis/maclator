@@ -25,12 +25,13 @@ static int holds(addr at, size_t len, unsigned char byte) {
   return 1;
 }
 
-// Whether any 4 KiB of [at, at + len) can be read.
-static int any(addr at, size_t len) {
+// Whether any 4 KiB of [at, at + len) begins with `byte` still. (Not whether it can be read: where the host is Rosetta 2, that may put
+// memory of its own in the place of what is gone.)
+static int any(addr at, size_t len, unsigned char byte) {
   unsigned char c;
   mach_vm_size_t got;
   for (size_t i = 0; i < len; i += 0x1000)
-    if (mach_vm_read_overwrite(SELF, at + i, 1, (addr)(uintptr_t)&c, &got) == KERN_SUCCESS) return 1;
+    if (mach_vm_read_overwrite(SELF, at + i, 1, (addr)(uintptr_t)&c, &got) == KERN_SUCCESS && c == byte) return 1;
   return 0;
 }
 
@@ -59,9 +60,9 @@ static void parts(const char *how, addr (*get)(size_t), int (*give)(addr, size_t
   memset((void *)(uintptr_t)(at + n), 0x22, n);
   say(how, "the second is given back", give(at + n, n));
   say(how, "the first is there, with what was in it", holds(at, n, 0x11));
-  say(how, "the second is there", any(at + n, n));
+  say(how, "the second is there", any(at + n, n, 0x22));
   say(how, "the first is given back", give(at, n));
-  say(how, "anything of the first is left", any(at, n));
+  say(how, "anything of the first is left", any(at, n, 0x11));
   // The other way round, and the middle one of three.
   at = get(3 * n);
   if (!at) { say(how, "three pages are given", 0); return; }
@@ -71,7 +72,7 @@ static void parts(const char *how, addr (*get)(size_t), int (*give)(addr, size_t
   say(how, "the first is given back", give(at, n));
   say(how, "the last is there", holds(at + 2 * n, n, 0x11));
   say(how, "the last is given back", give(at + 2 * n, n));
-  say(how, "anything of the three is left", any(at, 3 * n));
+  say(how, "anything of the three is left", any(at, 3 * n, 0x11));
 }
 
 int main(void) {
@@ -82,18 +83,21 @@ int main(void) {
   // Less than a page asked for: an Apple silicon kernel gives 16 KiB, all of it to use, and takes all of it back.
   addr at = allocated(1);
   say("one byte", "is given", at != 0);
-  say("one byte", "16 KiB can be used", holds(at, PG, 0));
+  const int whole = holds(at, PG, 0);
+  say("one byte", "16 KiB can be used", whole);
+  memset((void *)(uintptr_t)at, 0x33, whole ? PG : 1);
   say("one byte", "is given back", by_mach(at, 1));
-  say("one byte", "anything of the 16 KiB is left", any(at, PG));
+  say("one byte", "anything of the 16 KiB is left", any(at, PG, 0x33));
 
   // A page between two guard pages, freed in one piece from the first guard, as SkyLight makes and frees it.
   const size_t n = vm_page_size;
   at = allocated(3 * n);
+  memset((void *)(uintptr_t)at, 0x44, 3 * n);
   say("guard pages", "are made", mach_vm_protect(SELF, at, n, FALSE, VM_PROT_NONE) == KERN_SUCCESS && mach_vm_protect(SELF, at + 2 * n, n, FALSE, VM_PROT_NONE) == KERN_SUCCESS);
-  say("guard pages", "the page between them is there", holds(at + n, n, 0));
-  say("guard pages", "either can be read", any(at, n) || any(at + 2 * n, n));
+  say("guard pages", "the page between them is there", holds(at + n, n, 0x44));
+  say("guard pages", "either can be read", any(at, n, 0x44) || any(at + 2 * n, n, 0x44));
   say("guard pages", "all three are given back", by_mach(at, 3 * n));
-  say("guard pages", "anything is left", any(at, 3 * n));
+  say("guard pages", "anything is left", any(at, 3 * n, 0x44));
   puts("end");
   return 0;
 }
