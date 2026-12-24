@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""A program is told the same of its memory's protection under the engine as natively (Apple silicon only).
+"""A program is told the same of its memory's protection, and keeps the same of memory it gives back in parts, under the engine as
+natively (Apple silicon only).
 
-usage: check_memory_protections.py <maclator> [--sysroot DIR] [--no-aot]
-Builds tests/guest/memory_protections.c, runs it natively and under the engine, and compares line by line. Exit 0 the same, 1 not."""
+usage: check_memory_protections.py <maclator> [--sysroot DIR] [--no-aot] [--program NAME]
+Builds tests/guest/NAME.c (memory_protections, or partial_frees), runs it natively and under the engine, and compares line by line.
+Exit 0 the same, 1 not."""
 import argparse
 import pathlib
 import subprocess
@@ -14,10 +16,11 @@ a = argparse.ArgumentParser()
 a.add_argument("engine")
 a.add_argument("--sysroot")
 a.add_argument("--no-aot", action="store_true")
+a.add_argument("--program", choices=["memory_protections", "partial_frees"], default="memory_protections")
 o = a.parse_args()
 with tempfile.TemporaryDirectory() as d:
-    exe = f"{d}/memory_protections"
-    subprocess.run(["clang", "-arch", "arm64", "-O1", "-Wall", str(here / "guest/memory_protections.c"), "-o", exe], check=True)
+    exe = f"{d}/{o.program}"
+    subprocess.run(["clang", "-arch", "arm64", "-O1", "-Wall", str(here / f"guest/{o.program}.c"), "-o", exe], check=True)
     engine = [o.engine] + (["--no-aot"] if o.no_aot else []) + (["--sysroot", o.sysroot] if o.sysroot else [])
     runs = [subprocess.run(c, capture_output=True, text=True, timeout=300) for c in ([exe], engine + [exe])]
 native, ours = (r.stdout.splitlines() for r in runs)

@@ -13,9 +13,10 @@
 //! libffi, for one, remaps a page of its trampolines for each new set of closures and makes none when the answer lacks
 //! execute.
 //!
-//! Only what differs from the host is recorded: that a range may be executed, and a maximum protection of its own. The
-//! record is by the host's pages (4 KiB), as the host's map is. Requests are looked at as MIG lays them out for a 64-bit
-//! process; offsets below are into the message, from its header.
+//! Only what differs from the host is recorded: that a range may be executed, and a maximum protection of its own; and what
+//! an allocation was given past what it asked for (Record::rests). The record is by the host's pages (4 KiB), as the host's
+//! map is. Requests are looked at as MIG lays them out for a 64-bit process; offsets below are into the message, from its
+//! header.
 
 use crate::forksync::FMutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,15 +152,48 @@ impl Ranges {
     }
 }
 
-/// The record: the ranges, and the names of the memory entries that carry execute for the guest and not for the host.
+/// The record: the ranges, the names of the memory entries that carry execute for the guest and not for the host, and the
+/// rests: what allocations were given past the end of the last host page they asked for, up to the end of the guest page
+/// (16 KiB), each by its start.
 pub(crate) struct Record {
     ranges: Ranges,
     entries: BTreeSet<u32>,
+    rests: BTreeMap<u64, u64>,
 }
 
 impl Record {
     const fn new() -> Record {
-        Record { ranges: Ranges(BTreeMap::new()), entries: BTreeSet::new() }
+        Record { ranges: Ranges(BTreeMap::new()), entries: BTreeSet::new(), rests: BTreeMap::new() }
+    }
+
+    /// Where a free of the host pages [at, end) is to end: with the last page an allocation asked for goes its rest, which
+    /// the guest did not ask for and so does not free. A free of any other part is of that part alone: the guest is told
+    /// that a page is 4 KiB (commpage.rs) and may still use what lies beside it in the same 16 KiB.
+    fn end_of_free(&self, at: u64, end: u64) -> u64 {
+        match self.rests.range(..=end).next_back() {
+            Some((&from, &to)) if at < from && end < to => to,
+            _ => end,
+        }
+    }
+
+    /// What was in [at, end) is not there any more, or is something else: nothing of it is a rest. (One it only touches is
+    /// forgotten whole: what is left of it then stays mapped.)
+    fn forget_rests(&mut self, at: u64, end: u64) {
+        while let Some(from) = self.rests.range(..end).next_back().filter(|&(_, &to)| to > at).map(|(&from, _)| from) {
+            self.rests.remove(&from);
+        }
+    }
+
+    /// Something was mapped at [at, end), in place of what was there.
+    fn put(&mut self, at: u64, end: u64, kept: Kept) {
+        self.ranges.put(at, end, kept);
+        self.forget_rests(at, end);
+    }
+
+    /// [at, end) was unmapped.
+    fn take(&mut self, at: u64, end: u64) {
+        self.ranges.take(at, end);
+        self.forget_rests(at, end);
     }
 }
 
@@ -180,13 +214,23 @@ fn span(at: u64, len: u64) -> (u64, u64) {
 /// New memory was mapped for the guest at [at, at + len), to be executed or not; its maximum protection is the host's.
 pub(crate) fn mapped(at: u64, len: u64, exec: bool) {
     let (at, end) = span(at, len);
-    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec, max: Max::Host });
+    RECORD.lock().unwrap().put(at, end, Kept { exec, max: Max::Host });
+}
+
+/// The guest allocated `asked` bytes at `at` and was given `given`, whole guest pages.
+pub(crate) fn allocated(at: u64, asked: u64, given: u64) {
+    let (from, to) = (span(at, asked).1, span(at, given).1);
+    let mut r = RECORD.lock().unwrap();
+    r.put(at, to, Kept::default());
+    if from < to {
+        r.rests.insert(from, to);
+    }
 }
 
 /// A segment of an image, or a mapping of the shared cache, was mapped with these initial and maximum protections.
 pub(crate) fn segment(at: u64, len: u64, initial: u32, max: u32) {
     let (at, end) = span(at, len);
-    RECORD.lock().unwrap().ranges.put(at, end, Kept { exec: initial & EXECUTE != 0, max: Max::Is(max & ALL) });
+    RECORD.lock().unwrap().put(at, end, Kept { exec: initial & EXECUTE != 0, max: Max::Is(max & ALL) });
 }
 
 /// Change [at, at + len)'s protection by `change`, which is given what to ask the host for in place of `prot`, and record it
@@ -202,14 +246,16 @@ pub(crate) fn protect<R>(at: u64, len: u64, prot: u32, max: bool, change: impl F
     out
 }
 
-/// Unmap [at, at + len) by `unmap`; nothing is recorded of it any more when that is `done`. Held across it, as above: what
-/// another thread maps there the moment it is free is recorded after.
-pub(crate) fn unmap<R>(at: u64, len: u64, unmap: impl FnOnce() -> R, done: impl FnOnce(&R) -> bool) -> R {
-    let (at, end) = span(at, len);
+/// Unmap [at, at + len) by `unmap`, which is given the length to ask the host for in place of `len` (Record::end_of_free);
+/// nothing is recorded of it any more when that is `done`. Held across it, as above: what another thread maps there the
+/// moment it is free is recorded after.
+pub(crate) fn unmap<R>(at: u64, len: u64, unmap: impl FnOnce(u64) -> R, done: impl FnOnce(&R) -> bool) -> R {
+    let (from, asked) = span(at, len);
     let mut r = RECORD.lock().unwrap();
-    let out = unmap();
+    let end = r.end_of_free(from, asked);
+    let out = unmap(if end > asked { end - at } else { len });
     if done(&out) {
-        r.ranges.take(at, end);
+        r.take(from, end);
     }
     out
 }
@@ -532,20 +578,20 @@ fn settle_in(r: &mut Record, request: &Request, b: &mut [u8]) -> bool {
         Asks::Unmap { at, len } => {
             if done {
                 let (at, end) = span(*at, *len);
-                r.ranges.take(at, end);
+                r.take(at, end);
             }
             false
         }
         Asks::Map { len, kept } => {
             if let Some(at) = placed {
-                r.ranges.put(at, at.saturating_add(*len), *kept);
+                r.put(at, at.saturating_add(*len), *kept);
             }
             false
         }
         // address@36, cur_protection@44, max_protection@48.
         Asks::Remap { len, source, new } => {
             let Some(at) = placed else { return false };
-            r.ranges.put(at, at.saturating_add(*len), new.unwrap_or_default());
+            r.put(at, at.saturating_add(*len), new.unwrap_or_default());
             if new.is_none() {
                 for p in source {
                     r.ranges.put(at.saturating_add(p.at), at.saturating_add(p.end), p.kept);
@@ -601,6 +647,72 @@ mod tests {
         w.iter().for_each(|&(o, v)| set_u32(&mut b, o, v));
         q.iter().for_each(|&(o, v)| set_u64(&mut b, o, v));
         b
+    }
+
+    /// A free ends where it was asked to, but with the last page an allocation asked for goes the rest of its guest page, and
+    /// that once: another mapping there later is not of it.
+    #[test]
+    fn a_free_takes_the_rest_of_a_guest_page_only_with_the_last_page_asked_for() {
+        // Asked for two host pages of a guest page at 0x10000, five at 0x14000 (so two guest pages), a whole one at 0x1c000.
+        let mut r = Record::new();
+        r.rests = BTreeMap::from([(0x12000, 0x14000), (0x19000, 0x1c000)]);
+        for (at, end, to) in [
+            (0x11000, 0x12000, 0x14000),
+            (0x10000, 0x12000, 0x14000),
+            (0x10000, 0x13000, 0x14000),
+            (0x10000, 0x14000, 0x14000),
+            (0x10000, 0x11000, 0x11000),
+            (0x14000, 0x15000, 0x15000),
+            (0x15000, 0x18000, 0x18000),
+            (0x18000, 0x19000, 0x1c000),
+            (0x10000, 0x19000, 0x1c000),
+            (0x12000, 0x13000, 0x13000),
+            (0x1c000, 0x1d000, 0x1d000),
+            (0x20000, 0x21000, 0x21000),
+        ] {
+            assert_eq!(r.end_of_free(at, end), to, "{at:#x} to {end:#x}");
+        }
+        r.take(0x11000, 0x14000);
+        assert_eq!(r.rests, BTreeMap::from([(0x19000, 0x1c000)]), "freed");
+        assert_eq!(r.end_of_free(0x11000, 0x12000), 0x12000, "a second free of it");
+        r.take(0x15000, 0x18000);
+        assert_eq!(r.rests.len(), 1, "a part freed beside it");
+        r.put(0x1a000, 0x1b000, X);
+        assert_eq!(r.rests, BTreeMap::new(), "something else mapped in it");
+        r.rests = BTreeMap::from([(0x12000, 0x14000), (0x16000, 0x18000), (0x19000, 0x1c000)]);
+        r.take(0x13000, 0x17000);
+        assert_eq!(r.rests, BTreeMap::from([(0x19000, 0x1c000)]), "both that a free touches");
+    }
+
+    /// The same through what the system calls use: the length the host is asked for, whole or as the guest said it, and what
+    /// is recorded only once the host has done it.
+    #[test]
+    fn the_host_is_asked_to_free_what_was_given_with_what_was_asked_for() {
+        // (Addresses no other test, and no memory of this process, has.)
+        const AT: u64 = 0x5_5000_0000;
+        let ask = |at: u64, len: u64, done: bool| {
+            let mut asked = 0;
+            unmap(at, len, |l| asked = l, |()| done);
+            asked
+        };
+        allocated(AT, 0x1800, 0x4000);
+        assert_eq!(ask(AT, 0x1000, true), 0x1000, "its first page");
+        assert_eq!(ask(AT + 0x1000, 0x800, false), 0x3000, "its last one, refused");
+        assert_eq!(ask(AT + 0x1000, 0x800, true), 0x3000, "its last one");
+        assert_eq!(ask(AT + 0x1000, 0x800, true), 0x800, "again");
+        allocated(AT, 0x4000, 0x4000);
+        assert_eq!(ask(AT, 0x3001, true), 0x3001, "all of it was asked for");
+        for over in [|| mapped(AT + 0x2000, 0x1000, false), || segment(AT + 0x3000, 0x1000, READ, READ), || allocated(AT, 0x4000, 0x4000)] {
+            allocated(AT, 1, 0x4000);
+            over();
+            assert_eq!(ask(AT, 1, true), 1, "something else is there now");
+        }
+        for (id, request, reply) in [(4800, Asks::Map { len: 0x1000, kept: NOTHING }, AT + 0x1000), (4801, Asks::Unmap { at: AT + 0x1000, len: 0x3000 }, 0)] {
+            allocated(AT, 1, 0x4000);
+            let b = &mut bytes(44, &[(20, id + 100)], &[(36, reply)]);
+            settle(&Request { id, asks: request, edits: Vec::new() }, b);
+            assert_eq!(ask(AT, 1, true), 1, "message {id}");
+        }
     }
 
     #[test]

@@ -2579,7 +2579,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
             set_res(cpu, r);
         }
         SYS_MUNMAP => {
-            let r = crate::protections::unmap(args[0], args[1], || hostsys::unix(n, &args), |r| !r.carry);
+            let r = crate::protections::unmap(args[0], args[1], |len| hostsys::unix(n, &[args[0], len, 0, 0, 0, 0, 0, 0]), |r| !r.carry);
             set_res(cpu, r);
         }
         // proc_info's PROC_INFO_CALL_PIDINFO of this process, about its regions (PROC_PIDREGIONINFO, PROC_PIDREGIONPATHINFO
@@ -3839,14 +3839,16 @@ impl Arena {
         let mut at = self.base + off;
         let mut fixed = *args;
         fixed[1] = std::ptr::addr_of_mut!(at) as u64;
-        fixed[2] = sz; // whole guest pages, as an arm64 kernel gives
+        fixed[2] = sz; // whole guest pages, as an arm64 kernel gives; what was not asked for goes with the end of what was
         fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
         let r = hostsys::mach(10, &fixed);
         if r.rax == 0 {
+            crate::protections::allocated(at, args[2], sz);
             if crate::guestmem::write_u64(args[1], at) {
                 return true;
             }
             self.reserve_again(at, sz);
+            crate::protections::mapped(at, sz, false);
         }
         if trace {
             eprintln!("[mach] arena vm_allocate at {at:#x} size {sz:#x} failed: {:#x}{}", r.rax, if r.rax == 0 { " (the address word cannot be written)" } else { "" });
@@ -3888,11 +3890,10 @@ impl Arena {
     }
 }
 
-static ARENA: crate::forksync::FOnceLock<Option<Arena>> = crate::forksync::FOnceLock::new();
-
 /// This process's arena, reserved at the first ANYWHERE allocation; None if the host gave no base (said once, with
 /// tracing on).
 fn arena(trace: bool) -> Option<&'static Arena> {
+    static ARENA: crate::forksync::FOnceLock<Option<Arena>> = crate::forksync::FOnceLock::new();
     ARENA
         .get_or_init(|| {
             let a = Arena::reserve(&ARENA_BASES, ARENA_SIZE);
@@ -4065,27 +4066,55 @@ mod arena_tests {
         unsafe { libc::munmap(p as *mut libc::c_void, len) };
     }
 
-    /// A free is of whole guest pages only where all of them were handed out: one that reaches past them, or is elsewhere or
-    /// another task's, goes to the kernel as the guest made it.
+    /// The guest is told that its page is 4 KiB, and its libraries give a part of an allocation back by that (SkyLight's and
+    /// CoreGraphics' do): what they did not give back stays, with what is in it, whichever part goes first and by whichever
+    /// call; and with the end of what was asked for goes the rest of its 16 KiB page, so nothing is left in the end. Before,
+    /// a free took the whole 16 KiB page, and loginwindow died reading memory that had gone so.
     #[test]
-    fn a_free_is_made_whole_pages_only_within_what_was_handed_out() {
-        let (a, p, len) = test_arena(1 << 20);
+    fn a_part_given_back_leaves_the_other_parts_of_the_allocation() {
         let me = crate::guestmem::task() as u64;
-        let mut word = 0u64;
-        assert!(a.allocate(&[me, std::ptr::addr_of_mut!(word) as u64, 0x8000, 1, 0, 0, 0, 0], false) && word == a.base, "control: placed at the base");
-        let free = |task: u64, at: u64, size: u64| {
-            let r = whole_pages_of(&a, [task, at, size, 0, 0, 0, 0, 0]);
-            (r[1], r[2])
-        };
-        let b = a.base;
-        assert_eq!(free(me, b, 0x1000), (b, 0x4000), "control: one page's worth");
-        assert_eq!(free(me, b + 0x4000, 0x1000), (b + 0x4000, 0x4000), "control: the last one handed out");
-        assert_eq!(free(me, b + 0x5000, 0x1000), (b + 0x4000, 0x4000), "from inside the last one");
-        for (at, size) in [(b, 0x9000), (b + 0x8000, 0x1000), (b + 0xc000, 0x1000), (b - 0x1000, 0x1000), (b, 0), (b, u64::MAX)] {
-            assert_eq!(free(me, at, size), (at, size), "{at:#x}+{size:#x}");
+        type Free = fn(&mut Cpu, u64, u64, u64);
+        let ways: [(&str, Free); 2] = [
+            ("mach_vm_deallocate", |cpu, me, at, len| {
+                cpu.x[..3].copy_from_slice(&[me, at, len]);
+                mach_trap(cpu, 12);
+            }),
+            ("munmap", |cpu, _, at, len| bsd(cpu, SYS_MUNMAP, [at, len, 0, 0, 0, 0, 0, 0])),
+        ];
+        // The order the host pages asked for are given back in, and what is mapped after each step, by host page of the first
+        // two guest pages.
+        type Case = (u64, &'static [(u64, u64)], &'static [u8]);
+        let cases: [Case; 4] = [
+            (2, &[(1, 1), (0, 1)], &[0b1, 0]),
+            (2, &[(0, 1), (1, 1)], &[0b1110, 0]),
+            (4, &[(1, 2), (3, 1), (0, 1)], &[0b1001, 0b1, 0]),
+            (5, &[(4, 1), (0, 2), (2, 2)], &[0b1111, 0b1100, 0]),
+        ];
+        for (how, free) in ways {
+            for (asked, steps, left) in cases {
+                let (mut cpu, mut at) = (Cpu::new(), 0u64);
+                cpu.x[..4].copy_from_slice(&[me, std::ptr::addr_of_mut!(at) as u64, asked << 12, 1 | 42 << 24]);
+                mach_trap(&mut cpu, 10);
+                let what = format!("{how}, {asked} pages at {at:#x}");
+                assert_eq!(cpu.x[0], 0, "{what}: mach_vm_allocate");
+                let given = asked.next_multiple_of(4);
+                let there = |page: u64| {
+                    let r = region(at + (page << 12));
+                    r.0 <= at + (page << 12) && r.2 == 3
+                };
+                assert!((0..given).all(there), "{what}: control: whole guest pages");
+                (0..asked).for_each(|p| unsafe { ((at + (p << 12)) as *mut u64).write_volatile(at + p) });
+                for (&(page, n), &left) in steps.iter().zip(left) {
+                    let mut cpu = Cpu::new();
+                    free(&mut cpu, me, at + (page << 12), n << 12);
+                    assert_eq!((cpu.cf, cpu.x[0]), (0, 0), "{what}: {n} from {page}");
+                    let now = (0..given).filter(|&p| there(p)).fold(0u8, |m, p| m | 1 << p);
+                    assert_eq!(now, left, "{what}: what is mapped once {n} from {page} are given back ({now:#b}, not {left:#b})");
+                    let kept = (0..asked).filter(|p| left & 1 << p != 0).all(|p| unsafe { ((at + (p << 12)) as *const u64).read_volatile() } == at + p);
+                    assert!(kept, "{what}: what is in the parts kept, once {n} from {page} are given back");
+                }
+            }
         }
-        assert_eq!(free(me ^ 0xff00, b, 0x1000), (b, 0x1000), "another task's");
-        unsafe { libc::munmap(p as *mut libc::c_void, len) };
     }
 
     /// The bases the arena has always been tried at come first, in their order, so a host that gave one keeps its arena
@@ -4099,29 +4128,6 @@ mod arena_tests {
             assert!(b >= 0x70_0000_0000 && b % 0x4000 == 0 && b + ARENA_SIZE <= crate::tstate::TABLE_AT, "{b:#x}");
         }
     }
-}
-
-/// mach_vm_deallocate's arguments, for a range in this process's arena made whole guest pages (16 KiB), as an arm64 kernel
-/// frees them: an allocation there has whole ones, whatever size was asked for. Elsewhere the host may have its own 4 KiB
-/// pages side by side, so there the range is left as it is.
-fn deallocate_args_16k(a: [u64; 8]) -> [u64; 8] {
-    match ARENA.get() {
-        Some(Some(arena)) => whole_pages_of(arena, a),
-        _ => a,
-    }
-}
-
-fn whole_pages_of(arena: &Arena, mut a: [u64; 8]) -> [u64; 8] {
-    // (Only the part handed out so far: past it nothing is the arena's own allocation.)
-    let end = arena.base + arena.next.load(Ordering::SeqCst);
-    if a[0] as u32 != crate::guestmem::task() || a[2] == 0 || a[1] < arena.base || a[1] >= end {
-        return a;
-    }
-    let (at, len) = guest_pages(a[1], a[2]);
-    if len <= end - at {
-        (a[1], a[2]) = (at, len);
-    }
-    a
 }
 
 /// Tests: what the host is taken to answer on this thread, in place of being asked (mach_trap): to a mach_msg2 with exactly
@@ -4154,11 +4160,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
         _ => {}
     }
     let args = [cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3], cpu.x[4], cpu.x[5], cpu.x[6], cpu.x[7]];
-    let args = match n {
-        12 => deallocate_args_16k(args),
-        15 => vm_map_args_16k(args),
-        _ => args,
-    };
+    let args = if n == 15 { vm_map_args_16k(args) } else { args };
     // The translator must be able to read what it is to translate, whatever was asked with execute (mach_vm_map; mach_vm_protect
     // below).
     let mut args = args;
@@ -4224,7 +4226,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     };
     let done = |r: &hostsys::SysResult| r.rax == 0;
     let r = match n {
-        12 if to_self => crate::protections::unmap(args[1], args[2], || host_trap(n, &args), done),
+        12 if to_self => crate::protections::unmap(args[1], args[2], |len| host_trap(n, &[args[0], args[1], len, 0, 0, 0, 0, 0]), done),
         // mach_vm_protect(target, address, size, set_maximum, new_protection).
         14 if to_self => {
             let ask = |prot: u32| {
