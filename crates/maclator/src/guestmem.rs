@@ -26,6 +26,43 @@ pub(crate) fn task() -> u32 {
     unsafe { std::ptr::addr_of!(mach_task_self_).read_volatile() }
 }
 
+/// A region of this process's memory, as its kernel has it.
+pub(crate) struct Region {
+    pub(crate) start: u64,
+    pub(crate) size: u64,
+    pub(crate) protection: i32,
+    /// How far into its memory object it starts.
+    pub(crate) offset: u64,
+}
+
+/// The first region that ends after `at`; None if there is none.
+pub(crate) fn region(at: u64) -> Option<Region> {
+    extern "C" {
+        fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
+    }
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    let (mut start, mut size, mut object) = (at, 0u64, 0u32);
+    // protection, max_protection, inheritance, shared, reserved, offset (two words), behavior, user_wired_count.
+    let mut info = [0i32; 9];
+    let mut count = info.len() as u32;
+    let kr = unsafe { mach_vm_region(task(), &mut start, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object) };
+    (kr == 0).then(|| Region { start, size, protection: info[0], offset: u64::from(info[5] as u32) | u64::from(info[6] as u32) << 32 })
+}
+
+/// This process's memory, asked about and given back (protections::Host).
+pub(crate) struct Kernel;
+
+impl crate::protections::Host for Kernel {
+    fn region(&self, at: u64) -> Option<(u64, u64, u64)> {
+        region(at).map(|r| (r.start, r.start + r.size, r.offset))
+    }
+
+    fn free(&self, at: u64, len: u64) -> bool {
+        // mach_vm_deallocate(target, address, size)
+        crate::hostsys::mach(12, &[u64::from(task()), at, len, 0, 0, 0, 0, 0]).rax == 0
+    }
+}
+
 pub fn read(addr: u64, buf: &mut [u8]) -> bool {
     let kr = read_kr(addr, buf);
     finish_read(kr, addr, buf.len())

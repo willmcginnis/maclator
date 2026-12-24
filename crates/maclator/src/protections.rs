@@ -152,34 +152,85 @@ impl Ranges {
     }
 }
 
+/// What is asked here of the kernel's own record of this process's memory (guestmem::Kernel; in tests a stand-in).
+pub(crate) trait Host {
+    /// The first region that ends after `at`: its start, its end, and how far into its object it starts.
+    fn region(&self, at: u64) -> Option<(u64, u64, u64)>;
+    /// Unmap [at, at + len). Whether it was done.
+    fn free(&self, at: u64, len: u64) -> bool;
+}
+
+/// Whether the rest [from, to) is what the host has in this region, and not other memory: a message that gives away more than
+/// was asked for takes the rest too, and outside the arena the kernel uses its address again. All of it must be there, and it
+/// must not be where its object begins: the page asked for just before it is of the same one. (Not told apart is other memory
+/// that lies over both its ends and of which only what is before it was freed.)
+fn is_rest(from: u64, to: u64, (start, end, offset): (u64, u64, u64)) -> bool {
+    start <= from && end >= to && offset.saturating_add(from - start) != 0
+}
+
 /// The record: the ranges, the names of the memory entries that carry execute for the guest and not for the host, and the
-/// rests: what allocations were given past the end of the last host page they asked for, up to the end of the guest page
-/// (16 KiB), each by its start.
+/// rests: what allocations and mappings were given past the end of the last host page they asked for, up to the end of the
+/// guest page (16 KiB), each by its start.
 pub(crate) struct Record {
     ranges: Ranges,
     entries: BTreeSet<u32>,
     rests: BTreeMap<u64, u64>,
+    /// The rest recorded last, and the one looked at last in turn (give_back_late).
+    latest: u64,
+    looked: u64,
 }
 
 impl Record {
     const fn new() -> Record {
-        Record { ranges: Ranges(BTreeMap::new()), entries: BTreeSet::new(), rests: BTreeMap::new() }
+        Record { ranges: Ranges(BTreeMap::new()), entries: BTreeSet::new(), rests: BTreeMap::new(), latest: 0, looked: 0 }
     }
 
     /// Where a free of the host pages [at, end) is to end: with the last page an allocation asked for goes its rest, which
     /// the guest did not ask for and so does not free. A free of any other part is of that part alone: the guest is told
     /// that a page is 4 KiB (commpage.rs) and may still use what lies beside it in the same 16 KiB.
-    fn end_of_free(&self, at: u64, end: u64) -> u64 {
+    fn end_of_free(&self, at: u64, end: u64, host: &impl Host) -> u64 {
         match self.rests.range(..=end).next_back() {
-            Some((&from, &to)) if at < from && end < to => to,
+            Some((&from, &to)) if at < from && end < to && host.region(from).is_some_and(|r| is_rest(from, to, r)) => to,
             _ => end,
+        }
+    }
+
+    /// New memory is at [at, given), of which [at, asked) was asked for. Its rest is recorded, and older ones that were left
+    /// behind are given back.
+    fn give(&mut self, at: u64, asked: u64, given: u64, kept: Kept, host: &impl Host) {
+        self.put(at, given, kept);
+        self.give_back_late(host);
+        if asked < given {
+            self.rests.insert(asked, given);
+            self.latest = asked;
+        }
+    }
+
+    /// Give back a rest whose allocation went some way that is not seen here: sent away in a message that deallocates it, for
+    /// one. The rest alone would keep all of the allocation's pages in memory, as its object lives while anything maps a part of
+    /// it. That it went is seen by the page before the rest: the guest asked for that one, and it is not there. Two are looked
+    /// at each time, so what this costs does not grow with their number: the latest, as what is sent is mostly sent soon after it
+    /// was made, and the next in turn, so that each is looked at once in as many allocations as there are rests.
+    fn give_back_late(&mut self, host: &impl Host) {
+        let first = || self.rests.keys().next();
+        let Some(next) = self.rests.range(self.looked.saturating_add(1)..).next().map(|(from, _)| from).or_else(first).copied() else { return };
+        self.looked = next;
+        for from in [Some(next), Some(self.latest).filter(|&l| l != next)].into_iter().flatten() {
+            let Some(&to) = self.rests.get(&from) else { continue };
+            // (Nothing there or after it: the rest is gone too.)
+            let after = host.region(from - PAGE).unwrap_or((u64::MAX, u64::MAX, 0));
+            if after.0 < from || is_rest(from, to, after) && !host.free(from, to - from) {
+                continue;
+            }
+            self.take(from, to);
         }
     }
 
     /// What was in [at, end) is not there any more, or is something else: nothing of it is a rest. (One it only touches is
     /// forgotten whole: what is left of it then stays mapped.)
     fn forget_rests(&mut self, at: u64, end: u64) {
-        while let Some(from) = self.rests.range(..end).next_back().filter(|&(_, &to)| to > at).map(|(&from, _)| from) {
+        // (No bytes are nothing of the rest around them.)
+        while let Some(from) = self.rests.range(..end).next_back().filter(|&(_, &to)| at < end && to > at).map(|(&from, _)| from) {
             self.rests.remove(&from);
         }
     }
@@ -199,8 +250,8 @@ impl Record {
 
 /// A leaf among the translator's locks: no other is taken while it is held, and nothing is waited for but the kernel's own
 /// change of this process's memory (protect, unmap), which can take a while only where the kernel itself has the memory
-/// wired for a transfer still going on. A fork's child keeps what
-/// the parent recorded, as it keeps the memory.
+/// wired for a transfer still going on, and its answer about a region. A fork's child keeps what the parent recorded, as it
+/// keeps the memory.
 pub(crate) static RECORD: FMutex<Record> = FMutex::new(Record::new());
 
 /// The host pages [at, at + len) touches: none for no bytes, wherever in a page.
@@ -217,14 +268,10 @@ pub(crate) fn mapped(at: u64, len: u64, exec: bool) {
     RECORD.lock().unwrap().put(at, end, Kept { exec, max: Max::Host });
 }
 
-/// The guest allocated `asked` bytes at `at` and was given `given`, whole guest pages.
-pub(crate) fn allocated(at: u64, asked: u64, given: u64) {
-    let (from, to) = (span(at, asked).1, span(at, given).1);
-    let mut r = RECORD.lock().unwrap();
-    r.put(at, to, Kept::default());
-    if from < to {
-        r.rests.insert(from, to);
-    }
+/// The guest asked for `asked` bytes of new memory anywhere, to be executed or not, and was given `given`, whole guest pages,
+/// at `at`.
+pub(crate) fn allocated(at: u64, asked: u64, given: u64, exec: bool, host: &impl Host) {
+    RECORD.lock().unwrap().give(at, span(at, asked).1, span(at, given).1, Kept { exec, max: Max::Host }, host);
 }
 
 /// A segment of an image, or a mapping of the shared cache, was mapped with these initial and maximum protections.
@@ -249,10 +296,10 @@ pub(crate) fn protect<R>(at: u64, len: u64, prot: u32, max: bool, change: impl F
 /// Unmap [at, at + len) by `unmap`, which is given the length to ask the host for in place of `len` (Record::end_of_free);
 /// nothing is recorded of it any more when that is `done`. Held across it, as above: what another thread maps there the
 /// moment it is free is recorded after.
-pub(crate) fn unmap<R>(at: u64, len: u64, unmap: impl FnOnce(u64) -> R, done: impl FnOnce(&R) -> bool) -> R {
+pub(crate) fn unmap<R>(at: u64, len: u64, host: &impl Host, unmap: impl FnOnce(u64) -> R, done: impl FnOnce(&R) -> bool) -> R {
     let (from, asked) = span(at, len);
     let mut r = RECORD.lock().unwrap();
-    let end = r.end_of_free(from, asked);
+    let end = r.end_of_free(from, asked, host);
     let out = unmap(if end > asked { end - at } else { len });
     if done(&out) {
         r.take(from, end);
@@ -650,12 +697,135 @@ mod tests {
         b
     }
 
+    /// The host's memory as it is told here: its regions (start, end, offset into the object), what was asked about and what was
+    /// freed.
+    #[derive(Default)]
+    struct Memory {
+        regions: std::cell::RefCell<Vec<(u64, u64, u64)>>,
+        asked: std::cell::Cell<usize>,
+        freed: std::cell::RefCell<Vec<(u64, u64)>>,
+        refuses: bool,
+    }
+
+    impl Host for Memory {
+        fn region(&self, at: u64) -> Option<(u64, u64, u64)> {
+            self.asked.set(self.asked.get() + 1);
+            self.regions.borrow().iter().find(|r| r.1 > at).copied()
+        }
+
+        fn free(&self, at: u64, len: u64) -> bool {
+            self.freed.borrow_mut().push((at, len));
+            self.regions.borrow_mut().retain(|r| self.refuses || (r.0, r.1) != (at, at + len));
+            !self.refuses
+        }
+    }
+
+    fn memory(regions: &[(u64, u64, u64)]) -> Memory {
+        Memory { regions: regions.to_vec().into(), ..Memory::default() }
+    }
+
+    /// What of an allocation is left when the first `asked` bytes of it went unseen, and the allocation itself.
+    fn gone(at: u64, asked: u64) -> (u64, u64, u64) {
+        (at + asked, at + 0x4000, asked)
+    }
+
+    fn whole(at: u64) -> (u64, u64, u64) {
+        (at, at + 0x4000, 0)
+    }
+
+    /// An allocation: `asked` bytes of a guest page.
+    fn allocate(r: &mut Record, at: u64, asked: u64, m: &Memory) {
+        r.give(at, at + asked, at + 0x4000, NOTHING, m);
+    }
+
+    /// A rest whose allocation is gone is freed with the next allocation when it is the latest, and else in its turn, within as
+    /// many allocations as there are rests; at each, no more than two are looked at. One whose allocation is there stays.
+    #[test]
+    fn a_rest_left_behind_is_given_back_with_a_later_allocation() {
+        let mut r = Record::new();
+        let m = memory(&[whole(0x10000), whole(0x20000)]);
+        allocate(&mut r, 0x10000, 0x1000, &m);
+        assert_eq!(m.asked.get(), 0, "nothing to look at");
+        allocate(&mut r, 0x20000, 0x3000, &m);
+        assert_eq!((m.asked.get(), m.freed.borrow().len()), (1, 0), "its allocation is there");
+        allocate(&mut r, 0x30000, 0x4000, &m); // (So that the turn is at the first again.)
+        *m.regions.borrow_mut() = vec![whole(0x10000), gone(0x20000, 0x3000), whole(0x30000)];
+        allocate(&mut r, 0x40000, 0x4000, &m);
+        assert_eq!(*m.freed.borrow(), [(0x23000, 0x1000)], "the latest, with the next allocation, out of its turn");
+        assert_eq!(r.rests.keys().copied().collect::<Vec<_>>(), [0x11000]);
+
+        // Twenty, of which all but the third are gone: none is the latest but the last.
+        let mut r = Record::new();
+        let at = |i: u64| 0x10_0000 + i * 0x4000;
+        let m = memory(&(0..20).map(|i| whole(at(i))).collect::<Vec<_>>());
+        (0..20).for_each(|i| allocate(&mut r, at(i), 0x2000, &m));
+        *m.regions.borrow_mut() = (0..20).map(|i| if i == 2 { whole(at(i)) } else { gone(at(i), 0x2000) }).collect();
+        for i in 20..40 {
+            let (asked, freed) = (m.asked.get(), m.freed.borrow().len());
+            m.regions.borrow_mut().push(whole(at(i)));
+            allocate(&mut r, at(i), 0x4000, &m);
+            assert!(m.asked.get() - asked <= 2 && m.freed.borrow().len() - freed <= 2, "allocation {i}");
+        }
+        let mut freed = m.freed.borrow().clone();
+        freed.sort();
+        assert_eq!(freed, (0..20).filter(|&i| i != 2).map(|i| (at(i) + 0x2000, 0x2000)).collect::<Vec<_>>());
+        assert_eq!(r.rests.keys().copied().collect::<Vec<_>>(), [at(2) + 0x2000], "the one whose allocation is there");
+    }
+
+    /// A rest that went itself, unseen, is forgotten and nothing freed for it; one the host does not free stays recorded.
+    #[test]
+    fn a_rest_is_freed_only_while_it_is_there_and_kept_until_it_is_freed() {
+        for (regions, refuses, freed, kept) in [
+            (vec![whole(0x20000)], false, 0, 0),
+            (vec![], false, 0, 0),
+            (vec![gone(0x10000, 0x1000)], true, 1, 1),
+            (vec![gone(0x10000, 0x1000)], false, 1, 0),
+        ] {
+            let mut r = Record::new();
+            allocate(&mut r, 0x10000, 0x1000, &memory(&[]));
+            let m = Memory { refuses, ..memory(&regions) };
+            allocate(&mut r, 0x20000, 0x4000, &m);
+            assert_eq!((m.freed.borrow().len(), r.rests.len()), (freed, kept), "{regions:x?}");
+        }
+    }
+
+    /// Memory that came to be where a rest was, unseen, is not freed for it, not late and not with the page before it: its
+    /// object begins there, or it ends sooner; and where nothing is, none is asked for.
+    #[test]
+    fn other_memory_where_a_rest_was_is_left_alone() {
+        const FROM: u64 = 0x11000;
+        // What is at the rest's place: the one region of the allocation; the rest alone; other memory, that starts or ends there.
+        let (one, alone, starts, ends) = ((0x10000, 0x14000, 0), (FROM, 0x14000, 0x1000), (FROM, 0x14000, 0), (0xf000, 0x13000, 0));
+        for (what, end, late) in [(one, 0x14000, 0), (alone, 0x14000, 1), (starts, FROM, 0), (ends, FROM, 0), (whole(0x20000), FROM, 0)] {
+            let mut r = Record::new();
+            r.give(0x10000, FROM, 0x14000, X, &memory(&[]));
+            let m = memory(&[what]);
+            assert_eq!(r.end_of_free(0x10000, FROM, &m), end, "with the page before it: {what:x?}");
+            allocate(&mut r, 0x20000, 0x4000, &m);
+            assert_eq!(m.freed.borrow().len(), late, "late: {what:x?}");
+            assert_eq!(r.rests.len(), usize::from(what == one || what == ends), "{what:x?}");
+        }
+    }
+
+    /// A free of no bytes, wherever in a rest or beside it, forgets nothing.
+    #[test]
+    fn a_free_of_no_bytes_leaves_the_rest_around_it() {
+        for at in [0x10000, 0x11000, 0x11800, 0x12000, 0x13fff, 0x14000] {
+            let mut r = Record::new();
+            allocate(&mut r, 0x10000, 0x1000, &memory(&[]));
+            let (from, end) = span(at, 0);
+            r.take(from, end);
+            assert_eq!(r.end_of_free(0x10000, 0x11000, &memory(&[whole(0x10000)])), 0x14000, "{at:#x}");
+        }
+    }
+
     /// A free ends where it was asked to, but with the last page an allocation asked for goes the rest of its guest page, and
     /// that once: another mapping there later is not of it.
     #[test]
     fn a_free_takes_the_rest_of_a_guest_page_only_with_the_last_page_asked_for() {
         // Asked for two host pages of a guest page at 0x10000, five at 0x14000 (so two guest pages), a whole one at 0x1c000.
         let mut r = Record::new();
+        let m = memory(&[(0x10000, 0x14000, 0), (0x14000, 0x1c000, 0)]);
         r.rests = BTreeMap::from([(0x12000, 0x14000), (0x19000, 0x1c000)]);
         for (at, end, to) in [
             (0x11000, 0x12000, 0x14000),
@@ -671,11 +841,11 @@ mod tests {
             (0x1c000, 0x1d000, 0x1d000),
             (0x20000, 0x21000, 0x21000),
         ] {
-            assert_eq!(r.end_of_free(at, end), to, "{at:#x} to {end:#x}");
+            assert_eq!(r.end_of_free(at, end, &m), to, "{at:#x} to {end:#x}");
         }
         r.take(0x11000, 0x14000);
         assert_eq!(r.rests, BTreeMap::from([(0x19000, 0x1c000)]), "freed");
-        assert_eq!(r.end_of_free(0x11000, 0x12000), 0x12000, "a second free of it");
+        assert_eq!(r.end_of_free(0x11000, 0x12000, &m), 0x12000, "a second free of it");
         r.take(0x15000, 0x18000);
         assert_eq!(r.rests.len(), 1, "a part freed beside it");
         r.put(0x1a000, 0x1b000, X);
@@ -691,25 +861,26 @@ mod tests {
     fn the_host_is_asked_to_free_what_was_given_with_what_was_asked_for() {
         // (Addresses no other test, and no memory of this process, has.)
         const AT: u64 = 0x5_5000_0000;
+        let m = memory(&[(AT, AT + 0x4000, 0)]);
         let ask = |at: u64, len: u64, done: bool| {
             let mut asked = 0;
-            unmap(at, len, |l| asked = l, |()| done);
+            unmap(at, len, &m, |l| asked = l, |()| done);
             asked
         };
-        allocated(AT, 0x1800, 0x4000);
+        allocated(AT, 0x1800, 0x4000, false, &m);
         assert_eq!(ask(AT, 0x1000, true), 0x1000, "its first page");
         assert_eq!(ask(AT + 0x1000, 0x800, false), 0x3000, "its last one, refused");
         assert_eq!(ask(AT + 0x1000, 0x800, true), 0x3000, "its last one");
         assert_eq!(ask(AT + 0x1000, 0x800, true), 0x800, "again");
-        allocated(AT, 0x4000, 0x4000);
+        allocated(AT, 0x4000, 0x4000, false, &m);
         assert_eq!(ask(AT, 0x3001, true), 0x3001, "all of it was asked for");
-        for over in [|| mapped(AT + 0x2000, 0x1000, false), || segment(AT + 0x3000, 0x1000, READ, READ), || allocated(AT, 0x4000, 0x4000)] {
-            allocated(AT, 1, 0x4000);
+        for over in [|| mapped(AT + 0x2000, 0x1000, false), || segment(AT + 0x3000, 0x1000, READ, READ), || allocated(AT, 0x4000, 0x4000, false, &memory(&[]))] {
+            allocated(AT, 1, 0x4000, false, &m);
             over();
             assert_eq!(ask(AT, 1, true), 1, "something else is there now");
         }
         for (id, request, reply) in [(4800, Asks::Map { len: 0x1000, kept: NOTHING }, AT + 0x1000), (4801, Asks::Unmap { at: AT + 0x1000, len: 0x3000 }, 0)] {
-            allocated(AT, 1, 0x4000);
+            allocated(AT, 1, 0x4000, false, &m);
             let b = &mut bytes(44, &[(20, id + 100)], &[(36, reply)]);
             settle(&Request { id, asks: request, edits: Vec::new() }, b);
             assert_eq!(ask(AT, 1, true), 1, "message {id}");

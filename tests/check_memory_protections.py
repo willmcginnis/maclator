@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""A program is told the same of its memory's protection, and keeps the same of memory it gives back in parts, under the engine as
-natively (Apple silicon only).
+"""A program is told the same of its memory's protection, keeps the same of memory it gives back in parts, and has as little left of
+memory it gives back or away, under the engine as natively (Apple silicon only).
 
 usage: check_memory_protections.py <maclator> [--sysroot DIR] [--no-aot] [--program NAME]
-Builds tests/guest/NAME.c (memory_protections, or partial_frees), runs it natively and under the engine, and compares line by line.
+Builds tests/guest/NAME.c (memory_protections, partial_frees, or kept_memory), runs it natively and under the engine, and compares line by line.
 Exit 0 the same, 1 not."""
 import argparse
 import pathlib
@@ -16,7 +16,7 @@ a = argparse.ArgumentParser()
 a.add_argument("engine")
 a.add_argument("--sysroot")
 a.add_argument("--no-aot", action="store_true")
-a.add_argument("--program", choices=["memory_protections", "partial_frees"], default="memory_protections")
+a.add_argument("--program", choices=["memory_protections", "partial_frees", "kept_memory"], default="memory_protections")
 o = a.parse_args()
 with tempfile.TemporaryDirectory() as d:
     exe = f"{d}/{o.program}"

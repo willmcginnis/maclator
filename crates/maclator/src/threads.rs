@@ -212,16 +212,20 @@ pub fn bsdthread_create(a: &[u64; 8]) -> Result<u64, u64> {
 /// bsdthread_terminate(stackaddr, freesize, port, sem)
 pub fn bsdthread_terminate(_cpu: &mut Cpu, a: &[u64; 8]) {
     let (stackaddr, freesize, _port, sem) = (a[0], a[1], a[2], a[3]);
-    unsafe {
-        if freesize != 0 {
-            libc::munmap(stackaddr as *mut _, freesize as usize);
-        }
-        if sem != 0 {
-            // semaphore_signal_internal_trap
-            crate::hostsys::mach(33, &[sem, 0, 0, 0, 0, 0, 0, 0]);
-        }
+    if freesize != 0 {
+        give_back_stack(stackaddr, freesize);
+    }
+    if sem != 0 {
+        // semaphore_signal_internal_trap
+        crate::hostsys::mach(33, &[sem, 0, 0, 0, 0, 0, 0, 0]);
     }
     crate::engine::exit_current_thread();
+}
+
+/// Unmap a guest thread's stack at its end, as a munmap of the guest's would be: with the rest of its last guest page
+/// (protections).
+pub(crate) fn give_back_stack(at: u64, len: u64) {
+    crate::protections::unmap(at, len, &crate::guestmem::Kernel, |len| unsafe { libc::munmap(at as *mut _, len as usize) }, |&r| r == 0);
 }
 
 // The workqueue (libdispatch worker threads and kernel event delivery) lives
