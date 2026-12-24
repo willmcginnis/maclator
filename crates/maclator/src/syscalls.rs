@@ -2556,7 +2556,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 const MAP_FIXED: u64 = 0x10;
                 if args[3] & MAP_FIXED == 0 {
                     // (Whole guest pages: mmap_16k.)
-                    crate::protections::allocated(r.rax, args[1], guest_pages(0, args[1]).1, false, was_exec, &Kernel);
+                    crate::protections::allocated(r.rax, args[1], guest_pages(0, args[1]).1, was_exec);
                 } else {
                     crate::protections::mapped(r.rax, args[1], was_exec);
                 }
@@ -3767,6 +3767,11 @@ mod vm_map_16k_tests {
 /// mach_vm_allocate's arena: one large PROT_NONE reservation of this process, from which each ANYWHERE allocation of
 /// this task is placed (fixed, over its piece of the reservation) at the next 16 KiB boundary, so that dyld-loaded
 /// libraries land at the same addresses every run (persistent AOT cache). Its space only grows: a free gives none back.
+///
+/// So each of its addresses is given once. That nobody else has it afterwards is how the kernel goes about it, not a promise:
+/// what was freed or sent away is a hole in the map, where the reservation is not put back. xnu puts what may go anywhere at
+/// the lowest place that fits, from far below the arena, so some 200 GiB would have to be in use first; a program that reserves
+/// as much can bring it about. The arena only goes on, and so never places over what is in such a hole.
 struct Arena {
     base: u64,
     size: u64,
@@ -3848,7 +3853,7 @@ impl Arena {
         fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
         let r = hostsys::mach(10, &fixed);
         if r.rax == 0 {
-            crate::protections::allocated(at, args[2], sz, true, false, &Kernel);
+            crate::protections::allocated(at, args[2], sz, false);
             if crate::guestmem::write_u64(args[1], at) {
                 return true;
             }
@@ -4134,72 +4139,302 @@ mod arena_tests {
         crate::guestmem::read_u64(at + (page << 12)) == Some(at + page)
     }
 
-    /// Memory sent away in a message that deallocates it: the kernel takes the 4 KiB pages the message names, and the rest of
-    /// the last 16 KiB page, for which alone it would keep all that was written, goes with later allocations; what is not sent
-    /// stays, whatever is allocated after it. Outside the arena, where the kernel uses an address again, the rest stays too:
-    /// what is at its place later may be another's (Record::give_back_late).
-    #[test]
-    fn the_rest_of_what_a_message_gives_away_goes_with_later_allocations() {
-        for (how, get) in GETS {
-            let (at, kept) = (get(0x5000), get(0x5000));
-            assert!((0..8).all(|p| write_its_own(at, p) && write_its_own(kept, p)), "{how}: whole guest pages, to read and write");
-            give_away(at, 0x5000);
-            assert!((0..5).all(|p| !holds_its_own(at, p)), "{how}: control: what was sent is gone");
-            let goes = how == "mach_vm_allocate";
-            // (Other tests' threads allocate too, so whether it goes with the first one here is not known.)
-            let looks = (1..=if goes { 20000 } else { 200 }).find(|_| {
-                let new = by_trap(10, 0x1000);
-                let mut cpu = Cpu::new();
-                bsd(&mut cpu, SYS_MUNMAP, [new, 0x1000, 0, 0, 0, 0, 0, 0]);
-                !(5..8).all(|p| holds_its_own(at, p))
-            });
-            assert_eq!(looks.is_some(), goes, "{how}: whether the rest of what was sent went ({looks:?})");
-            assert!((0..8).all(|p| holds_its_own(kept, p)), "{how}: what was not sent");
-            assert!(!goes || !(5..8).any(|p| holds_its_own(at, p)), "{how}: a part of the rest is left");
-            if !goes {
-                unsafe { libc::munmap((at + 0x5000) as *mut libc::c_void, 0x3000) };
-            }
-            threads::give_back_stack(kept, 0x5000);
-        }
+    /// How memory is sent away: by mach_msg2 (one message, or a vector of one), or by the two older traps.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum By {
+        One,
+        Vector,
+        MachMsg,
+        MachMsgOverwrite,
     }
 
-    /// The same with the next buffer filled before the last is sent: what was sent goes, but for the last few.
-    #[test]
-    fn the_rests_of_buffers_sent_by_turns_go_too() {
-        let mut sent = Vec::new();
-        let mut next = by_trap(10, 0x5000);
-        for _ in 0..200 {
-            let at = std::mem::replace(&mut next, by_trap(10, 0x5000));
-            assert!((0..8).all(|p| write_its_own(at, p)), "whole guest pages, to read and write");
-            give_away(at, 0x5000);
-            sent.push(at);
-        }
-        threads::give_back_stack(next, 0x5000);
-        // (Other tests' memory with a rest makes the turn longer, and their allocations move it on.)
-        let left = sent.iter().filter(|&&at| (5..8).any(|p| holds_its_own(at, p))).count();
-        assert!(left < 100, "{left} rests of 200 are left");
-    }
+    const TIMED_OUT: u64 = 0x1000_0004; // MACH_SEND_TIMED_OUT
 
-    /// Send [at, at + len) to a port of this process's in a message that deallocates it, receive it and unmap what came: past
-    /// the engine, which looks at no message for this.
-    fn give_away(at: u64, len: u32) {
-        extern "C" {
-            fn mach_msg(msg: *mut u8, option: i32, send_size: u32, rcv_size: u32, rcv_name: u32, timeout: u32, notify: u32) -> i32;
-        }
+    /// A port of this process's with a right to send to it.
+    fn new_port() -> u32 {
         let (me, mut port) = (crate::guestmem::task(), 0u32);
         // MACH_PORT_RIGHT_RECEIVE; MACH_MSG_TYPE_MAKE_SEND
         assert_eq!(unsafe { (mach_port_allocate(me, 1, &mut port), mach_port_insert_right(me, port, port, 20)) }, (0, 0));
-        // The header: MACH_MSGH_BITS_COMPLEX with COPY_SEND, size, remote port, local port, voucher, id; one descriptor: address,
-        // MACH_MSG_OOL_DESCRIPTOR with MACH_MSG_VIRTUAL_COPY and deallocate, size.
-        let mut m = [0u32; 64];
-        m[..11].copy_from_slice(&[1 << 31 | 19, 44, port, 0, 0, 7, 1, at as u32, (at >> 32) as u32, 1 << 24 | 1 << 8 | 1, len]);
-        assert_eq!(unsafe { mach_msg(m.as_mut_ptr().cast(), 1 | 0x10, 44, 0, 0, 5000, 0) }, 0, "the send");
-        m = [0; 64];
-        assert_eq!(unsafe { mach_msg(m.as_mut_ptr().cast(), 2 | 0x100, 0, 256, port, 5000, 0) }, 0, "the receive");
-        let came = u64::from(m[7]) | u64::from(m[8]) << 32;
-        assert_eq!((m[10], unsafe { (came as *const u64).read_volatile() }), (len, at), "control: it came whole");
-        unsafe { libc::munmap(came as *mut libc::c_void, len as usize) };
-        assert_eq!(unsafe { mach_port_destroy(me, port) }, 0);
+        port
+    }
+
+    fn port_gone(port: u32) {
+        assert_eq!(unsafe { mach_port_destroy(crate::guestmem::task(), port) }, 0);
+    }
+
+    /// The descriptor of [at, at + len) as out-of-line memory (1, or 3: volatile) with MACH_MSG_VIRTUAL_COPY, given away or not.
+    fn memory(kind: u32, at: u64, len: u32, away: bool) -> Vec<u32> {
+        vec![at as u32, (at >> 32) as u32, kind << 24 | 1 << 8 | u32::from(away), len]
+    }
+
+    /// The descriptor of a right to send to `port`.
+    fn right(port: u32) -> Vec<u32> {
+        vec![port, 0, 19 << 16]
+    }
+
+    #[repr(align(8))]
+    struct Message([u32; 128]);
+
+    /// Send `descriptors` to `port` through the engine, as a guest's libSystem does, waiting 20 ms for room; with `wait`, in the
+    /// same call, so many milliseconds for an answer at that other port. The answer to the trap, and the message as it is then.
+    fn send(by: By, port: u32, descriptors: &[Vec<u32>], wait: Option<(u32, u64)>) -> (u64, Message) {
+        let mut m = Message([0; 128]);
+        let d: Vec<u32> = descriptors.concat();
+        let size = 28 + 4 * d.len();
+        // MACH_MSGH_BITS_COMPLEX with COPY_SEND, size, remote port, local port, voucher, id; the descriptors.
+        m.0[..7].copy_from_slice(&[1 << 31 | 19, size as u32, port, 0, 0, 7, descriptors.len() as u32]);
+        m.0[7..7 + d.len()].copy_from_slice(&d);
+        let at = m.0.as_mut_ptr() as u64;
+        // msgv_data, msgv_rcv_addr, msgv_send_size and msgv_rcv_size
+        let vector = [at, 0, size as u64 | 512 << 32];
+        let (from, time) = wait.map_or((0, 20), |(from, time)| (u64::from(from), time));
+        // MACH_SEND_MSG, MACH_SEND_TIMEOUT, MACH_RCV_MSG, MACH_RCV_TIMEOUT; MACH64_SEND_MQ_CALL
+        let options = if wait.is_some() { 1 | 2 | 0x100 } else { 1 | 0x10 };
+        let (bits, to, count) = (1 << 31 | 19, u64::from(port), descriptors.len() as u64 | from << 32);
+        let (n, args) = match by {
+            By::One => (47, [at, options | 1 << 34, bits | (size as u64) << 32, to, 7 << 32, count, 512, time]),
+            By::Vector => (47, [vector.as_ptr() as u64, options | 1 << 34 | 1 << 32, bits | 1 << 32, to, 7 << 32, count, 1, time]),
+            By::MachMsg => (31, [at, options, size as u64, 512, from, time, 0, 0]),
+            By::MachMsgOverwrite => (32, [at, options, size as u64, 512, from, time, 0, 0]),
+        };
+        let mut cpu = Cpu::new();
+        cpu.x[..8].copy_from_slice(&args);
+        mach_trap(&mut cpu, n);
+        (cpu.x[0], m)
+    }
+
+    /// Receive a message at `port`, past the engine: its words.
+    fn receive(port: u32) -> [u32; 128] {
+        extern "C" {
+            fn mach_msg(msg: *mut u8, option: i32, send_size: u32, rcv_size: u32, rcv_name: u32, timeout: u32, notify: u32) -> i32;
+        }
+        let mut m = Message([0; 128]);
+        assert_eq!(unsafe { mach_msg(m.0.as_mut_ptr().cast(), 2 | 0x100, 0, 512, port, 5000, 0) }, 0, "the receive");
+        m.0
+    }
+
+    fn address(words: &[u32]) -> u64 {
+        u64::from(words[0]) | u64::from(words[1]) << 32
+    }
+
+    /// Whether these pages from `at` hold what the pages from `from` were given.
+    fn holds(at: u64, pages: std::ops::Range<u64>, from: u64) -> bool {
+        pages.into_iter().all(|p| crate::guestmem::read_u64(at + (p << 12)) == Some(from + p))
+    }
+
+    /// Whether nothing is left of these pages from `at` that were given something of their own.
+    fn gone(at: u64, pages: std::ops::Range<u64>) -> bool {
+        pages.into_iter().all(|p| !holds_its_own(at, p))
+    }
+
+    /// `len` bytes of new memory and the rest of their last guest page, all written.
+    fn written(get: fn(u64) -> u64, len: u64) -> u64 {
+        let at = get(len);
+        assert!((0..len.next_multiple_of(0x4000) >> 12).all(|p| write_its_own(at, p)), "whole guest pages, to read and write");
+        at
+    }
+
+    fn unmapped(at: u64, len: u64) {
+        unsafe { libc::munmap(at as *mut libc::c_void, len as usize) };
+    }
+
+    /// The ways this process may send by: the older traps are refused, by an exception, to a program that Rosetta 2 does not run.
+    fn ways() -> Vec<By> {
+        let (mut on, mut len) = (0i32, 4usize);
+        unsafe { libc::sysctlbyname(c"sysctl.proc_translated".as_ptr(), std::ptr::addr_of_mut!(on).cast(), &mut len, std::ptr::null_mut(), 0) };
+        [By::One, By::Vector, By::MachMsg, By::MachMsgOverwrite][..if on == 1 { 4 } else { 2 }].to_vec()
+    }
+
+    /// Memory sent away in a message that deallocates it goes with the rest of its last guest page, as on a Mac, before anything
+    /// else is allocated, whatever placed it and however it is sent; what is not sent, or is only lent, stays whole. The kernel
+    /// takes the 4 KiB pages the message names: the rest alone would keep all that was written.
+    #[test]
+    fn the_rest_of_what_a_message_gives_away_goes_with_it() {
+        let port = new_port();
+        for ((how, get), by) in GETS.into_iter().flat_map(|get| ways().into_iter().map(move |by| (get, by))) {
+            for kind in [1, 3] {
+                let what = format!("{how}, {by:?}, type {kind}");
+                let (at, kept, lent) = (written(get, 0x5000), written(get, 0x5000), written(get, 0x5000));
+                if kind == 3 {
+                    // Read only, all that was asked for: the rest is a region of its own then.
+                    bsd(&mut Cpu::new(), 74, [at, 0x5000, 1, 0, 0, 0, 0, 0]);
+                }
+                let (answer, _) = send(by, port, &[right(port), memory(kind, lent, 0x5000, false), memory(kind, at, 0x5000, true)], None);
+                assert_eq!(answer, 0, "{what}: the send");
+                assert!(gone(at, 0..5), "{what}: control: what was sent is gone");
+                assert!(gone(at, 5..8), "{what}: a part of the rest is left");
+                assert!(holds(kept, 0..8, kept) && holds(lent, 0..8, lent), "{what}: what was not given");
+                let m = receive(port);
+                assert_eq!((m[6], m[13], m[17]), (3, 0x5000, 0x5000), "{what}: what came");
+                let (l, g) = (address(&m[10..]), address(&m[14..]));
+                assert!(holds(l, 0..5, lent) && holds(g, 0..5, at), "{what}: it came whole");
+                [l, g].iter().for_each(|&a| unmapped(a, 0x5000));
+                [kept, lent].iter().for_each(|&a| threads::give_back_stack(a, 0x5000));
+                assert!(gone(kept, 0..8) && gone(lent, 0..8), "{what}: the others' frees");
+            }
+        }
+        port_gone(port);
+    }
+
+    /// So does the rest of an array of ports, of memory sent in two parts, and of each of the buffers in flight. A message that
+    /// gives whole guest pages away, the rest too, is sent as it is and comes whole.
+    #[test]
+    fn a_rest_goes_with_ports_with_parts_and_by_turns_but_not_before_a_message_that_names_it() {
+        let port = new_port();
+        for by in ways() {
+            // 1,280 names of a right to send: 5 KiB, so two host pages.
+            let at = by_trap(10, 0x1400);
+            for i in 0..1280 {
+                unsafe { ((at + 4 * i) as *mut u32).write_volatile(port) };
+            }
+            assert!((2..4).all(|p| write_its_own(at, p)));
+            let ports = vec![at as u32, (at >> 32) as u32, 2 << 24 | 19 << 16 | 1 << 8 | 1, 1280];
+            assert_eq!(send(by, port, &[ports], None).0, 0, "{by:?}, ports: the send");
+            assert!(gone(at, 2..4), "{by:?}, ports: a part of the rest is left");
+            let m = receive(port);
+            assert_eq!((m[10], unsafe { *(address(&m[7..]) as *const u32) }), (1280, port), "{by:?}, ports: they came");
+            unmapped(address(&m[7..]), 0x1400);
+
+            // The front of an allocation that is still in use, and then what is left of it in two parts.
+            let at = written(GETS[0].1, 0x6000);
+            assert_eq!(send(by, port, &[memory(1, at, 0x1000, true)], None).0, 0, "{by:?}, its front: the send");
+            assert!(gone(at, 0..1) && holds(at, 1..8, at), "{by:?}, its front: the other pages are not whole");
+            unmapped(address(&receive(port)[7..]), 0x1000);
+            let at = at + 0x1000;
+            assert_eq!(send(by, port, &[memory(1, at + 0x3000, 0x2000, true), memory(1, at, 0x3000, true)], None).0, 0, "{by:?}, two parts: the send");
+            assert!((0..7).all(|p| !holds(at, p..p + 1, at)), "{by:?}, two parts: some of it is left");
+            let m = receive(port);
+            assert!(holds(address(&m[11..]), 0..3, at), "{by:?}, two parts: they came");
+            unmapped(address(&m[7..]), 0x2000);
+            unmapped(address(&m[11..]), 0x3000);
+
+            let mut next = written(GETS[2].1, 0x5000);
+            for i in 0..100 {
+                let at = std::mem::replace(&mut next, written(GETS[i % 3].1, 0x5000));
+                assert_eq!(send(by, port, &[memory(1, at, 0x5000, true)], None).0, 0);
+                assert!(gone(at, 0..8), "{by:?}, by turns: some of buffer {i} is left");
+                unmapped(address(&receive(port)[7..]), 0x5000);
+            }
+            assert!(holds(next, 0..8, next), "{by:?}, by turns: the one not sent");
+
+            assert_eq!(send(by, port, &[memory(1, next, 0x8000, true)], None).0, 0, "{by:?}, whole guest pages: the send");
+            let came = address(&receive(port)[7..]);
+            assert!(holds(came, 0..8, next), "{by:?}, whole guest pages: they came whole");
+            unmapped(came, 0x8000);
+        }
+        port_gone(port);
+    }
+
+    /// The rest is gone while the same call still waits for an answer that does not come.
+    #[test]
+    fn a_rest_is_not_kept_while_an_answer_is_waited_for() {
+        for by in ways() {
+            let (port, silent, at) = (new_port(), new_port(), written(GETS[0].1, 0x5000));
+            let (went, answer) = std::thread::scope(|s| {
+                let call = s.spawn(move || send(by, port, &[memory(1, at, 0x5000, true)], Some((silent, 1000))).0);
+                let mut went = false;
+                while !went && !call.is_finished() {
+                    went = gone(at, 0..8) && !call.is_finished();
+                }
+                (went, call.join().unwrap())
+            });
+            assert_eq!(answer, 0x1000_4003, "{by:?}: control: MACH_RCV_TIMED_OUT, so it was sent and waited");
+            assert!(went, "{by:?}: some of it was there until the call came back");
+            unmapped(address(&receive(port)[7..]), 0x5000);
+            port_gone(port);
+            port_gone(silent);
+        }
+    }
+
+    /// A send that fails leaves the program what it asked for, whole, to be freed by its length and nothing left: into a full
+    /// queue, where the kernel says in the message; to a port that is no more, at its place.
+    #[test]
+    fn a_send_that_fails_leaves_what_was_asked_for() {
+        extern "C" {
+            fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+        }
+        for ((how, get), by) in GETS.into_iter().flat_map(|get| ways().into_iter().map(move |by| (get, by))) {
+            let what = format!("{how}, {by:?}");
+            let (port, at) = (new_port(), written(get, 0x5000));
+            for _ in 0..5 {
+                // (MACH_PORT_QLIMIT_BASIC)
+                assert_eq!(send(By::One, port, &[right(port)], None).0, 0, "{what}: control: there is room for five");
+            }
+            let (answer, m) = send(by, port, &[memory(1, at, 0x5000, true)], None);
+            assert_eq!(answer, TIMED_OUT, "{what}: into a full queue");
+            let now = address(&m.0[7..]);
+            assert!(holds(now, 0..5, at), "{what}: what was asked for, at {now:#x}");
+            // The receive right goes, and with it the port: the right to send is a dead name.
+            assert_eq!(unsafe { mach_port_mod_refs(crate::guestmem::task(), port, 1, -1) }, 0);
+            let (answer, _) = send(by, port, &[memory(1, now, 0x5000, true)], None);
+            assert_eq!(answer, 0x1000_0003, "{what}: MACH_SEND_INVALID_DEST");
+            assert!(holds(now, 0..5, at), "{what}: what was asked for is still there");
+            threads::give_back_stack(now, 0x5000);
+            assert!(gone(at, 0..8) && (0..8).all(|p| !holds(now, p..p + 1, at)), "{what}: some of it is left");
+        }
+    }
+
+    /// A message that cannot be read is the kernel's to refuse, and no fault of the engine's; where only a policy refuses the
+    /// engine's read, the kernel copies it for the engine, and the rest goes.
+    #[test]
+    fn a_message_the_engine_cannot_read_is_the_kernels_to_answer() {
+        let none = unsafe { libc::mmap(std::ptr::null_mut(), 0x4000, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) } as u64;
+        let (options, bits) = (1 | 1 << 34, 1 << 31 | 19);
+        for bad in [0x1000, none, u64::MAX - 0x20, 1 << 63] {
+            let vector = [bad, 0, 44];
+            let of_one = [bad, options, bits | 44 << 32, 7, 0, 1, 0, 0];
+            let of_vector = |at: u64| [at, options | 1 << 32, bits | 1 << 32, 7, 0, 1, 0, 0];
+            for args in [of_one, of_vector(bad), of_vector(vector.as_ptr() as u64)] {
+                TEST_HOST_ANSWER.set(Some((args, 0x1000_0002))); // MACH_SEND_INVALID_DATA
+                let mut cpu = Cpu::new();
+                cpu.x[..8].copy_from_slice(&args);
+                mach_trap(&mut cpu, 47);
+                TEST_HOST_ANSWER.set(None);
+                assert_eq!(cpu.x[0], 0x1000_0002, "{args:x?}");
+            }
+        }
+        unmapped(none, 0x4000);
+        let (port, at) = (new_port(), written(GETS[0].1, 0x5000));
+        // (Every read of this thread's stack, where the message is.)
+        let here = std::ptr::addr_of!(port) as u64;
+        crate::guestmem::REFUSE_READS_IN.set((here - 0x10000, here + 0x1000));
+        let (answer, _) = send(By::One, port, &[memory(1, at, 0x5000, true)], None);
+        let refused = !crate::guestmem::read(here, &mut [0; 4]);
+        crate::guestmem::REFUSE_READS_IN.set((0, 0));
+        assert!(answer == 0 && refused, "control: the send, and a read refused: {answer:#x}, {refused}");
+        assert!(gone(at, 0..8), "with the engine's reads refused: some of it is left");
+        unmapped(address(&receive(port)[7..]), 0x5000);
+        port_gone(port);
+    }
+
+    /// An address of the arena is used once: where a piece of it was freed or sent away the kernel places nothing, neither what
+    /// is mapped anywhere nor what a message brings.
+    #[test]
+    fn the_kernel_places_nothing_in_the_arenas_holes() {
+        let (port, a) = (new_port(), arena(false).expect("an arena"));
+        let inside = |at: u64| (a.base..a.base + a.size).contains(&at);
+        let len = |i: usize| [0x1000, 0x4000, 0x5000, 0x101000][i / 2 % 4];
+        let pieces: Vec<u64> = (0..1000).map(|i| by_trap(10, len(i))).collect();
+        let mut came = Vec::new();
+        for (i, &at) in pieces.iter().enumerate() {
+            assert!(inside(at) && write_its_own(at, 0), "control: {at:#x} is in the arena");
+            if i % 2 == 0 {
+                threads::give_back_stack(at, len(i));
+            } else {
+                assert_eq!(send(By::One, port, &[memory(1, at, len(i) as u32, true)], None).0, 0);
+                came.push((address(&receive(port)[7..]), len(i)));
+            }
+        }
+        assert!(pieces.iter().all(|&at| region(at).0 > at), "control: each is a hole now");
+        for i in 0..500 {
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len(i) as usize, 3, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+            assert_ne!(p, libc::MAP_FAILED);
+            came.push((p as u64, len(i)));
+        }
+        let within = came.iter().filter(|c| inside(c.0)).count();
+        came.iter().for_each(|&(at, len)| unmapped(at, len));
+        assert_eq!((came.len(), within), (1000, 0), "so many were placed, and so many of them in the arena");
+        port_gone(port);
     }
 
     /// The bases the arena has always been tried at come first, in their order, so a host that gave one keeps its arena
@@ -4309,6 +4544,11 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
     } else {
         None
     };
+    // What goes with the memory a message gives away.
+    if let Some(request) = &asked {
+        request.before_it_is_sent(&Kernel);
+    }
+    crate::protections::before_send(n, &args, crate::guestmem::read_or_copy, &Kernel);
     let done = |r: &hostsys::SysResult| r.rax == 0;
     let r = match n {
         12 if to_self => crate::protections::unmap(args[1], args[2], &Kernel, |len| host_trap(n, &[args[0], args[1], len, 0, 0, 0, 0, 0]), done),
@@ -4368,7 +4608,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
                 let exec = n == 15 && args[5] & VM_PROT_EXECUTE != 0;
                 if n == 15 && args[4] & 1 != 0 {
                     // Anywhere: whole guest pages (vm_map_args_16k), where the guest asked for cpu.x[2] bytes.
-                    crate::protections::allocated(at, cpu.x[2], args[2], false, exec, &Kernel);
+                    crate::protections::allocated(at, cpu.x[2], args[2], exec);
                 } else {
                     crate::protections::mapped(at, args[2], exec);
                 }

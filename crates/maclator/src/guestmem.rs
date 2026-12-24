@@ -267,6 +267,16 @@ pub fn write(addr: u64, data: &[u8]) -> bool {
     finish_write(kr, addr, data)
 }
 
+/// `read`, but where a policy refuses it (KERN_DENIED) the kernel copies between two addresses of this task instead, as
+/// copy_copyout does. For what the guest is about to hand the kernel and the engine only looks at: a bad address is the
+/// kernel's to refuse, never a fault here, and no refusal is reported.
+pub(crate) fn read_or_copy(addr: u64, buf: &mut [u8]) -> bool {
+    match read_kr(addr, buf) {
+        KERN_DENIED => unsafe { mach_vm_copy(task(), addr, buf.len() as u64, buf.as_mut_ptr() as u64) == 0 },
+        kr => kr == 0,
+    }
+}
+
 /// `read`, but where the read is refused for a reason that says nothing about the address (Unread::Refused), directly: for
 /// what the guest has just handed the kernel, which would read it. False only for a bad address.
 pub(crate) fn read_or_directly(addr: u64, buf: &mut [u8]) -> bool {
