@@ -67,7 +67,9 @@ impl crate::protections::Host for Kernel {
             fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
         }
         // MACH_PORT_TYPE_SEND, _RECEIVE or _SEND_ONCE: what the kernel wants of the port a message goes to. A right to a port that
-        // is no more is told as a dead name, of which it is none.
+        // is no more is told as a dead name, of which it is none. The kernel makes it one as it is asked: so this is not asked of a
+        // send-once right that a message moves, which the kernel would still take (protections, named_in_memory). A sandbox that
+        // refuses this trap (76, _kernelrpc_mach_port_type_trap) makes it no answer.
         const RIGHTS: u32 = 7 << 16;
         let mut kind = 0;
         (unsafe { mach_port_type(task(), port, &mut kind) }) == 0 && kind & RIGHTS != 0

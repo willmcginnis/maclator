@@ -212,9 +212,10 @@ impl Record {
     /// of that part would; so what would go with such a free, a rest, goes now, and what the message itself takes of a rest is no
     /// rest any more. What another part names is left there: without it the send would fail.
     ///
-    /// Before the first rest is freed, and only then, the host is asked whether `port` can be sent to at all (None: the
-    /// message goes to this task, which can). If it cannot, the kernel refuses the message and leaves all of the memory at its
-    /// place: so the rests stay too, and stay recorded.
+    /// Before the first rest is freed, and only then, the host is asked whether `port` can be sent to at all (None: the kernel
+    /// takes the message in any case, or it goes to this task, which is there). If it cannot, the kernel refuses the message and
+    /// leaves all of the memory at its place: so the rests stay too, and stay recorded; what the message takes is forgotten only
+    /// after that.
     fn give_away(&mut self, port: Option<u32>, all: &[Named], host: &impl Host) {
         let mut unasked = port;
         for n in all.iter().filter(|n| n.away) {
@@ -227,6 +228,8 @@ impl Record {
                     self.take(n.end, to);
                 }
             }
+        }
+        for n in all.iter().filter(|n| n.away) {
             self.forget_rests(n.at, n.end);
         }
     }
@@ -355,27 +358,35 @@ fn named(b: &[u8], count: u32) -> Option<Vec<Named>> {
 /// Before the send, not after it: the call may wait for an answer for hours; and what the kernel did with each part need not be
 /// read off its answer. A send that fails leaves the memory that was asked for, at its place or at the new one the kernel says.
 /// The failure a program without an error in it meets, a port that is no more, is asked about before a rest is freed (one call
-/// to the kernel, which only a message that gives a rest away costs): the memory then stays whole, as on a Mac.
+/// to the kernel, which only a message that gives a rest away costs): the memory then stays whole, as on a Mac. It is not asked
+/// of a send-once right that the message moves, as each reply does: the kernel takes that message though the port is no more,
+/// and with it the memory, but not once it was asked about the right, which makes it a dead name. (The rights to send, moved or
+/// copied, the send looks at just as the question does; those it makes need the receive right, whose port is there.)
 ///
-/// Left are the sends that fail otherwise: the port is gone between the question and the send; the kernel refuses the message for
+/// Left are the sends that fail otherwise: the port is gone between the question and the send, or a send-once right was a dead
+/// name already or has a notification asked for; the kernel refuses the message for
 /// another reason before it takes the memory, or at one descriptor (the memory of it and of those after it stays); or it gives
 /// the memory back at a new place, by 4 KiB pages, after a wait for room that timed out or was interrupted. The rest is gone
 /// then, where a Mac's kernel leaves whole 16 KiB pages. That is right for a program that frees by the length it asked for, or by
 /// the page size it is told. One that rounds to 16 KiB by itself, and frees so after such a send, frees what is past its memory
 /// by then: nothing, or memory of others.
 ///
+/// Where a sandbox refuses the question no rest is freed for a message that is asked about, and the kernel takes that all the same:
+/// each rest then keeps its allocation's pages. Nothing says so.
+///
 /// Nothing in the message is changed, and one that `read` cannot read, or that the kernel refuses for its form, is passed on as
 /// it is. All that can be told of a mach_msg2 without descriptors is in its registers, so it costs no more than a look at them.
 #[inline]
 pub(crate) fn before_send(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool, host: &impl Host) {
     if let Some((to, all)) = given_away(n, args, read) {
-        RECORD.lock().unwrap().give_away(Some(to), &all, host);
+        RECORD.lock().unwrap().give_away(to, &all, host);
     }
 }
 
-/// The memory the message named by a trap's arguments names, if it is sent and gives some away; and the port it goes to.
+/// The memory the message named by a trap's arguments names, if it is sent and gives some away; and the port it goes to, if
+/// that is to be asked about (before_send).
 #[inline]
-fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(u32, Vec<Named>)> {
+fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(Option<u32>, Vec<Named>)> {
     const MACH_SEND_MSG: u64 = 1;
     let sends = match n {
         // MACH_MSGH_BITS_COMPLEX; how many descriptors.
@@ -391,19 +402,23 @@ fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) ->
 }
 
 #[inline(never)]
-fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(u32, Vec<Named>)> {
+fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(Option<u32>, Vec<Named>)> {
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
     // (The kernel takes none longer.)
     const LONGEST: usize = (64 << 20) / 4 * 3;
-    // (The port is msgh_remote_port, in the low half of x3 or at 8 in the header.)
-    let (mut at, mut size, mut count, mut to) = (args[0], (args[2] >> 32) as u32, args[5] as u32, args[3] as u32);
+    // The port is msgh_remote_port, in the low half of x3 or at 8 in the header; what the message does with the right to it is in
+    // the low five of msgh_bits, in x2 or at 0: MACH_MSG_TYPE_MOVE_SEND_ONCE.
+    const MOVES_ONCE: u32 = 18;
+    let (mut at, mut size, mut count) = (args[0], (args[2] >> 32) as u32, args[5] as u32);
+    let (mut bits, mut to) = (args[2] as u32, args[3] as u32);
     if n != 47 {
         // mach_msg_trap and mach_msg_overwrite_trap (msg, option, send_size, ...): the header is in memory alone.
         let mut head = [0u8; BASE];
         if !read(at, &mut head) || u32_at(&head, 0)? & 0x8000_0000 == 0 {
             return None;
         }
-        (size, count, to) = (args[2] as u32, u32_at(&head, 24)?, u32_at(&head, 8)?);
+        (size, count) = (args[2] as u32, u32_at(&head, 24)?);
+        (bits, to) = (u32_at(&head, 0)?, u32_at(&head, 8)?);
     } else if args[1] & MACH64_MSG_VECTOR != 0 {
         // The message is the first of one or two (address@0, size to send@16); the other is data alone.
         let mut first = [0u8; 24];
@@ -423,7 +438,8 @@ fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> boo
         many.resize(len, 0);
         &mut many[..]
     };
-    read(at, b).then(|| named(b, count)).flatten().map(|all| (to, all))
+    let port = (bits & 0x1f != MOVES_ONCE).then_some(to);
+    read(at, b).then(|| named(b, count)).flatten().map(|all| (port, all))
 }
 
 /// The guest gave up a right it had to the port `name`: a memory entry whose name is no more is forgotten, as the name may
@@ -928,7 +944,7 @@ mod tests {
             from.map(|(_, all)| b.copy_from_slice(&all[..b.len()])).is_some()
         };
         if let Some((to, all)) = given_away(n, args, read) {
-            r.give_away(Some(to), &all, host);
+            r.give_away(to, &all, host);
         }
         reads.get()
     }
@@ -1034,17 +1050,20 @@ mod tests {
     /// where no rest would go.
     #[test]
     fn a_message_to_a_port_that_is_no_more_frees_nothing() {
-        let two = [(0x1d000, 0x3000), (0x11000, 0x3000)];
-        type Case = (&'static str, Vec<Descriptor>, usize);
+        const TWO: &[(u64, u64)] = &[(0x1d000, 0x3000), (0x11000, 0x3000)];
+        type Case = (&'static str, Vec<Descriptor>, &'static [(u64, u64)]);
         let cases: Vec<Case> = vec![
-            ("two rests", vec![away(0x18000, 0x5000), away(0x10000, 0x1000)], 1),
-            ("a front, and then two rests", vec![away(0x14000, 0x1000), away(0x18000, 0x5000), away(0x10000, 0x1000)], 1),
-            ("a front", vec![away(0x18000, 0x4000)], 0),
-            ("lent", vec![ool(1, 0x18000, 0x5000, false)], 0),
-            ("no allocation of ours", vec![away(0x4_0000, 0x5000)], 0),
-            ("whole guest pages", vec![away(0x18000, 0x8000)], 0),
+            ("two rests", vec![away(0x18000, 0x5000), away(0x10000, 0x1000)], TWO),
+            ("a front, and then two rests", vec![away(0x14000, 0x1000), away(0x18000, 0x5000), away(0x10000, 0x1000)], TWO),
+            // (The first of these takes a rest whole, or a part of one that a third names too: it is not asked for, but forgotten.)
+            ("whole guest pages, and then a rest", vec![away(0x18000, 0x8000), away(0x10000, 0x1000)], &TWO[1..]),
+            ("a part of a rest, and then another", vec![away(0x18000, 0x6000), away(0x10000, 0x1000), away(0x1f000, 0x1000)], &TWO[1..]),
+            ("a front", vec![away(0x18000, 0x4000)], &[]),
+            ("lent", vec![ool(1, 0x18000, 0x5000, false)], &[]),
+            ("no allocation of ours", vec![away(0x4_0000, 0x5000)], &[]),
+            ("whole guest pages", vec![away(0x18000, 0x8000)], &[]),
         ];
-        for ((what, d, asks), dead) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+        for ((what, d, freed), dead) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
             let mut m = message(d);
             for (form, n, mut args, vector) in forms(&m.clone()) {
                 // mach_msg2's port is in the registers (with the reply's above it), the older traps' in the header.
@@ -1054,11 +1073,35 @@ mod tests {
                 let host = Memory { dead, ..host };
                 let before = listed(&r);
                 send(&mut r, &m, (n, &args, &vector), &host);
-                assert_eq!(*host.ports.borrow(), vec![0x707; *asks], "{what}, {form}, dead {dead}: the ports asked about");
-                assert_eq!(*host.freed.borrow(), if *asks == 1 && !dead { &two[..] } else { &[] }, "{what}, {form}, dead {dead}");
-                if dead && *asks == 1 {
+                assert_eq!(*host.ports.borrow(), vec![0x707; freed.len().min(1)], "{what}, {form}, dead {dead}: the ports asked about");
+                assert_eq!(*host.freed.borrow(), if dead { &[] } else { *freed }, "{what}, {form}, dead {dead}");
+                if dead && !freed.is_empty() {
                     assert_eq!((r.rests.len(), listed(&r)), (4, before), "{what}, {form}: what is recorded");
                 }
+            }
+        }
+    }
+
+    /// A reply moves a send-once right, and the kernel takes it whether the port is there or not: the rest goes, and the port is not
+    /// asked about, which would spoil the right. Any other way to name the port is asked about. What the message does with its own
+    /// reply port is next to that and does not count.
+    #[test]
+    fn a_reply_frees_the_rest_and_does_not_ask_about_its_port() {
+        let of_message = |bits: u32, by: u32| bits & !0x1f | by | 18 << 8;
+        for (by, dead) in (17..=21).flat_map(|by| [(by, false), (by, true)]) {
+            let good = message(&[away(0x18000, 0x5000)]);
+            for (form, n, mut args, vector) in forms(&good) {
+                // mach_msg2's bits are in the registers, the older traps' in the header.
+                let mut m = good.clone();
+                let (register, header) = if n == 47 { (by, 39 - by) } else { (39 - by, by) };
+                args[2] = if n == 47 { args[2] & !0xffff_ffff | u64::from(of_message(args[2] as u32, register)) } else { args[2] };
+                set_u32(&mut m, 0, of_message(0x8000_0013, header));
+                let (mut r, host) = four();
+                let host = Memory { dead, ..host };
+                send(&mut r, &m, (n, &args, &vector), &host);
+                let asks = usize::from(by != 18);
+                assert_eq!(host.ports.borrow().len(), asks, "{form}, {by}, dead {dead}: whether the port is asked about");
+                assert_eq!(host.freed.borrow().len(), usize::from(asks == 0 || !dead), "{form}, {by}, dead {dead}: whether the rest goes");
             }
         }
     }

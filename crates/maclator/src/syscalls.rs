@@ -4130,13 +4130,23 @@ mod arena_tests {
         at
     }
 
-    /// Write into host page `page` from `at` what no other memory begins with, and whether it is there still.
+    /// What host page `page` from `at` is given, which no other memory begins with: not that of another test either, which may get the
+    /// same address the moment it is free, and would write there what this one looks for.
+    fn its_own(at: u64, page: u64) -> u64 {
+        static THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        thread_local! {
+            static THREAD: u64 = THREADS.fetch_add(1, Ordering::Relaxed) << 48;
+        }
+        THREAD.with(|t| at + page + t)
+    }
+
+    /// Write that there, and whether it is there still.
     fn write_its_own(at: u64, page: u64) -> bool {
-        crate::guestmem::write_u64(at + (page << 12), at + page)
+        crate::guestmem::write_u64(at + (page << 12), its_own(at, page))
     }
 
     fn holds_its_own(at: u64, page: u64) -> bool {
-        crate::guestmem::read_u64(at + (page << 12)) == Some(at + page)
+        crate::guestmem::read_u64(at + (page << 12)) == Some(its_own(at, page))
     }
 
     /// How memory is sent away: by mach_msg2 (one message, or a vector of one), or by the two older traps.
@@ -4178,11 +4188,16 @@ mod arena_tests {
     /// Send `descriptors` to `port` through the engine, as a guest's libSystem does, waiting 20 ms for room; with `wait`, in the
     /// same call, so many milliseconds for an answer at that other port. The answer to the trap, and the message as it is then.
     fn send(by: By, port: u32, descriptors: &[Vec<u32>], wait: Option<(u32, u64)>) -> (u64, Message) {
+        send_with(by, (port, 19), descriptors, wait)
+    }
+
+    /// The same with what the message does with the right to its port: 19 COPY_SEND, 18 MOVE_SEND_ONCE.
+    fn send_with(by: By, (port, right): (u32, u32), descriptors: &[Vec<u32>], wait: Option<(u32, u64)>) -> (u64, Message) {
         let mut m = Message([0; 128]);
         let d: Vec<u32> = descriptors.concat();
         let size = 28 + 4 * d.len();
-        // MACH_MSGH_BITS_COMPLEX with COPY_SEND, size, remote port, local port, voucher, id; the descriptors.
-        m.0[..7].copy_from_slice(&[1 << 31 | 19, size as u32, port, 0, 0, 7, descriptors.len() as u32]);
+        // MACH_MSGH_BITS_COMPLEX with the right's, size, remote port, local port, voucher, id; the descriptors.
+        m.0[..7].copy_from_slice(&[1 << 31 | right, size as u32, port, 0, 0, 7, descriptors.len() as u32]);
         m.0[7..7 + d.len()].copy_from_slice(&d);
         let at = m.0.as_mut_ptr() as u64;
         // msgv_data, msgv_rcv_addr, msgv_send_size and msgv_rcv_size
@@ -4190,7 +4205,7 @@ mod arena_tests {
         let (from, time) = wait.map_or((0, 20), |(from, time)| (u64::from(from), time));
         // MACH_SEND_MSG, MACH_SEND_TIMEOUT, MACH_RCV_MSG, MACH_RCV_TIMEOUT; MACH64_SEND_MQ_CALL
         let options = if wait.is_some() { 1 | 2 | 0x100 } else { 1 | 0x10 };
-        let (bits, to, count) = (1 << 31 | 19, u64::from(port), descriptors.len() as u64 | from << 32);
+        let (bits, to, count) = (1 << 31 | u64::from(right), u64::from(port), descriptors.len() as u64 | from << 32);
         let (n, args) = match by {
             By::One => (47, [at, options | 1 << 34, bits | (size as u64) << 32, to, 7 << 32, count, 512, time]),
             By::Vector => (47, [vector.as_ptr() as u64, options | 1 << 34 | 1 << 32, bits | 1 << 32, to, 7 << 32, count, 1, time]),
@@ -4219,7 +4234,7 @@ mod arena_tests {
 
     /// Whether these pages from `at` hold what the pages from `from` were given.
     fn holds(at: u64, pages: std::ops::Range<u64>, from: u64) -> bool {
-        pages.into_iter().all(|p| crate::guestmem::read_u64(at + (p << 12)) == Some(from + p))
+        pages.into_iter().all(|p| crate::guestmem::read_u64(at + (p << 12)) == Some(its_own(from, p)))
     }
 
     /// Whether nothing is left of these pages from `at` that were given something of their own.
@@ -4405,6 +4420,40 @@ mod arena_tests {
             }
         }
         port_gone(there);
+    }
+
+    /// A reply, which moves a send-once right, to a program that is gone succeeds, as on a Mac: the kernel takes the message and what is
+    /// in it, and nothing stays behind, no memory and no name of a port. The control: to one that is there it comes whole.
+    #[test]
+    fn a_reply_to_a_port_that_is_no_more_succeeds_and_leaves_nothing() {
+        extern "C" {
+            fn mach_port_extract_right(task: u32, name: u32, how: u32, right: *mut u32, kind: *mut u32) -> i32;
+            fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+            fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
+        }
+        let me = crate::guestmem::task();
+        for ((how, get), by) in GETS.into_iter().flat_map(|get| ways().into_iter().map(move |by| (get, by))) {
+            for there in [true, false] {
+                let what = format!("{how}, {by:?}, there {there}");
+                let (mut port, mut once, mut kind) = (0u32, 0u32, 0u32);
+                // MACH_PORT_RIGHT_RECEIVE; MACH_MSG_TYPE_MAKE_SEND_ONCE, which gives a right of the type 18.
+                assert_eq!(unsafe { (mach_port_allocate(me, 1, &mut port), mach_port_extract_right(me, port, 21, &mut once, &mut kind)) }, (0, 0), "{what}");
+                assert!(kind == 18 && once != port, "{what}: control: a send-once right of its own name");
+                if !there {
+                    assert_eq!(unsafe { mach_port_mod_refs(me, port, 1, -1) }, 0, "{what}: the receive right goes");
+                }
+                let at = written(get, 0x5000);
+                assert_eq!(send_with(by, (once, 18), &[memory(1, at, 0x5000, true)], None).0, 0, "{what}: the reply");
+                assert!(gone(at, 0..8), "{what}: some of the memory is left");
+                assert_eq!(unsafe { mach_port_type(me, once, &mut kind) }, 15, "{what}: KERN_INVALID_NAME: the right is used up");
+                if there {
+                    let came = address(&receive(port)[7..]);
+                    assert!(holds(came, 0..5, at), "{what}: control: it came whole");
+                    unmapped(came, 0x5000);
+                    assert_eq!(unsafe { mach_port_mod_refs(me, port, 1, -1) }, 0);
+                }
+            }
+        }
     }
 
     /// A message that cannot be read is the kernel's to refuse, and no fault of the engine's; where only a policy refuses the
