@@ -77,7 +77,8 @@ fn cstring(p: &std::path::Path) -> Option<std::ffi::CString> {
 /// In a builder, with one thread and nothing of the program's open but `images` (the ranges it is to translate) to read:
 /// keep nothing of a volume that may go. Whether that is so: if not, the builder must not wait.
 pub(crate) fn let_go(images: &[(u64, u64)], store: &std::path::Path) -> bool {
-    let own = [Some(store.to_path_buf()), std::env::current_exe().ok(), crate::paths::cache_dir().map(Into::into), crate::paths::overlay_root()];
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let own = [Some(store.to_path_buf()), Some(exe), crate::paths::cache_dir().map(Into::into), crate::paths::overlay_root()];
     // One of them that cannot be read could be taken for a volume that goes.
     let Some(own) = own.into_iter().flatten().map(|p| volume_of(&cstring(&p)?)).collect::<Option<Vec<_>>>() else { return false };
     let may_go = |path: &CStr| volume_of(path).is_none_or(|m| !stays(&m, &own));

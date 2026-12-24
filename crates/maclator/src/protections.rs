@@ -266,12 +266,11 @@ pub(crate) fn right_given_up(name: u32) {
     extern "C" {
         fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
     }
-    if !RECORD.lock().unwrap().entries.contains(&name) {
-        return;
-    }
+    // Held from the look to the removal: another thread's new entry of the same name comes after both, or before both.
+    let mut r = RECORD.lock().unwrap();
     let mut kind = 0;
-    if unsafe { mach_port_type(crate::guestmem::task(), name, &mut kind) } != 0 {
-        RECORD.lock().unwrap().entries.remove(&name);
+    if r.entries.contains(&name) && unsafe { mach_port_type(crate::guestmem::task(), name, &mut kind) } != 0 {
+        r.entries.remove(&name);
     }
 }
 
@@ -522,7 +521,9 @@ fn read_request(r: &Record, id: u32, msg: &[u8], me: u32) -> Option<Request> {
     Some(Request { id, asks, edits })
 }
 
-/// Whether execute was taken off the host's maximum of some of `pieces`, and no other is known to lack it for itself.
+/// Whether execute was taken off the host's maximum of some of `pieces`, and no other is known to lack it for itself. (One
+/// whose maximum is the host's to know counts as allowing execute, though it may not: a request for execute over both then
+/// succeeds in part where a Mac refuses it.)
 fn taken_off(pieces: &[Piece]) -> bool {
     pieces.iter().any(|p| p.kept.max == Max::HostAndExecute) && !pieces.iter().any(|p| matches!(p.kept.max, Max::Is(m) if m & EXECUTE == 0))
 }

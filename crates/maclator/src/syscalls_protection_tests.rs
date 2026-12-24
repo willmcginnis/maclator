@@ -15,8 +15,8 @@ fn call(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: 
 
 /// As `call`, with receive options (`receive`: the trailer asked for), and with the answer received by a call of its own
 /// (`apart`), as after an interrupted receive. For that the first call receives too, into a header's room with
-/// MACH_RCV_LARGE, which leaves the answer in its queue: the kernel ends a process that sends such a request without
-/// receiving (EXC_GUARD, kGUARD_EXC_INVALID_OPTIONS).
+/// MACH_RCV_LARGE, which leaves the answer in its queue: the kernel ends a process that sends such a request, with a
+/// reply port, without receiving (EXC_GUARD, kGUARD_EXC_INVALID_OPTIONS).
 fn call_with(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], longs: &[(usize, u64)], receive: u64, apart: bool) -> [u8; 256] {
     extern "C" {
         fn mig_get_reply_port() -> u32;
@@ -44,7 +44,8 @@ fn call_with(id: u32, size: usize, port: Option<u32>, words: &[(usize, u32)], lo
     assert_eq!(cpu.x[0], answer, "message {id}: the mach_msg2 itself");
     if apart {
         assert_eq!(word(&m.0, 20), 0, "control: message {id} has no answer yet");
-        cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, 2 | receive, 0, 0, 0, reply << 32, 256, 0]);
+        // MACH_RCV_MSG and MACH_RCV_TIMEOUT, 5 seconds: an answer the kernel did not keep is a failure here, not a wait.
+        cpu.x[..8].copy_from_slice(&[m.0.as_mut_ptr() as u64, 2 | 0x100 | receive, 0, 0, 0, reply << 32, 256, 5000]);
         mach_trap(&mut cpu, 47);
         assert_eq!(cpu.x[0], 0, "message {id}: its receive");
     }
