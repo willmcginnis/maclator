@@ -1,7 +1,8 @@
 // Memory a program gives back, or gives away in a message, by the length it asked for: nothing of it may be left in the program's map,
 // for what is left keeps all of it in the system's memory. The lengths are no multiple of 16 KiB, as a program told that a page is 4 KiB
 // asks for them, and what is counted are the regions with a tag of this program's own (mach_vm_region), once some memory more has been
-// allocated: under the engine what a message leaves goes only then. Prints one line a question; run it natively on an Apple silicon Mac
+// allocated: under the engine what a message leaves goes only then, and of what mach_vm_map or mmap placed it leaves the rest of the
+// last 16 KiB page for good, where a Mac leaves nothing: that is asked in words that are true of both. Prints one line a question; run it natively on an Apple silicon Mac
 // and under the engine, the lines must be the same (tests/check_memory_protections.py). With an argument it says on the error output what
 // an allocation takes, too.
 #include <mach/mach.h>
@@ -18,8 +19,10 @@
 #define SELF mach_task_self()
 #define OURS VM_MEMORY_APPLICATION_SPECIFIC_1
 #define OTHER VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1 + 1)
+#define SENT_MAPPED (VM_MEMORY_APPLICATION_SPECIFIC_1 + 2)
 
 typedef mach_vm_address_t addr;
+static int mine = OURS; // the tag of what is allocated to be given back
 typedef struct { mach_msg_header_t h; mach_msg_body_t b; mach_msg_ool_descriptor_t d; } out_t;
 typedef struct { out_t m; mach_msg_trailer_t t; char room[64]; } in_t;
 
@@ -41,20 +44,20 @@ static int regions(unsigned tag) {
 
 static addr allocated(size_t len) {
   addr at = 0;
-  return mach_vm_allocate(SELF, &at, len, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(OURS)) == KERN_SUCCESS ? at : 0;
+  return mach_vm_allocate(SELF, &at, len, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(mine)) == KERN_SUCCESS ? at : 0;
 }
 
 static addr mapped(size_t len) {
   addr at = 0;
-  return mach_vm_map(SELF, &at, len, 0, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(OURS), MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_DEFAULT) == KERN_SUCCESS ? at : 0;
+  return mach_vm_map(SELF, &at, len, 0, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(mine), MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_DEFAULT) == KERN_SUCCESS ? at : 0;
 }
 
 static addr by_mmap(size_t len) {
-  void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(OURS), 0);
+  void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, VM_MAKE_TAG(mine), 0);
   return p == MAP_FAILED ? 0 : (addr)(uintptr_t)p;
 }
 
-// Allocate and free, so that what a message left is looked at: each time one or two of all the allocations that may have left some.
+// Allocate and free, so that what a message left is looked at: in turn, by one allocation in eight here.
 static void allocate_more(int times) {
   for (int i = 0; i < times; i++) {
     addr at = 0;
@@ -90,7 +93,7 @@ static int sent(mach_port_t p, addr at, size_t len, unsigned char byte) {
   return mach_vm_deallocate(SELF, (addr)(uintptr_t)g, len) == KERN_SUCCESS && whole;
 }
 
-typedef struct { addr (*get)(size_t); int way, seed, wrong; } job_t; // way: 0 freed by mach_vm_deallocate, 1 by munmap, 2 sent, 3 by turns
+typedef struct { addr (*get)(size_t); int way, seed, wrong; } job_t; // way: 0 freed by mach_vm_deallocate, 1 by munmap, 2 sent, 3 by turns, 4 by turns and not sent
 
 // Rounds of: two allocations, both written; one goes, the other must have kept what was in it; then that goes too.
 static void *work(void *v) {
@@ -101,7 +104,7 @@ static void *work(void *v) {
   for (int i = 0; i < 60; i++) {
     const size_t len = lens[(i + j->seed) % 5];
     const unsigned char one = (unsigned char)(i + 1), two = (unsigned char)(i + 101);
-    const int way = j->way == 3 ? (i + j->seed) % 3 : j->way;
+    const int way = j->way >= 3 ? (i + j->seed) % (j->way == 3 ? 3 : 2) : j->way;
     addr a = j->get(len), b = j->get(len);
     if (!a || !b) { j->wrong++; return NULL; }
     memset((void *)(uintptr_t)a, one, len);
@@ -139,23 +142,47 @@ int main(int argc, char **argv) {
   for (int g = 0; g < 3; g++)
     for (int w = 0; w < 3; w++) {
       job_t j = {gets[g].get, w, 0, 0};
+      const int sent_mapped = g != 0 && w == 2;
       snprintf(how, sizeof how, "%s, %s", gets[g].name, ways[w]);
+      if (sent_mapped) mine = SENT_MAPPED + g;
       work(&j);
+      mine = OURS;
       say(how, "all went and came as it should", j.wrong == 0);
-      allocate_more(1000);
-      say(how, "a region of it is left", regions(OURS) != 0);
+      allocate_more(8000);
+      if (sent_mapped) say(how, "more than one region of each is left", regions(SENT_MAPPED + g) > 120); // (60 rounds of two)
+      else say(how, "a region of it is left", regions(OURS) != 0);
     }
-  // Six threads at once, each with memory of all three ways, given back and away by turns.
+  // One thread that fills its next buffer before it sends the last.
+  {
+    const mach_port_t p = new_port();
+    int wrong = p == MACH_PORT_NULL;
+    addr last = allocated(0x5000);
+    for (int i = 0; i < 300; i++) {
+      const addr next = allocated(0x5000);
+      if (!last || !next) { wrong++; break; }
+      memset((void *)(uintptr_t)last, i + 1, 0x5000);
+      wrong += !sent(p, last, 0x5000, (unsigned char)(i + 1));
+      last = next;
+    }
+    say("two buffers, a message", "all went and came as it should", wrong == 0);
+    say("two buffers, a message", "more than 100 regions of them are left", regions(OURS) > 100); // (before anything else is allocated)
+    mach_vm_deallocate(SELF, last, 0x5000);
+    allocate_more(8000);
+    say("two buffers, a message", "a region of it is left", regions(OURS) != 0);
+    mach_port_mod_refs(SELF, p, MACH_PORT_RIGHT_RECEIVE, -1);
+    mach_port_deallocate(SELF, p);
+  }
+  // Six threads at once, with memory of all three ways, given back and, what vm_allocate placed, away by turns.
   pthread_t t[6];
   job_t js[6];
   int wrong = 0;
   for (int i = 0; i < 6; i++) {
-    js[i] = (job_t){gets[i % 3].get, 3, i, 0};
+    js[i] = (job_t){gets[i % 3].get, i % 3 ? 4 : 3, i, 0};
     wrong += pthread_create(&t[i], NULL, work, &js[i]) != 0;
   }
   for (int i = 0; i < 6; i++) wrong += pthread_join(t[i], NULL) != 0 || js[i].wrong;
   say("six threads", "all went and came as it should", wrong == 0);
-  allocate_more(1000);
+  allocate_more(8000);
   say("six threads", "a region of it is left", regions(OURS) != 0);
   // Threads' stacks: given back by the one that joins, or by the kernel's call at the end of a detached one.
   for (int detached = 0; detached < 2; detached++) {

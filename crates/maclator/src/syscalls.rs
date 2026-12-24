@@ -2556,7 +2556,7 @@ fn bsd_inner(cpu: &mut Cpu, n: u64, mut args: [u64; 8]) {
                 const MAP_FIXED: u64 = 0x10;
                 if args[3] & MAP_FIXED == 0 {
                     // (Whole guest pages: mmap_16k.)
-                    crate::protections::allocated(r.rax, args[1], guest_pages(0, args[1]).1, was_exec, &Kernel);
+                    crate::protections::allocated(r.rax, args[1], guest_pages(0, args[1]).1, false, was_exec, &Kernel);
                 } else {
                     crate::protections::mapped(r.rax, args[1], was_exec);
                 }
@@ -3848,7 +3848,7 @@ impl Arena {
         fixed[3] = (fixed[3] & !1) | 0x4000; // fixed + VM_FLAGS_OVERWRITE
         let r = hostsys::mach(10, &fixed);
         if r.rax == 0 {
-            crate::protections::allocated(at, args[2], sz, false, &Kernel);
+            crate::protections::allocated(at, args[2], sz, true, false, &Kernel);
             if crate::guestmem::write_u64(args[1], at) {
                 return true;
             }
@@ -4136,7 +4136,8 @@ mod arena_tests {
 
     /// Memory sent away in a message that deallocates it: the kernel takes the 4 KiB pages the message names, and the rest of
     /// the last 16 KiB page, for which alone it would keep all that was written, goes with later allocations; what is not sent
-    /// stays, whatever is allocated after it.
+    /// stays, whatever is allocated after it. Outside the arena, where the kernel uses an address again, the rest stays too:
+    /// what is at its place later may be another's (Record::give_back_late).
     #[test]
     fn the_rest_of_what_a_message_gives_away_goes_with_later_allocations() {
         for (how, get) in GETS {
@@ -4144,17 +4145,39 @@ mod arena_tests {
             assert!((0..8).all(|p| write_its_own(at, p) && write_its_own(kept, p)), "{how}: whole guest pages, to read and write");
             give_away(at, 0x5000);
             assert!((0..5).all(|p| !holds_its_own(at, p)), "{how}: control: what was sent is gone");
+            let goes = how == "mach_vm_allocate";
             // (Other tests' threads allocate too, so whether it goes with the first one here is not known.)
-            let looks = (1..=2000).find(|_| {
+            let looks = (1..=if goes { 20000 } else { 200 }).find(|_| {
                 let new = by_trap(10, 0x1000);
                 let mut cpu = Cpu::new();
                 bsd(&mut cpu, SYS_MUNMAP, [new, 0x1000, 0, 0, 0, 0, 0, 0]);
-                !(5..8).any(|p| holds_its_own(at, p))
+                !(5..8).all(|p| holds_its_own(at, p))
             });
-            assert!(looks.is_some(), "{how}: the rest of what was sent is left");
+            assert_eq!(looks.is_some(), goes, "{how}: whether the rest of what was sent went ({looks:?})");
             assert!((0..8).all(|p| holds_its_own(kept, p)), "{how}: what was not sent");
+            assert!(!goes || !(5..8).any(|p| holds_its_own(at, p)), "{how}: a part of the rest is left");
+            if !goes {
+                unsafe { libc::munmap((at + 0x5000) as *mut libc::c_void, 0x3000) };
+            }
             threads::give_back_stack(kept, 0x5000);
         }
+    }
+
+    /// The same with the next buffer filled before the last is sent: what was sent goes, but for the last few.
+    #[test]
+    fn the_rests_of_buffers_sent_by_turns_go_too() {
+        let mut sent = Vec::new();
+        let mut next = by_trap(10, 0x5000);
+        for _ in 0..200 {
+            let at = std::mem::replace(&mut next, by_trap(10, 0x5000));
+            assert!((0..8).all(|p| write_its_own(at, p)), "whole guest pages, to read and write");
+            give_away(at, 0x5000);
+            sent.push(at);
+        }
+        threads::give_back_stack(next, 0x5000);
+        // (Other tests' memory with a rest makes the turn longer, and their allocations move it on.)
+        let left = sent.iter().filter(|&&at| (5..8).any(|p| holds_its_own(at, p))).count();
+        assert!(left < 100, "{left} rests of 200 are left");
     }
 
     /// Send [at, at + len) to a port of this process's in a message that deallocates it, receive it and unmap what came: past
@@ -4345,7 +4368,7 @@ fn mach_trap(cpu: &mut Cpu, n: u64) {
                 let exec = n == 15 && args[5] & VM_PROT_EXECUTE != 0;
                 if n == 15 && args[4] & 1 != 0 {
                     // Anywhere: whole guest pages (vm_map_args_16k), where the guest asked for cpu.x[2] bytes.
-                    crate::protections::allocated(at, cpu.x[2], args[2], exec, &Kernel);
+                    crate::protections::allocated(at, cpu.x[2], args[2], false, exec, &Kernel);
                 } else {
                     crate::protections::mapped(at, args[2], exec);
                 }
