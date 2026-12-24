@@ -61,6 +61,17 @@ impl crate::protections::Host for Kernel {
         // mach_vm_deallocate(target, address, size)
         crate::hostsys::mach(12, &[u64::from(task()), at, len, 0, 0, 0, 0, 0]).rax == 0
     }
+
+    fn takes_messages(&self, port: u32) -> bool {
+        extern "C" {
+            fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
+        }
+        // MACH_PORT_TYPE_SEND, _RECEIVE or _SEND_ONCE: what the kernel wants of the port a message goes to. A right to a port that
+        // is no more is told as a dead name, of which it is none.
+        const RIGHTS: u32 = 7 << 16;
+        let mut kind = 0;
+        (unsafe { mach_port_type(task(), port, &mut kind) }) == 0 && kind & RIGHTS != 0
+    }
 }
 
 pub fn read(addr: u64, buf: &mut [u8]) -> bool {

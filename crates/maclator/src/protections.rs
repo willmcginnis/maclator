@@ -158,6 +158,8 @@ pub(crate) trait Host {
     fn region(&self, at: u64) -> Option<(u64, u64, u64)>;
     /// Unmap [at, at + len). Whether it was done.
     fn free(&self, at: u64, len: u64) -> bool;
+    /// Whether `port` is one a message can be sent to; not, if there is no answer.
+    fn takes_messages(&self, port: u32) -> bool;
 }
 
 /// Whether the rest [from, to) is what the host has in this region, and not other memory. All of it must be there, and it must
@@ -209,11 +211,21 @@ impl Record {
     /// A message about to be sent names the memory `all`. Of each part it gives away the kernel takes the host pages, as a free
     /// of that part would; so what would go with such a free, a rest, goes now, and what the message itself takes of a rest is no
     /// rest any more. What another part names is left there: without it the send would fail.
-    fn give_away(&mut self, all: &[Named], host: &impl Host) {
+    ///
+    /// Before the first rest is freed, and only then, the host is asked whether `port` can be sent to at all (None: the
+    /// message goes to this task, which can). If it cannot, the kernel refuses the message and leaves all of the memory at its
+    /// place: so the rests stay too, and stay recorded.
+    fn give_away(&mut self, port: Option<u32>, all: &[Named], host: &impl Host) {
+        let mut unasked = port;
         for n in all.iter().filter(|n| n.away) {
             let to = self.end_of_free(n.at, n.end, host);
-            if to > n.end && !all.iter().any(|o| o.at < to && o.end > n.end) && host.free(n.end, to - n.end) {
-                self.take(n.end, to);
+            if to > n.end && !all.iter().any(|o| o.at < to && o.end > n.end) {
+                if unasked.take().is_some_and(|port| !host.takes_messages(port)) {
+                    return;
+                }
+                if host.free(n.end, to - n.end) {
+                    self.take(n.end, to);
+                }
             }
             self.forget_rests(n.at, n.end);
         }
@@ -342,23 +354,28 @@ fn named(b: &[u8], count: u32) -> Option<Vec<Named>> {
 ///
 /// Before the send, not after it: the call may wait for an answer for hours; and what the kernel did with each part need not be
 /// read off its answer. A send that fails leaves the memory that was asked for, at its place or at the new one the kernel says.
-/// Where it is left at its place (the kernel refused the message before it took anything: a port that is no more), its rest is
-/// gone all the same, where a Mac's kernel leaves whole 16 KiB pages. That is right for a program that frees by the length it
-/// asked for, or by the page size it is told. One that rounds to 16 KiB by itself, and frees so after such a send, frees what
-/// is at the rest's place by then: nothing, or memory of others.
+/// The failure a program without an error in it meets, a port that is no more, is asked about before a rest is freed (one call
+/// to the kernel, which only a message that gives a rest away costs): the memory then stays whole, as on a Mac.
+///
+/// Left are the sends that fail otherwise: the port is gone between the question and the send; the kernel refuses the message for
+/// another reason before it takes the memory, or at one descriptor (the memory of it and of those after it stays); or it gives
+/// the memory back at a new place, by 4 KiB pages, after a wait for room that timed out or was interrupted. The rest is gone
+/// then, where a Mac's kernel leaves whole 16 KiB pages. That is right for a program that frees by the length it asked for, or by
+/// the page size it is told. One that rounds to 16 KiB by itself, and frees so after such a send, frees what is past its memory
+/// by then: nothing, or memory of others.
 ///
 /// Nothing in the message is changed, and one that `read` cannot read, or that the kernel refuses for its form, is passed on as
 /// it is. All that can be told of a mach_msg2 without descriptors is in its registers, so it costs no more than a look at them.
 #[inline]
 pub(crate) fn before_send(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool, host: &impl Host) {
-    if let Some(all) = given_away(n, args, read) {
-        RECORD.lock().unwrap().give_away(&all, host);
+    if let Some((to, all)) = given_away(n, args, read) {
+        RECORD.lock().unwrap().give_away(Some(to), &all, host);
     }
 }
 
-/// The memory the message named by a trap's arguments names, if it is sent and gives some away.
+/// The memory the message named by a trap's arguments names, if it is sent and gives some away; and the port it goes to.
 #[inline]
-fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Vec<Named>> {
+fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(u32, Vec<Named>)> {
     const MACH_SEND_MSG: u64 = 1;
     let sends = match n {
         // MACH_MSGH_BITS_COMPLEX; how many descriptors.
@@ -367,25 +384,26 @@ fn given_away(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) ->
         _ => false,
     };
     if sends && args[1] & MACH_SEND_MSG != 0 {
-        named_in_memory(n, args, read).filter(|all| all.iter().any(|m| m.away))
+        named_in_memory(n, args, read).filter(|(_, all)| all.iter().any(|m| m.away))
     } else {
         None
     }
 }
 
 #[inline(never)]
-fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Vec<Named>> {
+fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(u32, Vec<Named>)> {
     const MACH64_MSG_VECTOR: u64 = 1 << 32;
     // (The kernel takes none longer.)
     const LONGEST: usize = (64 << 20) / 4 * 3;
-    let (mut at, mut size, mut count) = (args[0], (args[2] >> 32) as u32, args[5] as u32);
+    // (The port is msgh_remote_port, in the low half of x3 or at 8 in the header.)
+    let (mut at, mut size, mut count, mut to) = (args[0], (args[2] >> 32) as u32, args[5] as u32, args[3] as u32);
     if n != 47 {
         // mach_msg_trap and mach_msg_overwrite_trap (msg, option, send_size, ...): the header is in memory alone.
         let mut head = [0u8; BASE];
         if !read(at, &mut head) || u32_at(&head, 0)? & 0x8000_0000 == 0 {
             return None;
         }
-        (size, count) = (args[2] as u32, u32_at(&head, 24)?);
+        (size, count, to) = (args[2] as u32, u32_at(&head, 24)?, u32_at(&head, 8)?);
     } else if args[1] & MACH64_MSG_VECTOR != 0 {
         // The message is the first of one or two (address@0, size to send@16); the other is data alone.
         let mut first = [0u8; 24];
@@ -405,7 +423,7 @@ fn named_in_memory(n: u64, args: &[u64; 8], read: impl Fn(u64, &mut [u8]) -> boo
         many.resize(len, 0);
         &mut many[..]
     };
-    read(at, b).then(|| named(b, count)).flatten()
+    read(at, b).then(|| named(b, count)).flatten().map(|all| (to, all))
 }
 
 /// The guest gave up a right it had to the port `name`: a memory entry whose name is no more is forgotten, as the name may
@@ -685,7 +703,7 @@ impl Request {
     pub(crate) fn before_it_is_sent(&self, host: &impl Host) {
         if let Asks::Unmap { at, len } = self.asks {
             let (at, end) = span(at, len);
-            RECORD.lock().unwrap().give_away(&[Named { at, end, away: true }], host);
+            RECORD.lock().unwrap().give_away(None, &[Named { at, end, away: true }], host);
         }
     }
 
@@ -807,13 +825,15 @@ mod tests {
     }
 
     /// The host's memory as it is told here: its regions (start, end, offset into the object), what was asked about and what was
-    /// freed.
+    /// freed; and the ports asked about, which are `dead` or not.
     #[derive(Default)]
     struct Memory {
         regions: std::cell::RefCell<Vec<(u64, u64, u64)>>,
         asked: std::cell::Cell<usize>,
         freed: std::cell::RefCell<Vec<(u64, u64)>>,
         refuses: bool,
+        ports: std::cell::RefCell<Vec<u32>>,
+        dead: bool,
     }
 
     impl Host for Memory {
@@ -826,6 +846,11 @@ mod tests {
             self.freed.borrow_mut().push((at, len));
             self.regions.borrow_mut().retain(|r| self.refuses || (r.0, r.1) != (at, at + len));
             !self.refuses
+        }
+
+        fn takes_messages(&self, port: u32) -> bool {
+            self.ports.borrow_mut().push(port);
+            !self.dead
         }
     }
 
@@ -902,8 +927,8 @@ mod tests {
             let from = [(MESSAGE, m), (VECTOR, vector)].into_iter().find(|(a, all)| at == *a && b.len() <= all.len());
             from.map(|(_, all)| b.copy_from_slice(&all[..b.len()])).is_some()
         };
-        if let Some(all) = given_away(n, args, read) {
-            r.give_away(&all, host);
+        if let Some((to, all)) = given_away(n, args, read) {
+            r.give_away(Some(to), &all, host);
         }
         reads.get()
     }
@@ -1004,6 +1029,40 @@ mod tests {
         }
     }
 
+    /// A port that is no more is asked about before the first rest is freed, and then nothing is: the memory stays, with its rests,
+    /// and they stay recorded. It is asked once, whatever the message gives away, of the port the kernel sends to; and not at all
+    /// where no rest would go.
+    #[test]
+    fn a_message_to_a_port_that_is_no_more_frees_nothing() {
+        let two = [(0x1d000, 0x3000), (0x11000, 0x3000)];
+        type Case = (&'static str, Vec<Descriptor>, usize);
+        let cases: Vec<Case> = vec![
+            ("two rests", vec![away(0x18000, 0x5000), away(0x10000, 0x1000)], 1),
+            ("a front, and then two rests", vec![away(0x14000, 0x1000), away(0x18000, 0x5000), away(0x10000, 0x1000)], 1),
+            ("a front", vec![away(0x18000, 0x4000)], 0),
+            ("lent", vec![ool(1, 0x18000, 0x5000, false)], 0),
+            ("no allocation of ours", vec![away(0x4_0000, 0x5000)], 0),
+            ("whole guest pages", vec![away(0x18000, 0x8000)], 0),
+        ];
+        for ((what, d, asks), dead) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+            let mut m = message(d);
+            for (form, n, mut args, vector) in forms(&m.clone()) {
+                // mach_msg2's port is in the registers (with the reply's above it), the older traps' in the header.
+                set_u32(&mut m, 8, if n == 47 { 0x999 } else { 0x707 });
+                args[3] = if n == 47 { 0x123 << 32 | 0x707 } else { 0x999 };
+                let (mut r, host) = four();
+                let host = Memory { dead, ..host };
+                let before = listed(&r);
+                send(&mut r, &m, (n, &args, &vector), &host);
+                assert_eq!(*host.ports.borrow(), vec![0x707; *asks], "{what}, {form}, dead {dead}: the ports asked about");
+                assert_eq!(*host.freed.borrow(), if *asks == 1 && !dead { &two[..] } else { &[] }, "{what}, {form}, dead {dead}");
+                if dead && *asks == 1 {
+                    assert_eq!((r.rests.len(), listed(&r)), (4, before), "{what}, {form}: what is recorded");
+                }
+            }
+        }
+    }
+
     /// A message that gives nothing away asks nothing; one without descriptors is not even read, nor is a receive.
     #[test]
     fn a_message_without_memory_costs_a_look_at_its_registers() {
@@ -1100,6 +1159,7 @@ mod tests {
             assert_eq!(host.freed.borrow().len(), 0, "a protect, {len:#x}");
             request(4801, &bytes(48, &[(20, 4801)], &[(32, AT), (40, len)]), ME).unwrap().before_it_is_sent(&host);
             assert_eq!(*host.freed.borrow(), freed, "{len:#x}");
+            assert_eq!(host.ports.borrow().len(), 0, "{len:#x}: this task is there to be sent to");
         }
     }
 
@@ -1116,7 +1176,7 @@ mod tests {
                 allocate(&mut r, 0x10000, 0x1000);
                 let m = Memory { refuses, ..memory(&[what]) };
                 assert_eq!(r.end_of_free(0x10000, FROM, &m), end, "with the page before it: {what:x?}");
-                r.give_away(&[Named { at: 0x10000, end: FROM, away: true }], &m);
+                r.give_away(None, &[Named { at: 0x10000, end: FROM, away: true }], &m);
                 assert_eq!(m.freed.borrow().len(), usize::from(end != FROM), "by a message: {what:x?}");
                 assert_eq!(r.rests.len(), usize::from(end == FROM || refuses), "{what:x?}, refused {refuses}");
             }

@@ -4372,15 +4372,39 @@ mod arena_tests {
             let (answer, _) = send(by, port, &[memory(1, now, 0x5000, true)], None);
             assert_eq!(answer, 0x1000_0003, "{what}: MACH_SEND_INVALID_DEST");
             assert!(holds(now, 0..5, at), "{what}: what was asked for is still there");
-            // The same of memory with a rest.
-            let other = written(get, 0x5000);
-            assert_eq!(send(by, port, &[memory(1, other, 0x5000, true)], None).0, 0x1000_0003, "{what}: again, with a rest");
-            assert!(holds(other, 0..5, other), "{what}: what was asked for is still there, with a rest");
-            threads::give_back_stack(other, 0x5000);
-            assert!(gone(other, 0..8), "{what}: some of what had a rest is left");
             threads::give_back_stack(now, 0x5000);
             assert!(gone(at, 0..8) && (0..8).all(|p| !holds(now, p..p + 1, at)), "{what}: some of it is left");
         }
+    }
+
+    /// A message to a port that is no more leaves the memory it would have given away whole, all 16 KiB pages of it, as a Mac's
+    /// kernel does; a free by the length asked for then takes all of it, and nothing beside it. The control: sent to a port that is
+    /// there, it goes with its rest.
+    #[test]
+    fn a_send_to_a_port_that_is_no_more_leaves_whole_guest_pages() {
+        extern "C" {
+            fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+        }
+        let (there, dead) = (new_port(), new_port());
+        // The receive right goes, and with it the port: the right to send is a dead name.
+        assert_eq!(unsafe { mach_port_mod_refs(crate::guestmem::task(), dead, 1, -1) }, 0);
+        for ((how, get), by) in GETS.into_iter().flat_map(|get| ways().into_iter().map(move |by| (get, by))) {
+            let what = format!("{how}, {by:?}");
+            let [before, at, sent, after] = std::array::from_fn(|_| written(get, 0x5000));
+            assert_eq!(send(by, dead, &[memory(1, at, 0x5000, true)], None).0, 0x1000_0003, "{what}: MACH_SEND_INVALID_DEST");
+            assert!(holds(at, 0..8, at), "{what}: a part of its guest pages is gone");
+            assert_eq!(send(by, there, &[memory(1, sent, 0x5000, true)], None).0, 0, "{what}: control: the send");
+            assert!(gone(sent, 0..8), "{what}: control: some of what was sent is left");
+            unmapped(address(&receive(there)[7..]), 0x5000);
+            assert!(holds(at, 0..8, at), "{what}: the other message took of it");
+            threads::give_back_stack(at, 0x5000);
+            assert!(gone(at, 0..8), "{what}: some of it is left after its free");
+            for other in [before, after] {
+                assert!(holds(other, 0..8, other), "{what}: its neighbours");
+                threads::give_back_stack(other, 0x5000);
+            }
+        }
+        port_gone(there);
     }
 
     /// A message that cannot be read is the kernel's to refuse, and no fault of the engine's; where only a policy refuses the
