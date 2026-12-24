@@ -342,6 +342,10 @@ fn named(b: &[u8], count: u32) -> Option<Vec<Named>> {
 ///
 /// Before the send, not after it: the call may wait for an answer for hours; and what the kernel did with each part need not be
 /// read off its answer. A send that fails leaves the memory that was asked for, at its place or at the new one the kernel says.
+/// Where it is left at its place (the kernel refused the message before it took anything: a port that is no more), its rest is
+/// gone all the same, where a Mac's kernel leaves whole 16 KiB pages. That is right for a program that frees by the length it
+/// asked for, or by the page size it is told. One that rounds to 16 KiB by itself, and frees so after such a send, frees what
+/// is at the rest's place by then: nothing, or memory of others.
 ///
 /// Nothing in the message is changed, and one that `read` cannot read, or that the kernel refuses for its form, is passed on as
 /// it is. All that can be told of a mach_msg2 without descriptors is in its registers, so it costs no more than a look at them.
@@ -930,6 +934,8 @@ mod tests {
             ("after a guarded port", vec![guarded(), port(), away(0x18000, 0x5000)], &[(0x1d000, 0x3000)]),
             ("before a port", vec![away(0x18000, 0x5000), port()], &[(0x1d000, 0x3000)]),
             ("two", vec![away(0x18000, 0x5000), away(0x10000, 0x1000)], &[(0x1d000, 0x3000), (0x11000, 0x3000)]),
+            ("two that touch", vec![away(0x18000, 0x5000), away(0x20000, 0x2000)], &[(0x1d000, 0x3000), (0x22000, 0x2000)]),
+            ("any but 0 is away", vec![vec![0x18000, 0, 1 << 24 | 0x102, 0x5000]], &[(0x1d000, 0x3000)]),
             ("one of two", vec![ool(1, 0x18000, 0x5000, false), away(0x20000, 0x2000)], &[(0x22000, 0x2000)]),
             ("in parts, the last first", vec![away(0x1b000, 0x2000), away(0x18000, 0x3000)], &[(0x1d000, 0x3000)]),
             ("its end alone", vec![away(0x1c000, 0x1000)], &[(0x1d000, 0x3000)]),
@@ -951,6 +957,14 @@ mod tests {
                 let told = |l: &[(u64, u64, Kept)]| l.iter().map(|p| p.1 - p.0).sum::<u64>();
                 assert_eq!(told(&listed(&r)), told(&before) - gone, "{what}, {form}: what is recorded of the rest");
             }
+        }
+        // The size is what the call says, not what the header does.
+        let mut m = message(&[away(0x18000, 0x5000)]);
+        set_u32(&mut m, 4, 0);
+        for (form, n, args, vector) in forms(&m) {
+            let (mut r, host) = four();
+            send(&mut r, &m, (n, &args, &vector), &host);
+            assert_eq!(*host.freed.borrow(), [(0x1d000, 0x3000)], "no size in the header, {form}");
         }
         // More of them than fit the usual room.
         let mut many: Vec<Descriptor> = (0..100).map(|_| port()).collect();
@@ -977,6 +991,8 @@ mod tests {
             ("the rest, lent, after it", vec![away(0x18000, 0x5000), ool(1, 0x1d000, 0x3000, false)], &[], 4),
             ("all of it, lent, before it", vec![ool(1, 0x18000, 0x8000, false), away(0x18000, 0x5000)], &[], 4),
             ("two allocations at once", vec![away(0x14000, 0x9000)], &[(0x1d000, 0x3000)], 2),
+            // (0x5000 bytes of them, were they counted in 32 bits.)
+            ("4 GiB of ports and more", vec![vec![0x18000, 0, 2 << 24 | 0x1_0101, 0x4000_1400]], &[], 2),
         ];
         for (what, d, freed, left) in cases {
             let m = message(&d);
@@ -1016,6 +1032,11 @@ mod tests {
             let (mut r, host) = four();
             let read = send(&mut r, &m, (47, &forms(&m)[0].2, &[]), &host);
             assert_eq!((read, host.asked.get(), r.rests.len()), (1, 0, 4), "{d:x?}");
+            let read = |_, b: &mut [u8]| {
+                b.copy_from_slice(&m[..b.len()]);
+                true
+            };
+            assert_eq!(given_away(47, &forms(&m)[0].2, read).is_some(), d[0][0] == 0x4_0000, "whether the record is asked for: {d:x?}");
         }
         // mach_msg's bits are in memory alone.
         let mut plain = m.clone();
@@ -1044,6 +1065,7 @@ mod tests {
         for (what, m, args) in [
             ("a type the kernel does not know", word(BASE + 8, 5 << 24 | 1), one),
             ("a second of no type", message(&[away(0x18000, 0x5000), vec![0, 0, 255 << 24, 0]]), { let mut a = one; a[2] += 16 << 32; a[5] += 1; a }),
+            ("a second cut off by the end", message(&[away(0x18000, 0x5000), guarded()]), { let mut a = one; a[2] = 0x8000_0013 | (BASE as u64 + 28) << 32; a[5] += 1; a }),
             ("nothing there", good.clone(), arg(0, 0x1000)),
             ("shorter than its body", good.clone(), of_size(24)),
             ("shorter than its descriptor", good.clone(), of_size(BASE as u64 + 12)),

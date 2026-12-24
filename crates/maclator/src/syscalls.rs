@@ -4300,11 +4300,12 @@ mod arena_tests {
             assert_eq!(send(by, port, &[memory(1, at, 0x1000, true)], None).0, 0, "{by:?}, its front: the send");
             assert!(gone(at, 0..1) && holds(at, 1..8, at), "{by:?}, its front: the other pages are not whole");
             unmapped(address(&receive(port)[7..]), 0x1000);
-            let at = at + 0x1000;
+            // (Each page holds what it was given: this one, the second of the allocation, `first`.)
+            let (at, first) = (at + 0x1000, at + 1);
             assert_eq!(send(by, port, &[memory(1, at + 0x3000, 0x2000, true), memory(1, at, 0x3000, true)], None).0, 0, "{by:?}, two parts: the send");
-            assert!((0..7).all(|p| !holds(at, p..p + 1, at)), "{by:?}, two parts: some of it is left");
+            assert!((0..7).all(|p| !holds(at, p..p + 1, first)), "{by:?}, two parts: some of it is left");
             let m = receive(port);
-            assert!(holds(address(&m[11..]), 0..3, at), "{by:?}, two parts: they came");
+            assert!(holds(address(&m[7..]), 0..2, first + 3) && holds(address(&m[11..]), 0..3, first), "{by:?}, two parts: they came");
             unmapped(address(&m[7..]), 0x2000);
             unmapped(address(&m[11..]), 0x3000);
 
@@ -4332,11 +4333,13 @@ mod arena_tests {
             let (port, silent, at) = (new_port(), new_port(), written(GETS[0].1, 0x5000));
             let (went, answer) = std::thread::scope(|s| {
                 let call = s.spawn(move || send(by, port, &[memory(1, at, 0x5000, true)], Some((silent, 1000))).0);
-                let mut went = false;
-                while !went && !call.is_finished() {
-                    went = gone(at, 0..8) && !call.is_finished();
+                let mut went = None;
+                while went.is_none() && !call.is_finished() {
+                    went = gone(at, 0..8).then(std::time::Instant::now);
                 }
-                (went, call.join().unwrap())
+                // (Gone only as the call comes back, it could still be seen gone a moment before.)
+                let answer = call.join().unwrap();
+                (went.is_some_and(|t| t.elapsed().as_millis() > 300), answer)
             });
             assert_eq!(answer, 0x1000_4003, "{by:?}: control: MACH_RCV_TIMED_OUT, so it was sent and waited");
             assert!(went, "{by:?}: some of it was there until the call came back");
@@ -4369,6 +4372,12 @@ mod arena_tests {
             let (answer, _) = send(by, port, &[memory(1, now, 0x5000, true)], None);
             assert_eq!(answer, 0x1000_0003, "{what}: MACH_SEND_INVALID_DEST");
             assert!(holds(now, 0..5, at), "{what}: what was asked for is still there");
+            // The same of memory with a rest.
+            let other = written(get, 0x5000);
+            assert_eq!(send(by, port, &[memory(1, other, 0x5000, true)], None).0, 0x1000_0003, "{what}: again, with a rest");
+            assert!(holds(other, 0..5, other), "{what}: what was asked for is still there, with a rest");
+            threads::give_back_stack(other, 0x5000);
+            assert!(gone(other, 0..8), "{what}: some of what had a rest is left");
             threads::give_back_stack(now, 0x5000);
             assert!(gone(at, 0..8) && (0..8).all(|p| !holds(now, p..p + 1, at)), "{what}: some of it is left");
         }
@@ -4425,7 +4434,6 @@ mod arena_tests {
                 came.push((address(&receive(port)[7..]), len(i)));
             }
         }
-        assert!(pieces.iter().all(|&at| region(at).0 > at), "control: each is a hole now");
         for i in 0..500 {
             let p = unsafe { libc::mmap(std::ptr::null_mut(), len(i) as usize, 3, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
             assert_ne!(p, libc::MAP_FAILED);
@@ -4434,6 +4442,7 @@ mod arena_tests {
         let within = came.iter().filter(|c| inside(c.0)).count();
         came.iter().for_each(|&(at, len)| unmapped(at, len));
         assert_eq!((came.len(), within), (1000, 0), "so many were placed, and so many of them in the arena");
+        assert!(pieces.iter().all(|&at| region(at).0 > at), "control: each was a hole");
         port_gone(port);
     }
 
