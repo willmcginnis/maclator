@@ -1279,7 +1279,8 @@ fn two_misc_fp(cpu: &mut Cpu, insn: u32, scalar: bool, q: bool, u: bool, size: u
                 let off = if q { 4 } else { 0 };
                 for i in 0..4 {
                     let h = get(a, 16, i + off) as u16;
-                    put(&mut r, 32, i, sf::f16_to_f32(h).to_bits() as u64);
+                    let f = sf::f16_to_f32(h);
+                    put(&mut r, 32, i, if f.is_nan() { sf::Fp::quiet(f) } else { f }.to_bits() as u64);
                 }
             } else {
                 let off = if q { 2 } else { 0 };
@@ -2428,6 +2429,15 @@ fn crypto_sha2(cpu: &mut Cpu, insn: u32) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fcvtl_makes_a_signalling_nan_quiet() {
+        let mut cpu = Cpu::new();
+        cpu.v[1] = [0x7e01_fd01_7c01_3c00, 0xfc01_7c00_7dff_8001];
+        simd_fp(&mut cpu, 0x0e21_7820).unwrap(); // FCVTL V0.4S, V1.4H
+        assert_eq!(cpu.v[0], [0x7fc0_2000_3f80_0000, 0x7fc0_2000_ffe0_2000]);
+        simd_fp(&mut cpu, 0x4e21_7820).unwrap(); // FCVTL2 V0.4S, V1.8H
+        assert_eq!(cpu.v[0], [0x7fff_e000_b380_0000, 0xffc0_2000_7f80_0000]);
+    }
     #[test]
     fn luti2_and_luti4_are_refused_and_tbl_is_not() {
         refused(&[0x4e82_1020, 0x4ec2_0020, 0x4e42_2020, 0x4e42_1020]); // LUTI2 .16B, .8H; LUTI4 .16B, .8H
