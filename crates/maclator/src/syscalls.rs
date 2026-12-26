@@ -3104,7 +3104,7 @@ fn guest_copyout(p: u64, data: &[u8], write: impl Fn(u64, &[u8]) -> bool) -> boo
 /// and 0 written to `oldlenp`. Else the bytes are copied out (EFAULT, with `oldlenp`
 /// untouched, when they cannot all be), then their length is written to `oldlenp` (EFAULT when it
 /// cannot be). Measured on macOS 27.0.1, arm64, natively and the same for a host sysctl (kern.ostype):
-/// an unreadable or unwritable `oldlenp` never returns (3 s at 99% CPU, 78% of it system time, so
+/// an unreadable or unwritable `oldlenp` did not return in 3 s, nor in another test in 10 s (99% CPU, 78% of it system time, so
 /// the call is presumably restarted), and EFAULT, what sysctl(3) documents, is answered instead
 /// of a hang; `oldp` with a NULL `oldlenp` answers ENOMEM and writes nothing; a short buffer
 /// (oldlen 0, 2 or 3) answers ENOMEM, writes no prefix, and sets oldlen to 0 (probe rows 6 to 8).
@@ -3160,7 +3160,7 @@ const BAD_OLDLENP: u64 = libc::EFAULT as u64 | 1 << 32;
 /// call did not come back in our tests on macOS 27.0.1 (sysctl_copyout), so a program that natively hangs goes on here, and that is said.
 fn bad_oldlenp_warning(what: &str, oldlenp: u64, r: Result<(), u64>) -> Option<String> {
     (r == Err(BAD_OLDLENP))
-        .then(|| format!("[maclator] warning: sysctl {what}: its length pointer {oldlenp:#x} cannot be read or written; answered EFAULT, where macOS never returns from this call"))
+        .then(|| format!("[maclator] warning: sysctl {what}: its length pointer {oldlenp:#x} cannot be read or written; answered EFAULT, where macOS did not return from this call in our tests, which waited up to 10 seconds"))
 }
 
 /// Finish a sysctl answered here: `what` names it, `oldlenp` is its length word.
@@ -3203,7 +3203,7 @@ enum SysctlAnswer {
 /// macOS 27.0.1, arm64: a name that does not exist answers ENOENT before anything else; a write (newp not NULL
 /// and newlen not 0; newp NULL or newlen 0 is a read) to a read-only name, which every overridden
 /// name is, answers EPERM before oldlenp is read, with oldp and oldlen untouched, whatever oldp,
-/// oldlenp and newp point at (an unmapped oldlenp too, where a read never returns); a Fails name
+/// oldlenp and newp point at (an unmapped oldlenp too, where a read hangs); a Fails name
 /// answers its errno with nothing touched. Anything else is sysctl_copyout. K v1 to v3 ignored
 /// newp and newlen and answered a write as a read.
 fn sysctl_reply(a: SysctlAnswer, oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> Result<(), u64> {
@@ -5902,7 +5902,7 @@ mod tests {
         for (n, name, nl, need) in calls {
             // positive control: an ordinary buffer gets the override's answer, not the host's (under
             // Rosetta the host says x86_64 and 1). It comes first: a call that missed the override
-            // would take the bad pointers below to the host kernel, which natively never returns.
+            // would take the bad pointers below to the host kernel, which natively hangs.
             set_len(64);
             assert!(call(n, [name, nl, buf, lenp, 0, 0, 0, 0]).is_ok(), "#{n} control");
             let got = unsafe { std::slice::from_raw_parts(buf as *const u8, 8) };
@@ -5945,7 +5945,7 @@ mod tests {
             assert!(call(n, [name, nl, buf, lenp, 0, 0, 0, 0]).is_ok());
             assert!(!untouched() && len() == need, "#{n} control: written");
             // a short oldlen on a read-only page: the 0 cannot be written, EFAULT (natively such a
-            // oldlenp never returns, rows N2, M2, I2)
+            // oldlenp hangs, rows N2, M2, I2)
             assert_eq!(call(n, [name, nl, buf, ro + 8, 0, 0, 0, 0]), efault, "#{n} short, read-only oldlenp");
             assert_eq!(unsafe { *((ro + 8) as *const u64) }, 2);
         }
