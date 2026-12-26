@@ -40,5 +40,4 @@ hosts and faulted outright on hosts with sparse mappings around the test page.) 
 per 200k blocks. All three new classes also pass on the test Mac's real Haswell.
 Prints `ok= mismatch= skipped= native=`. **Always check `native=`**: an instruction that falls
 back to the interpreter trivially matches it (that hid four bugs for a while). Masks must leave
-the U bit (29) and Q bit (30) free when testing both variants. Known accepted mismatch: the sNaN
-case above.
+the U bit (29) and Q bit (30) free when testing both variants.

@@ -913,6 +913,12 @@ fn direct_target(pc: u64, w: u32) -> Option<u64> {
     } else { None }
 }
 
+/// FADD, FSUB, FMUL and FDIV on vectors of singles or doubles: native code, and a call of the reference for a NaN.
+fn vector_arithmetic(w: u32) -> bool {
+    w & 0x9f20_0400 == 0x0e20_0400 && (bit(w, 30) != 0 || bit(w, 22) == 0)
+        && matches!((bit(w, 29), bit(w, 23), bits(w, 15, 11)), (0, 0 | 1, 0b11010) | (1, 0, 0b11011 | 0b11111))
+}
+
 /// Plan only an entire direct self-loop with native instructions (apart from
 /// scalar FP mode/NaN guards). Never carry a mapping across another entry.
 fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>)
@@ -928,8 +934,8 @@ fn loop_plan(u: &Unit, pc: u64, words: &[u32], read: &dyn Fn(u64) -> Option<u32>
     emit_block(&mut probe, pc, read);
     let guards = words.iter().filter(|&&w| {
         (w & 0xff00_0000 == 0x1f00_0000 && bits(w,23,22) <= 1 && native_fma())
-            || (w & 0xff20_0c00 == 0x1e20_0800 && bits(w,23,22) <= 1
-                && matches!(bits(w,15,12), 0 | 2 | 3))
+            || (w & 0xff20_0c00 == 0x1e20_0800 && bits(w,23,22) <= 1 && bits(w,15,12) <= 3)
+            || vector_arithmetic(w)
     }).count() as u64;
     if probe.insns_fallback != guards { return None; }
 
@@ -3247,6 +3253,8 @@ impl<'a> E<'a> {
             }
             let saved_rc = self.u.rc;
             let saved_frozen = self.u.rc_frozen;
+            // A NaN result goes to the reference, which picks the operand ARM picks (a signalling NaN before a quiet
+            // one; x86 takes the first) and gives ARM's default NaN where x86's has its sign set.
             let mut slow = self.new_label();
             let mut done = self.new_label();
             if opcode != 1 {
@@ -3271,15 +3279,14 @@ impl<'a> E<'a> {
                     _ => a!(self, subss(xmm0, dword_ptr(r15 + voff(rm)))),
                 }
             }
-            self.fix_default_nan(double);
+            if double { a!(self, ucomisd(xmm0, xmm0)) } else { a!(self, ucomiss(xmm0, xmm0)) }
+            a!(self, jp(slow));
             a!(self, movdqu(xmmword_ptr(r15 + voff(rd)), xmm0));
-            if opcode != 1 {
-                a!(self, jmp(done));
-                self.u.a.set_label(&mut slow).unwrap();
-                self.fallback(insn);
-                self.u.a.set_label(&mut done).unwrap();
-                a!(self, nop());
-            }
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
             self.u.rc = saved_rc;
             self.u.rc_frozen = saved_frozen;
             return true;
@@ -3706,26 +3713,35 @@ impl<'a> E<'a> {
                 (7, false) => { a!(self, cmpps(xmm1, xmm0, 1)); a!(self, movdqa(xmm0, xmm1)); }
                 (_, _) => { a!(self, cmppd(xmm1, xmm0, 1)); a!(self, movdqa(xmm0, xmm1)); }
             }
-            if op <= 4 {
-                // x86's "real indefinite" NaN has the sign bit set; ARM's default NaN does not.
-                if double {
-                    self.vconst(xmm2, 0xFFF8_0000_0000_0000);
-                    a!(self, movdqa(xmm3, xmm0));
-                    a!(self, pcmpeqq(xmm3, xmm2));
-                    self.vconst(xmm4, 0x7FF8_0000_0000_0000);
-                } else {
-                    self.vconst(xmm2, 0xFFC0_0000_FFC0_0000);
-                    a!(self, movdqa(xmm3, xmm0));
-                    a!(self, pcmpeqd(xmm3, xmm2));
-                    self.vconst(xmm4, 0x7FC0_0000_7FC0_0000);
-                }
-                a!(self, movdqa(xmm5, xmm3));
-                a!(self, pandn(xmm5, xmm0));
-                a!(self, pand(xmm3, xmm4));
-                a!(self, por(xmm5, xmm3));
-                a!(self, movdqa(xmm0, xmm5));
+            if op > 4 {
+                self.vfin(rd, q);
+                return true;
             }
+            // A NaN in any lane goes to the reference, as in the scalar forms. The upper lanes of a 64-bit operation
+            // are not looked at: they hold 0/0 after a division.
+            let saved_rc = self.u.rc;
+            let saved_frozen = self.u.rc_frozen;
+            let mut slow = self.new_label();
+            let mut done = self.new_label();
+            a!(self, movdqa(xmm1, xmm0));
+            if double {
+                a!(self, cmppd(xmm1, xmm0, 3));
+                a!(self, movmskpd(eax, xmm1));
+            } else {
+                a!(self, cmpps(xmm1, xmm0, 3));
+                a!(self, movmskps(eax, xmm1));
+            }
+            a!(self, test(eax, if q { 15 } else { 3 }));
+            a!(self, jne(slow));
             self.vfin(rd, q);
+            a!(self, jmp(done));
+            self.u.a.set_label(&mut slow).unwrap();
+            self.fallback(insn);
+            self.u.a.set_label(&mut done).unwrap();
+            a!(self, nop());
+            // Both ways only change vector state (see FMADD).
+            self.u.rc = saved_rc;
+            self.u.rc_frozen = saved_frozen;
             return true;
         }
         }
