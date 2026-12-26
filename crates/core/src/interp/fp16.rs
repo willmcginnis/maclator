@@ -104,6 +104,11 @@ fn two_misc(cpu: &mut Cpu, insn: u32, scalar: bool, u: bool, a: bool) -> Option<
         (false, true, 0x0f) => Box::new(|x| x & 0x7FFF),
         (true, true, 0x0f) => Box::new(|x| (x & 0xFFFF) ^ 0x8000),
         (false, true, 0x1d) => Box::new(|x| hh(sf::frecpe(h(x)))),
+        (false, true, 0x1f) if scalar => Box::new(|x| match x {
+            _ if x & 0x7c00 == 0x7c00 && x & 0x3ff != 0 => x | 0x200,
+            _ if x & 0x7c00 == 0 => x & 0x8000 | 0x7800,
+            _ => (x ^ 0x7c00) & 0xfc00,
+        }), // FRECPX
         (true, true, 0x1d) => Box::new(|x| hh(sf::frsqrte(h(x)))),
         (true, true, 0x1f) => Box::new(|x| hh(sf::fsqrt(h(x)))),
         _ => return None,

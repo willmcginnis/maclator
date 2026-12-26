@@ -585,6 +585,28 @@ pub fn frecpe<T: Fp>(x: T) -> T {
     T::from_bits64(out)
 }
 
+/// FRECPX for f32/f64: the sign, the exponent's bits turned round (the largest finite exponent for a zero or subnormal), no
+/// fraction.
+pub fn frecpx<T: Fp>(x: T) -> T {
+    if x.is_nan() {
+        return if x.is_snan() { x.quiet() } else { x };
+    }
+    let fmt = Format::of::<T>();
+    let raw = x.to_bits64();
+    let exp = if fmt.exponent(raw) == 0 { fmt.exp_mask - 1 } else { !fmt.exponent(raw) & fmt.exp_mask };
+    T::from_bits64(fmt.signed(exp << fmt.frac, fmt.sign(raw)))
+}
+
+/// URECPE: an estimate of 1/x, for x from 1/2 on; anything smaller gives the largest answer.
+pub fn urecpe(x: u32) -> u32 {
+    if x >> 31 == 0 { u32::MAX } else { (recip_estimate((x >> 23) as u64) as u32) << 23 }
+}
+
+/// URSQRTE: an estimate of 1/sqrt(x), for x from 1/4 on; anything smaller gives the largest answer.
+pub fn ursqrte(x: u32) -> u32 {
+    if x >> 30 == 0 { u32::MAX } else { (rsqrt_est_arm((x >> 23) as u64) as u32) << 23 }
+}
+
 /// FRSQRTE for f32/f64.
 pub fn frsqrte<T: Fp>(x: T) -> T {
     let bits = T::BITS;

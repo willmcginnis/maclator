@@ -223,3 +223,44 @@ const SQRDMLAH_AND_SQRDMLSH: [Case; 28] = [
     (0x7f62_f820, 0x8000_5492_7fff_8000_0000_ffff_0000_8000, 0x7fff_7fff_7fff_7fff_ffff_7fff_8000, 0x7fff_7fff_8000_8e4a_ffff_8000_ffff_7fff, 0xffff, false),
     (0x7f82_f020, 0x7fff_ffff_0000_0000_7fff_ffff_dd1d_4d13, 0x6d4b_5d2c_8000_0000_ffff_ffff_ffff_ffff, 0xffff_ffff_02bd_4e3d_0000_0000_8000_0000, 0xdd1d_4d12, false),
 ];
+
+/// URECPE, URSQRTE, FRECPX.
+#[test]
+fn urecpe_ursqrte_and_frecpx() {
+    check(&URECPE_URSQRTE_AND_FRECPX);
+}
+const URECPE_URSQRTE_AND_FRECPX: [Case; 33] = [
+    (0x0ea1_c820, 0xb78a_b33b_53fc_485b_7fff_ffff_ffff_ffff, 0xffff_ffff_7fff_ffff_0000_0000_8f1b_7bd5, 0x7fff_ffff_ffff_ffff_8000_0000, 0xffff_ffff_e480_0000, false),
+    (0x0ea1_c820, 0x7fff_ffff_7fff_ffff_2582_23cd, 0x8000_0000_0000_0000_ffff_ffff_ffff_ffff, 0xffff_ffff_7fff_ffff_8000_0000_ffff_ffff, 0x8000_0000_8000_0000, false),
+    (0x0ea1_c820, 0x7fff_ffff_0000_0000_50c4_8496_8000_0000, 0x7fff_ffff_8000_0000_8000_0000_8000_0000, 0xb716_92d8_0000_0000_0000_0000_8000_0000, 0xff80_0000_ff80_0000, false),
+    (0x4ea1_c820, 0x8000_0000_7fff_ffff_0000_0000_ffff_ffff, 0xffff_ffff_8000_0000_0000_0000_ea09_cd17, 0xffff_ffff_8000_0000_ffff_ffff, 0x8000_0000_ff80_0000_ffff_ffff_8c00_0000, false),
+    (0x4ea1_c820, 0x7fff_ffff_ffff_ffff_0000_0000_ffff_ffff, 0x7fff_ffff_7fff_ffff_ffff_ffff_db06_69e9, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff_8000_0000_9580_0000, false),
+    (0x4ea1_c820, 0x7fff_ffff_ffff_ffff_7fff_ffff_3f0e_0a1f, 0x7fff_ffff_e977_4afa_c9c1_4ef3_8000_0000, 0xffff_ffff_7fff_ffff, 0xffff_ffff_8c80_0000_a280_0000_ff80_0000, false),
+    (0x2ea1_c820, 0xffff_ffff_ffff_ffff_7fff_ffff_ffff_ffff, 0x724f_44d4_7fff_ffff_0000_0000_a669_d073, 0x8000_0000_7fff_ffff_675a_cd53_7fff_ffff, 0xffff_ffff_9e80_0000, false),
+    (0x2ea1_c820, 0x7fff_ffff_0330_2393_ffff_ffff_0000_0000, 0xffff_ffff_37cd_a52c_ffff_ffff_26ce_c76f, 0x41a9_19da_8000_0000_7fff_ffff_7fff_ffff, 0x8000_0000_ffff_ffff, false),
+    (0x2ea1_c820, 0x7fff_ffff_4fb8_8798_8000_0000_ffff_ffff, 0xffff_ffff_0000_0000_7fff_ffff_0000_0000, 0x7fff_ffff_7fff_ffff_0000_0000_ffff_ffff, 0xb500_0000_ffff_ffff, false),
+    (0x6ea1_c820, 0xcf48_9d48_2dce_e4f5_7fff_ffff_8000_0000, 0x7fff_ffff_fb85_8f5e_8000_0000_7fff_ffff, 0x7fff_ffff_2e41_ab26_0000_0000_8000_0000, 0xb500_0000_8100_0000_b480_0000_b500_0000, false),
+    (0x6ea1_c820, 0xffff_ffff_0000_0000_8000_0000_7fff_ffff, 0xffff_ffff_0000_0000_7fff_ffff_2c4b_86d6, 0xffff_ffff_8000_0000_0000_0000_9fe6_ebd2, 0x8000_0000_ffff_ffff_b500_0000_ffff_ffff, false),
+    (0x6ea1_c820, 0x5b16_131c_0000_0000_ffff_ffff_8000_0000, 0xd619_5de9_0000_0000_7fff_ffff_7fff_ffff, 0xffff_ffff_ffff_ffff_0000_0000_0000_0000, 0x8c00_0000_ffff_ffff_b500_0000_b500_0000, false),
+    (0x5ea1_f820, 0xbdef_4311_c14c_a326_3dc9_9574_bc6a_3fb9, 0x3e1e_2cf3_3f2b_2bd7_c0b8_94d6_bc20_175f, 0xbf1f_489e_3e5b_fb2a_bf6d_2a75_3c3e_db46, 0xc380_0000, false),
+    (0x5ea1_f820, 0xff80_0000_ff80_0000_0080_0000_ff80_0022, 0xff80_0022_0000_0000_3f80_0000, 0x0080_0000_ff80_0000_7f7f_ffff_0000_0000, 0x4000_0000, false),
+    (0x5ea1_f820, 0x4049_0fdb_7fc0_0011_ff80_0000_0000_0001, 0x4049_0fdb_3f80_0000_0000_0001_0000_0001, 0x0080_0000_bfc0_0000_0080_0000_3f80_0000, 0x7f00_0000, false),
+    (0x5ea1_f820, 0x7f80_0000_0080_0000_ff80_0022_0080_0000, 0x7fc0_0011_0000_0001_7f80_0000_8000_0000, 0x0080_0000_7fc0_0011_4049_0fdb_0000_0001, 0xff00_0000, false),
+    (0x5ea1_f820, 0xff80_0022_8000_0000_7fc0_0011_7f7f_ffff, 0x3f80_0000_4049_0fdb_3f80_0000_0000_0000, 0x7f7f_ffff_3f80_0000_0000_0000_4049_0fdb, 0x7f00_0000, false),
+    (0x5ea1_f820, 0xff80_0000_0000_0001_3f80_0000, 0xff80_0022_3f80_0000_0000_0001_7fc0_0011, 0x7f7f_ffff_0000_0001_3f80_0000_7fc0_0011, 0x7fc0_0011, false),
+    (0x5ea1_f820, 0x8000_0000_0000_0000_ff80_0000_0000_0001, 0x0080_0000_0000_0000_7f80_0000_4049_0fdb, 0x7fc0_0011_8000_0000_bfc0_0000_0000_0001, 0x3f80_0000, false),
+    (0x5ee1_f820, 0xc05f_5426_98d7_92ee_bf7c_3623_1d75_dcc6, 0x406f_df40_fb14_56a2_400b_737e_4a61_41bb, 0xc03c_6d8e_22a6_815d_bff7_92e8_aa37_44a1, 0x3ff0_0000_0000_0000, false),
+    (0x5ee1_f820, 0xfff0_0000_0000_0000_8000_0000_0000_0000, 0x7fef_ffff_ffff_ffff_7fef_ffff_ffff_ffff, 0x0001_7fef_ffff_ffff_ffff, 0x0010_0000_0000_0000, false),
+    (0x5ee1_f820, 0x8000_0000_0000_0000_7fef_ffff_ffff_ffff, 0xfff0_0000_0000_0022_7fef_ffff_ffff_ffff, 0x4009_21fb_5444_2d18_fff0_0000_0000_0022, 0x0010_0000_0000_0000, false),
+    (0x5ee1_f820, 0x7fef_ffff_ffff_ffff_3ff0_0000_0000_0000, 0xfff0_0000_0000_0000_4009_21fb_5444_2d18, 0x8000_0000_0000_0000_3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000, false),
+    (0x5ee1_f820, 0xbff8_0000_0000_0000_7ff8_0000_0000_0011, 0x8000_0000_0000_0000_7ff0_0000_0000_0000, 0x8000_0000_0000_0000_7fef_ffff_ffff_ffff, 0, false),
+    (0x5ee1_f820, 0x7ff0_0000_0000_0000_3ff0_0000_0000_0000, 0x8000_0000_0000_0000_4009_21fb_5444_2d18, 0xbff8_0000_0000_0000_0000_0000_0000_0001, 0x3ff0_0000_0000_0000, false),
+    (0x5ee1_f820, 0xfff0_0000_0000_0000_7ff8_0000_0000_0011, 0x3ff0_0000_0000_0000_fff0_0000_0000_0022, 0x8000_0000_0000_0000_8000_0000_0000_0000, 0xfff8_0000_0000_0022, false),
+    (0x5ef9_f820, 0x34c5_b265_c5c5_3363_be03_4be7_af68_2cca, 0x477e_3110_3284_c75e_3fbe_358c_b55c_303a, 0xca14_ae9b_3f35_aca9_bdec_ae9f_c18f_4777, 0x4c00, false),
+    (0x5ef9_f820, 0xc900_7e11_8000_3555_7bff_0400_3555_8000, 0x0400_3c00_c900_8000_fc00_8000_c900_3555, 0x7bff_0400_c900_7c00_fc22_8000_4248_be00, 0x4800, false),
+    (0x5ef9_f820, 0x7c00_8000_fc00_c900_0400_0000_0400, 0x0001_fc22_0000_4248_c900_0001_0000_0000, 0x3555_8000_3c00_0001_0000_0400_4248_c900, 0x7800, false),
+    (0x5ef9_f820, 0x3555_7c00_4248_fc22_0000_8000_0000_be00, 0xfc00_7e11_fc22_c900_c900_0001_3c00_3555, 0x3555_0400_7e11_0000_3c00_be00_3555_fc22, 0x4800, false),
+    (0x5ef9_f820, 0x8000_7e11_0001_8000_3555_3555_3555_7c00, 0x7bff_7bff_be00_4248_4248_be00_8000_7bff, 0x3555_8000_7c00_4248_fc00_3555_fc00_c900, 0x400, false),
+    (0x5ef9_f820, 0xfc00_4248_fc00_c900_7bff_7e11_7e11_3555, 0x3c00_0000_0001_be00_0001_0400_0000, 0x7bff_3555_c900_8000_0400_be00_7e11_0000, 0x7800, false),
+    (0x5ef9_f820, 0x0001_3c00_7bff_3c00_3555_fc00_7e11_0400, 0xc900_7c00_c900_8000_0001_0000_3555_c900, 0x7bff_c900_4248_8000_3555_fc00_c900_c900, 0xb400, false),
+];

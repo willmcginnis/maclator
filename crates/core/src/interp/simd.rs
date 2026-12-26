@@ -1484,6 +1484,10 @@ fn two_misc_fp(cpu: &mut Cpu, insn: u32, scalar: bool, q: bool, u: bool, size: u
         0b1_1_01111 => fp_vec1(a, esz, elems, |x| (x.to_bits() ^ 0x8000_0000) as u64, |x| x.to_bits() ^ 0x8000_0000_0000_0000),
         0b1_1_11111 => fp_vec1(a, esz, elems, |x| fbits(sf::fsqrt(x)), |x| fbits(sf::fsqrt(x))),
         0b0_1_11101 => fp_vec1(a, esz, elems, |x| fbits(sf::frecpe(x)), |x| fbits(sf::frecpe(x))),
+        0b0_1_11111 if scalar => fp_vec1(a, esz, 1, |x| fbits(sf::frecpx(x)), |x| fbits(sf::frecpx(x))),
+        // URECPE, URSQRTE: estimates for numbers of 32 bits, the point before the first bit
+        0b0_1_11100 if !scalar && esz == 32 => fp_vec1(a, 32, elems, |x| sf::urecpe(x.to_bits()) as u64, |_| 0),
+        0b1_1_11100 if !scalar && esz == 32 => fp_vec1(a, 32, elems, |x| sf::ursqrte(x.to_bits()) as u64, |_| 0),
         0b1_1_11101 => fp_vec1(a, esz, elems, |x| fbits(sf::frsqrte(x)), |x| fbits(sf::frsqrte(x))),
         _ => return Err(unimpl(insn)),
     };
