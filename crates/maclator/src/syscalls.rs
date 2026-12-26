@@ -3156,8 +3156,8 @@ fn sysctl_parts(parts: &[Vec<u8>], oldp: u64, oldlenp: u64, newp: u64, newlen: u
 /// EFAULT for a length word that cannot be read or written, told apart from a bad buffer's until sysctl_finish answers it.
 const BAD_OLDLENP: u64 = libc::EFAULT as u64 | 1 << 32;
 
-/// What to say when a sysctl answered here got EFAULT because its length word at `oldlenp` cannot be read or written: macOS
-/// does not return from such a call (sysctl_copyout), so a program that natively hangs goes on here, and that is said.
+/// What to say when a sysctl answered here got EFAULT because its length word at `oldlenp` cannot be read or written: such a
+/// call did not come back in our tests on macOS 27.0.1 (sysctl_copyout), so a program that natively hangs goes on here, and that is said.
 fn bad_oldlenp_warning(what: &str, oldlenp: u64, r: Result<(), u64>) -> Option<String> {
     (r == Err(BAD_OLDLENP))
         .then(|| format!("[maclator] warning: sysctl {what}: its length pointer {oldlenp:#x} cannot be read or written; answered EFAULT, where macOS never returns from this call"))
@@ -5971,7 +5971,7 @@ mod tests {
         assert_eq!(&mem.borrow()[..], b"armzzzzz");
         assert!(guest_copyout(0, b"ab", fake));
         assert_eq!(&mem.borrow()[..2], b"ab");
-        // The EFAULT macOS does not give (it never returns for a bad oldlenp) is said, with the call's name; the EFAULT for a
+        // The EFAULT macOS does not give (it did not return for a bad oldlenp in our tests) is said, with the call's name; the EFAULT for a
         // bad oldp, which macOS gives, is not, nor is a good answer
         for bad in [0x1000, ro] {
             let w = bad_oldlenp_warning("hw.machine", bad, sysctl_reply(SysctlAnswer::Str("arm64"), buf, bad, 0, 0));

@@ -1223,8 +1223,8 @@ fn reap(pid: libc::pid_t) {
 //    translation found missing or unloadable and an image found at another base, each after an hour or in a later
 //    boot). Nor is one whose profile grew a little since, as most runs' does: only one whose profile has outgrown its
 //    translation (AOT_GROWN_TIMES the blocks it was built from, and AOT_GROWN_MIN more), after an hour or in a later
-//    boot too. A translation made in the first seconds of a boot lacks most of what the boot runs, but each rebuild at
-//    least doubles what the last one covered, so an image is rebuilt a few times in its life and not at every exit.
+//    boot too. A translation made in the first seconds of a boot lacks most of what the boot runs, but such a
+//    rebuild wants twice the blocks of the one before, so an image is rebuilt a few times in its life and not at every exit.
 //    The old translation is used until the new one replaces it, and by the processes that mapped it for as long as they
 //    run;
 //  * one builder at a time builds, per store: it holds `aot-builder.lock`. Up to AOT_QUEUE more wait their turn,
@@ -1839,8 +1839,8 @@ impl Patience {
 /// builder has it (`Patience`). When every place in the queue is taken, a forked builder (`overflow`) does not give up: it
 /// takes one of AOT_WAIT_PLACES places waiting for a place in the queue (`aot-wait-<n>.lock`), waits there for one in the
 /// same way, and then waits in the queue afresh; in all it waits at most AOT_WAIT_MAX. Its program's exit may have been the
-/// image's only request this boot (a program that runs once), and a request dropped then was not built until a later boot;
-/// Rosetta's oahd likewise keeps every request until its translation is made. The waiting places bound how many forked copies of exited programs wait at once, each
+/// image's only request this boot (a program that runs once), and a request dropped then was not built until a later boot.
+/// The waiting places bound how many forked copies of exited programs wait at once, each
 /// holding its program's memory; with every one taken the request is dropped (and the exiting program forks nothing:
 /// queue_full). In-process builds (MACLATOR_AOT_SYNC) do not wait for a place, nor past `wait` in all: the exit would wait
 /// with them. A builder that keeps a volume from being unmounted (`wait` None: volumes::let_go) does not wait at all: a later

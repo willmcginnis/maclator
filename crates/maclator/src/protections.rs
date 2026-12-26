@@ -356,7 +356,8 @@ fn named(b: &[u8], count: u32) -> Option<Vec<Named>> {
 /// vector, sent alone or with a receive, and the two older traps.
 ///
 /// Before the send, not after it: the call may wait for an answer for hours; and what the kernel did with each part need not be
-/// read off its answer. A send that fails leaves the memory that was asked for, at its place or at the new one the kernel says.
+/// read off its answer. A send that fails leaves the memory that was asked for, at its place or at the new one the kernel says,
+/// but for what the kernel had taken before it refused a later descriptor: that is lost, on a Mac too.
 /// The failure a program without an error in it meets, a port that is no more, is asked about before a rest is freed (one call
 /// to the kernel, which only a message that gives a rest away costs): the memory then stays whole, as on a Mac. It is not asked
 /// of a send-once right that the message moves, as each reply does: the kernel takes that message though the port is no more,
