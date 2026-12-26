@@ -277,6 +277,7 @@ mod tests {
         ("jit::emit", "maclator/src/jit/emit.rs", include_str!("jit/emit.rs")),
         ("jit::fp_mode_selftest", "maclator/src/jit/fp_mode_selftest.rs", include_str!("jit/fp_mode_selftest.rs")),
         ("jit::loop_selftest", "maclator/src/jit/loop_selftest.rs", include_str!("jit/loop_selftest.rs")),
+        ("jit::one_word_tests", "maclator/src/jit/one_word_tests.rs", include_str!("jit/one_word_tests.rs")),
         ("jit::selftest", "maclator/src/jit/selftest.rs", include_str!("jit/selftest.rs")),
         ("jit::signal_budget_selftest", "maclator/src/jit/signal_budget_selftest.rs", include_str!("jit/signal_budget_selftest.rs")),
         ("loader", "maclator/src/loader.rs", include_str!("loader.rs")),
@@ -306,6 +307,7 @@ mod tests {
         ("core::interp::dp", "core/src/interp/dp.rs", include_str!("../../core/src/interp/dp.rs")),
         ("core::interp::fp16", "core/src/interp/fp16.rs", include_str!("../../core/src/interp/fp16.rs")),
         ("core::interp::ldst", "core/src/interp/ldst.rs", include_str!("../../core/src/interp/ldst.rs")),
+        ("core::interp::m1_words_tests", "core/src/interp/m1_words_tests.rs", include_str!("../../core/src/interp/m1_words_tests.rs")),
         ("core::interp::simd", "core/src/interp/simd.rs", include_str!("../../core/src/interp/simd.rs")),
         ("core::interp::sys", "core/src/interp/sys.rs", include_str!("../../core/src/interp/sys.rs")),
     ];
