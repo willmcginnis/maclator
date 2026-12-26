@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// (word, V0, V1, V2; then V0 and FPSR.QC afterwards). Every word has Rd = 0, Rn = 1 and Rm = 2.
+/// (word, V0, V1, V2; then V0 and FPSR.QC afterwards). Every word has Rd = 0, Rn = 1 and, where it has an Rm, Rm = 2.
 type Case = (u32, u128, u128, u128, u128, bool);
 
 fn check(cases: &[Case]) {
@@ -20,7 +20,7 @@ fn check(cases: &[Case]) {
     }
 }
 
-/// FCADD, FCMLA, and FCMLA by element, of halves, singles and doubles.
+/// FCADD and FCMLA of halves, singles and doubles, and FCMLA by element of halves and singles.
 #[test]
 fn fcadd_and_fcmla() {
     check(&FCADD_AND_FCMLA);

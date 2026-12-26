@@ -2644,7 +2644,7 @@ mod tests {
         simd_fp(&mut cpu, 0x4e02_0020).unwrap(); // TBL V0.16B, {V1.16B}, V2.16B
         assert_eq!(cpu.v[0], [0x0001_0203_0405_0607, 0x0809_0a0b_0c0d_0e00]);
     }
-    /// Instructions of extensions we report as absent are refused, as a processor without them does, and change nothing.
+    /// Instructions of extensions we do not offer are refused, as a processor without them does, and change nothing.
     fn refused(words: &[u32]) {
         for &w in words {
             let mut cpu = Cpu::new();
@@ -2669,7 +2669,7 @@ mod tests {
     #[test]
     fn frsqrts_halves_before_it_rounds() {
         let mut cpu = Cpu::new();
-        // 3 - n*m is 2^128 here, and its half a number: lanes 2^64 * -2^64, 2^127 * -2, then 1 * 1 and 2^64 * 2^64
+        // 3 - n*m is just past 2^128 here, and its half a number: lanes 2^64 * -2^64, 2^127 * -2, then 1 * 1 and 2^64 * 2^64
         cpu.v[1] = [0x7f00_0000_5f80_0000, 0x5f80_0000_3f80_0000];
         cpu.v[2] = [0xc000_0000_df80_0000, 0x5f80_0000_3f80_0000];
         simd_fp(&mut cpu, 0x4ea2_fc20).unwrap(); // FRSQRTS V0.4S, V1.4S, V2.4S

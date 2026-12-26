@@ -511,7 +511,7 @@ pub fn frecps<T: Fp>(a: T, b: T) -> T {
     fix(a.mul_add(b, T::from_f64(2.0)))
 }
 /// FRSQRTS: (3 - a*b) / 2 (with inf*0 -> 1.5), rounded once: the halving is part of the operation, so a 3 - a*b past the
-/// largest number still has a finite half.
+/// largest number can still have a finite half.
 #[inline(always)]
 pub fn frsqrts<T: Fp>(a: T, b: T) -> T {
     let a = -a;

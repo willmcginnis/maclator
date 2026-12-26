@@ -161,7 +161,7 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
         }
         if crn == 3 {
             match op2 {
-                // DSB with nXS (FEAT_XS) and TCOMMIT (FEAT_TME), which we report as absent: not a barrier passed over
+                // DSB with nXS (FEAT_XS) and TCOMMIT (FEAT_TME), which we do not offer: not a barrier passed over
                 1 | 3 => return Err(unimpl(insn)),
                 2 => {
                     // CLREX

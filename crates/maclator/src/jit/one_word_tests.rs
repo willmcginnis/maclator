@@ -4,7 +4,7 @@
 
 use maclator_core::cpu::Cpu;
 
-/// (word, V0, V1, V2; then V0 and FPSR.QC afterwards). Rd = 0, Rn = 1, Rm = 2.
+/// (word, V0, V1, V2; then V0 and FPSR.QC afterwards). Rd = 0, Rn = 1 and, where there is an Rm, Rm = 2.
 type Case = (u32, u128, u128, u128, u128, bool);
 
 fn check(cases: &[Case], run: &dyn Fn(u32, &mut Cpu)) {

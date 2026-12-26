@@ -84,9 +84,10 @@ Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g
 - Dispatch event manager: host kqueue drops the `qos` (event-manager flag) on fired events →
   Maclator records each knote's QoS at registration and restores it; only one manager thread at
   a time (libdispatch aborts otherwise).
-- FP: a NaN result of JIT scalar+vector arithmetic is made again by the interpreter (ARM's default NaN has no sign, x86's
-  has; ARM hands on a signalling NaN before a quiet one, x86 the first operand's). FPCR
-  rounding/DN/FZ modes are ignored by JIT-native FP (assumes defaults). The QC (saturation) flag is
-  kept by native saturating ops too.
+- FP: a NaN result of a JIT-native FADD, FSUB, FMUL or FDIV (scalar and vector) or of the FMADD family is made again by
+  the interpreter (ARM's default NaN has no sign, x86's has; ARM hands on a signalling NaN before a quiet one, x86 the
+  first operand's). FPCR rounding/DN/FZ modes are obeyed by scalar FADD, FSUB, FMUL and the FMADD family in single and
+  double precision, which go to the interpreter when FPCR is not 0; vector arithmetic, division, square roots and
+  conversions assume the defaults. The QC (saturation) flag is kept by native saturating ops too.
 - x86 baseline for JIT is SSE2 + selected SSE4.1/SSSE3 (pshufb, pmin/pmax, pmulld, pmovzx…);
   every x86-64 Mac macOS still runs on, and Rosetta 2, support these.
