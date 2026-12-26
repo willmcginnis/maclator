@@ -133,6 +133,27 @@ const THE_RIGHT_NAN_IS_HANDED_ON: [Case; 56] = [
     (0x6e62_fc20, 0, 0x3ff0_0000_0000_0000_3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000_3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000_3ff0_0000_0000_0000, false),
 ];
 
+/// XPACI and XPACD of X0: the signature's bits become copies of bit 55, so they are set in an address of the kernel's half.
+/// These answers are the reference interpreter's: whether a data address keeps its top byte is the system's choice.
+pub fn a_kernel_address_loses_its_signature(run: &dyn Fn(u32, &mut Cpu)) {
+    for (w, x, want) in [
+        (0xdac1_43e0, 0x5a2a_7abc_1234_5678u64, 0x0000_7abc_1234_5678u64), // XPACI
+        (0xdac1_43e0, 0xa5d5_fabc_1234_5678, 0xffff_fabc_1234_5678),
+        (0xdac1_43e0, 0xffaa_f000_7abc_1234, 0xffff_f000_7abc_1234),
+        (0xdac1_47e0, 0x5a2a_7abc_1234_5678, 0x5a00_7abc_1234_5678), // XPACD
+        (0xdac1_47e0, 0xa5d5_fabc_1234_5678, 0xa5ff_fabc_1234_5678),
+        (0xdac1_47e0, 0xffaa_f000_7abc_1234, 0xffff_f000_7abc_1234),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.x[0] = x;
+        assert_eq!(maclator_core::interp::exec(&mut cpu, w), Ok(()));
+        assert_eq!(cpu.x[0], want, "{w:08x} of {x:x}, the reference");
+        cpu.x[0] = x;
+        run(w, &mut cpu);
+        assert_eq!(cpu.x[0], want, "{w:08x} of {x:x}");
+    }
+}
+
 #[cfg(test)]
 mod on_a_mac {
     /// In a child: with the code cache mapped, every later fork of the test process is slow (see `committed_tests`).
@@ -168,5 +189,10 @@ mod on_a_mac {
     #[test]
     fn the_right_nan_is_handed_on() {
         in_child(super::the_right_nan_is_handed_on);
+    }
+
+    #[test]
+    fn a_kernel_address_loses_its_signature() {
+        in_child(super::a_kernel_address_loses_its_signature);
     }
 }

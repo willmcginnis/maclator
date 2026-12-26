@@ -1808,27 +1808,22 @@ impl<'a> E<'a> {
             // Pointer authentication: sign/auth are the identity.
             return match opcode {
                 0..=15 => true,
-                16 => {
-                    // XPACI: clear PAC bits 63:56,54:47 (bit 55 clear => user pointer)
+                16 | 17 => {
+                    // XPACI, XPACD (which keeps the top byte): the signature's bits become copies of bit 55, clear for a
+                    // user address and set for the kernel's.
+                    let field = if opcode == 16 { 0xFFFF_8000_0000_0000 } else { 0x007F_8000_0000_0000u64 };
                     self.ldx(rax, rd, false);
-                    let mut l = self.new_label();
+                    let mut kernel = self.new_label();
+                    let mut done = self.new_label();
+                    self.mov_imm(rcx, field);
                     a!(self, bt(rax, 55));
-                    a!(self, jc(l));
-                    self.mov_imm(rcx, 0x0000_7FFF_FFFF_FFFF);
+                    a!(self, jc(kernel));
+                    a!(self, not(rcx));
                     a!(self, and(rax, rcx));
-                    self.u.a.set_label(&mut l).unwrap();
-                    a!(self, nop());
-                    self.stx(rd, rax, false);
-                    true
-                }
-                17 => {
-                    self.ldx(rax, rd, false);
-                    let mut l = self.new_label();
-                    a!(self, bt(rax, 55));
-                    a!(self, jc(l));
-                    self.mov_imm(rcx, !0x007F_8000_0000_0000u64);
-                    a!(self, and(rax, rcx));
-                    self.u.a.set_label(&mut l).unwrap();
+                    a!(self, jmp(done));
+                    self.u.a.set_label(&mut kernel).unwrap();
+                    a!(self, or(rax, rcx));
+                    self.u.a.set_label(&mut done).unwrap();
                     a!(self, nop());
                     self.stx(rd, rax, false);
                     true
