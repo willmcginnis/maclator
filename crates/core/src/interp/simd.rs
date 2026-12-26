@@ -756,6 +756,21 @@ fn mask_if(c: bool, esz: u32) -> u64 {
     if c { ones(esz) } else { 0 }
 }
 
+/// FMLAL and its kin (FEAT_FHM): single-precision accumulators, products of half-precision elements, rounded once. `m`
+/// gives the second factor for an element of the first.
+fn fmlal(d: u128, a: u128, m: impl Fn(u32) -> u64, q: bool, upper: bool, sub: bool) -> u128 {
+    let n = if q { 4 } else { 2 };
+    let mut r = 0u128;
+    for i in 0..n {
+        let k = i + if upper { n } else { 0 };
+        // f16_to_f32 is exact and keeps a signalling NaN one, so sf::fmla picks the NaN ARM picks
+        let x = sf::f16_to_f32(get(a, 16, k) as u16);
+        let y = sf::f16_to_f32(m(k) as u16);
+        put(&mut r, 32, i, fbits(sf::fmla(f32::from_bits(get(d, 32, i) as u32), if sub { -x } else { x }, y)));
+    }
+    r
+}
+
 // ---------------- three same ----------------
 
 fn three_same(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
@@ -770,6 +785,12 @@ fn three_same(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     let b = cpu.vq(rm);
     let d = cpu.vq(rd);
 
+    if !scalar && size & 1 == 0 && matches!((u, opcode), (false, 0b11101) | (true, 0b11001)) {
+        // FMLAL, FMLSL, and FMLAL2, FMLSL2 (U=1), which take the upper half of the operands
+        let r = fmlal(d, a, |i| get(b, 16, i), q, u, size == 2);
+        set_vec(cpu, rd, r, q);
+        return Ok(());
+    }
     if opcode >= 0b11000 {
         // floating point
         let esz = if size & 1 != 0 { 64 } else { 32 };
@@ -1996,6 +2017,13 @@ fn indexed(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
         }
         let elems = if q { 128 / esz } else { 64 / esz };
         let r = fcmla(d, a, cpu.vq((m << 4) | rm4), esz, elems, opcode >> 1 & 3, Some(idx));
+        set_vec(cpu, rd, r, q);
+        return Ok(());
+    }
+    if !scalar && size == 2 && matches!((u, opcode), (false, 0b0000 | 0b0100) | (true, 0b1000 | 0b1100)) {
+        // FMLAL, FMLSL, FMLAL2, FMLSL2 by element
+        let b = get(cpu.vq(rm4), 16, (h << 2) | (l << 1) | m);
+        let r = fmlal(d, a, |_| b, q, u, opcode & 0b0100 != 0);
         set_vec(cpu, rd, r, q);
         return Ok(());
     }
