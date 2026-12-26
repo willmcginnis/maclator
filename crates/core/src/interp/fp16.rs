@@ -26,7 +26,7 @@ fn mask(c: bool) -> u64 {
     }
 }
 
-fn to_int16(x: f64, mode: u32, signed: bool) -> u64 {
+pub(crate) fn to_int16(x: f64, mode: u32, signed: bool) -> u64 {
     if x.is_nan() {
         return 0;
     }

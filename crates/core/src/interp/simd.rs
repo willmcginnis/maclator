@@ -1882,10 +1882,27 @@ fn shift_imm(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     }
     if opcode == 0b11100 || opcode == 0b11111 {
         // fixed-point conversions
+        let fb = shr;
+        if esz == 16 {
+            let elems = if scalar { 1 } else if q { 8 } else { 4 };
+            let mut r = 0u128;
+            for i in 0..elems {
+                let x = get(a, 16, i);
+                // a double holds every step exactly, so the result is rounded once
+                let v = if opcode == 0b11100 {
+                    let whole = if u { x as f64 } else { sx(x, 16) as f64 };
+                    sf::f64_to_f16(whole * (-(fb as f64)).exp2()) as u64
+                } else {
+                    super::fp16::to_int16(sf::f16_to_f64(x as u16) * (fb as f64).exp2(), 3, !u)
+                };
+                put(&mut r, 16, i, v);
+            }
+            set_vec(cpu, rd, r, q && !scalar);
+            return Ok(());
+        }
         if esz < 32 {
             return Err(unimpl(insn));
         }
-        let fb = shr;
         let elems = if scalar { 1 } else if q { 128 / esz } else { 64 / esz };
         let r = if opcode == 0b11100 {
             fp_vec1(a, esz, elems, |x| int_to_fp::<f32>(x.to_bits() as u64, !u, false, fb).to_bits() as u64, |x| int_to_fp::<f64>(x.to_bits(), !u, true, fb).to_bits())

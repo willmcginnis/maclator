@@ -159,3 +159,31 @@ const HALF_PRECISION_COMPARES_WITH_ZERO: [Case; 12] = [
     (0x7ef8_d820, 0xad90_cb59_3818_3180_c2a3_b447_c441_2c8d, 0xc19e_3cd7_b550_3640_3164_3127_c95c_afea, 0x3803_c978_ad75_46ab_bb1b_b1ce_b5f8_bc06, 0xffff, false),
     (0x7ef8_d820, 0x3c00_4248_fc22_3c00_8000_3c00_be00_0400, 0x7bff_c900_0001_7bff_3c00_0000_0400_7e11, 0x8000_fc22_4248_0001_7c00_8000_0400_3c00, 0, false),
 ];
+
+/// SCVTF, UCVTF, FCVTZS, FCVTZU between halves and fixed-point numbers. QEMU leaves the sign of the scalar
+/// FCVTZS in bits 16 to 31; the text of the ARM manual clears everything above the half, which is what stands here.
+#[test]
+fn half_precision_fixed_point() {
+    check(&HALF_PRECISION_FIXED_POINT);
+}
+const HALF_PRECISION_FIXED_POINT: [Case; 19] = [
+    (0x0f1d_e420, 0xffff_0000_ffff_ffff_ffff_8000_ffff_0000, 0x8000_0000_8000_0000_0000_3d49_0000_8e94, 0x8000_7fff_c890_8000_7fff_77a4_7fff_ffff, 0x67a9_0000_eb17, false),
+    (0x4f10_e420, 0x7fff_7fff_8000_ffff_ffff_5151_f810_ffff, 0x8000_7fff_0000_9a8c_ffff_7fff_7fff_7fff, 0x8000_ffff_8000_0000_ffff_0000_0000_7fff, 0xb800_3800_0000_b657_8100_3800_3800_3800, false),
+    (0x5f1f_e420, 0x2ea1_0733_0000_ffff_7fff_7fff_0000_7fff, 0x8000_ffff_ffff_ffff_ffff_ffff_8d57, 0x8000_3148_8000_7fff_ffff_ffff_7fff_0000, 0xf32b, false),
+    (0x4f15_e420, 0x8000_ffff_7791_ffff_7fff_8000_1008_8000, 0x2afe_7fff_ac81_ffff_0000_ffff_7fff_f238, 0xffff_45af_7fff_7fff_ffff_6d91_8000_ffff, 0x4560_4c00_c938_9000_0000_9000_4c00_bee4, false),
+    (0x2f1d_e420, 0xcdbe_8000_8000_e2b0_7fff_0000_7fff_0000, 0x7f88_ffff_0000_7fff_5562_4d25_8000_8000, 0x7fff_ffff_8000_7fff_ffff_0000_8000_ffff, 0x6956_68d2_6c00_6c00, false),
+    (0x6f10_e420, 0x7fff_8000_7fff_ffff_ffff_7fff_7fff, 0x7fff_8000_ffff_7fff_ffff_7fff_ffff_0000, 0x8000_8ad8_0e19_7fff_ffff_53d3_7fff_89b2, 0x3800_3800_3c00_3800_3c00_3800_3c00_0000, false),
+    (0x7f1f_e420, 0x7fff_00e2_8000_ffff_ffff_8000_ffff_0000, 0xffff_0000_7fff_ffff_ffe0_ffff_bbd2_ffff, 0xffff_0000_2552_8ccf_7fff_7fff_ffff_0000, 0x7800, false),
+    (0x6f15_e420, 0x5a0f_7fff_8000_7fff_3507_cf16_ffff_6fcc, 0xffff_7fff_ade9_0000_8000_ffff, 0xffff_8000_8000_7fff_0000_ffff_ffff_b4a3, 0x5000_4c00_4d6f_0000_4c00_5000, false),
+    (0x0f1d_fc20, 0xfc00_0001_4248_be00_4248_fc22_7e11_0400, 0xbe00_7bff_0400_7c00_be00_4248_c900_fc22, 0xbe00_be00_fc22_0400_8000_3c00_0000_3555, 0xfff4_0019_ffb0_0000, false),
+    (0x4f10_fc20, 0x41e5_c349_afdb_4177_3bd7_b9ab_ae15_b7b5, 0xba44_c8c5_c36a_b4c9_c702_b5aa_4227_b658, 0xc967_2cac_c9de_c36c_ae08_3880_355f_3096, 0x8000_8000_8000_b370_8000_a560_7fff_9a80, false),
+    (0x4f10_fc20, 0x7bff_be00_c900_3c00_0000_8000_3c00_0001, 0xbe00_7e11_7bff_be00_3555_8000_fc00_fc00, 0x3555_0000_4248_0000_4248_7e11_0400_0400, 0x8000_0000_7fff_8000_5550_0000_8000_8000, false),
+    (0x5f1f_fc20, 0x0001_be00_be00_0001_4248_fc22_3555_7c00, 0x3555_0400_3c00_7e11_3555_4248_3555_be00, 0x0400_7c00_0000_8000_4248_7c00_7e11_0001, 0xfffd, false),
+    (0x4f15_fc20, 0x3c00_0001_7bff_c900_3c00_c900_0000_0400, 0xc900_4248_0400_8000_4248_3555_be00_0000, 0x7c00_8000_3555_4248_fc22_7c00_c900_be00, 0xb000_1920_0000_0000_1920_02aa_f400_0000, false),
+    (0x2f1d_fc20, 0xb382_b7fa_c7fb_af15_2def_c864_3846_c39b, 0xc1d6_49c3_403a_b515_b7d4_41b6_3810_b5e8, 0xb88c_3c06_2cc6_306b_48a1_b318_ca99_3841, 0x0016_0004_0000, false),
+    (0x2f1d_fc20, 0x4248_0000_be00_fc00_0001_0001_3c00_7c00, 0x0400_8000_c900_0000_fc22_fc00_7c00_4248, 0x3555_8000_3555_c900_0400_0400_4248_3555, 0xffff_0019, false),
+    (0x6f10_fc20, 0x4248_7c00_7c00_8000_fc00_7e11_8000_7e11, 0x0001_0000_0001_7c00_fc22_8000_7bff_be00, 0x7bff_4248_3c00_0001_7bff_7e11_0400_7c00, 0xffff_0000_0000_ffff_0000, false),
+    (0x7f1f_fc20, 0xc900_be00_0400_fc00_3c00_3c00_7e11_3555, 0x8000_c900_be00_0000_3c00_fc22_0001_3555, 0x0400_3c00_be00_0000_4248_fc22_be00_fc00, 0, false),
+    (0x6f15_fc20, 0x3c3a_2e3f_bf21_2e45_40c3_3dd1_3299_b65f, 0x3365_b201_2ead_c7b0_3e25_3efa_3e9e_417d, 0x361a_c5ba_bf33_43dc_2ef9_bb28_3520_2fe3, 0x01d9_0000_00d5_0000_0c4a_0df4_0d3c_15f4, false),
+    (0x6f15_fc20, 0xbe00_7c00_fc22_c900_0001_3c00_3c00_be00, 0x4248_c900_7e11_0000_c900_8000_0001_0400, 0x8000_0000_0000_8000_0001_7bff_fc00_4248, 0x1920_0000_0000_0000_0000_0000_0000_0000, false),
+];
