@@ -179,29 +179,40 @@ pub fn arithmetic_loops_keep_their_registers() {
 
 #[cfg(test)]
 mod on_a_mac {
-    /// In a child: with the code cache mapped, every later fork of the test process is slow (see `committed_tests`).
-    fn in_child(check: fn(&dyn Fn(u32, &mut super::Cpu))) {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            let ok = std::panic::catch_unwind(|| {
-                check(&|w, cpu| {
-                    let page = unsafe {
-                        libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0)
-                    };
-                    assert!(page != libc::MAP_FAILED, "no guest page");
-                    unsafe { (page as *mut [u32; 2]).write([w, 0xd400_1001]) }; // then SVC #0x80
-                    cpu.pc = page as u64;
-                    let host = crate::jit::translate_for_tests(page as u64).expect("the block is translated");
-                    crate::jit::enter_for_tests(cpu, host);
-                    assert_eq!(cpu.exit_reason, crate::jit::emit::EXIT_SVC, "{w:08x} did not reach the SVC");
-                })
-            });
-            unsafe { libc::_exit(if ok.is_ok() { 0 } else { 1 }) };
+    /// In a fresh copy of this test binary: with the code cache mapped, every later fork of the test process is slow (see
+    /// `committed_tests`), and a plain fork would copy a lock another test's thread holds just then.
+    fn in_a_copy(name: &str, check: fn(&dyn Fn(u32, &mut super::Cpu))) {
+        const CHILD: &str = "MCL_ONE_WORD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!("jit::one_word_tests::on_a_mac::{name}");
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .spawn()
+                .expect("a copy of the test binary starts");
+            for _ in 0..1200 {
+                if let Some(st) = c.try_wait().unwrap() {
+                    assert!(st.success(), "{name} in its copy: {st}");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+            panic!("{name}: its copy was still running after 60 s (killed)");
         }
-        assert!(pid > 0);
-        let mut st = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
-        assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "child status {st:#x}");
+        check(&|w, cpu| {
+            let page = unsafe {
+                libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0)
+            };
+            assert!(page != libc::MAP_FAILED, "no guest page");
+            unsafe { (page as *mut [u32; 2]).write([w, 0xd400_1001]) }; // then SVC #0x80
+            cpu.pc = page as u64;
+            let host = crate::jit::translate_for_tests(page as u64).expect("the block is translated");
+            crate::jit::enter_for_tests(cpu, host);
+            assert_eq!(cpu.exit_reason, crate::jit::emit::EXIT_SVC, "{w:08x} did not reach the SVC");
+        });
+        println!("one-word test ran in its copy");
     }
 
     #[test]
@@ -211,16 +222,16 @@ mod on_a_mac {
 
     #[test]
     fn saturation_is_noted() {
-        in_child(super::saturation_is_noted);
+        in_a_copy("saturation_is_noted", super::saturation_is_noted);
     }
 
     #[test]
     fn the_right_nan_is_handed_on() {
-        in_child(super::the_right_nan_is_handed_on);
+        in_a_copy("the_right_nan_is_handed_on", super::the_right_nan_is_handed_on);
     }
 
     #[test]
     fn a_kernel_address_loses_its_signature() {
-        in_child(super::a_kernel_address_loses_its_signature);
+        in_a_copy("a_kernel_address_loses_its_signature", super::a_kernel_address_loses_its_signature);
     }
 }
