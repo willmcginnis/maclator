@@ -161,6 +161,8 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
         }
         if crn == 3 {
             match op2 {
+                // DSB with nXS (FEAT_XS) and TCOMMIT (FEAT_TME), which we report as absent: not a barrier passed over
+                1 | 3 => return Err(unimpl(insn)),
                 2 => {
                     // CLREX
                     cpu.excl_addr = u64::MAX;
@@ -173,7 +175,7 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
                         fence(Ordering::SeqCst);
                     }
                 }
-                _ => {} // ISB, SB, TCOMMIT...
+                _ => {} // ISB, SB
             }
             return Ok(());
         }
@@ -202,6 +204,10 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
                     _ => {}
                 }
             }
+            if op1 == 3 && op2 == 3 {
+                // SMSTART and SMSTOP (FEAT_SME, which we report as absent)
+                return Err(unimpl(insn));
+            }
             // PSTATE fields (DIT, SSBS, PAN, TCO...) are ignored.
             return Ok(());
         }
@@ -224,6 +230,8 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
                     // (pc is advanced past this instruction).
                     return Err(Exit::IcInvalidate(addr));
                 }
+                // DC GVA and DC GZVA (FEAT_MTE, which we report as absent): the second also writes zeros
+                (4, 3) | (4, 4) => return Err(unimpl(insn)),
                 _ => {} // DC CVAU, CIVAC, CVAC, CVAP...
             }
             return Ok(());
@@ -260,4 +268,24 @@ fn system(cpu: &mut Cpu, insn: u32) -> R {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_instructions_of_absent_extensions_are_refused() {
+        // DSB SY nXS, TCOMMIT, SMSTART, SMSTOP, DC GVA X0, DC GZVA X0
+        for w in [0xd503_3e3fu32, 0xd503_307f, 0xd503_477f, 0xd503_467f, 0xd50b_7460, 0xd50b_7480] {
+            let mut cpu = Cpu::new();
+            assert_eq!(exec(&mut cpu, w), Err(Exit::Unimplemented(w)), "{w:08x}");
+            assert_eq!(cpu.pc, 0, "{w:08x}");
+        }
+        // their neighbours run: DSB SY, ISB, SB, CLREX, MSR DIT, DC CVAU X0
+        for w in [0xd503_3f9fu32, 0xd503_3fdf, 0xd503_30ff, 0xd503_3f5f, 0xd503_415f, 0xd50b_7b20] {
+            let mut cpu = Cpu::new();
+            assert_eq!(exec(&mut cpu, w), Ok(()), "{w:08x}");
+        }
+    }
 }
