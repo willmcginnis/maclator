@@ -7,6 +7,8 @@
 mod dp;
 mod fp16;
 mod ldst;
+#[cfg(test)]
+mod m1_words_tests;
 pub mod simd;
 mod sys;
 

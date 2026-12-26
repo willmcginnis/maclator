@@ -711,6 +711,46 @@ fn fp_vec1(a: u128, esz: u32, elems: u32, f32op: impl Fn(f32) -> u64, f64op: imp
 fn fbits<T: Fp>(v: T) -> u64 {
     v.to_bits64()
 }
+/// The element's sign turned round, as FPNeg does: a NaN's too.
+#[inline(always)]
+fn neg_elem(v: u64, esz: u32) -> u64 {
+    v ^ 1 << (esz - 1)
+}
+/// a + b on elements of 16, 32 or 64 bits.
+fn fp_add_elem(a: u64, b: u64, esz: u32) -> u64 {
+    match esz {
+        16 => sf::f64_to_f16(sf::fadd(sf::f16_to_f64(a as u16), sf::f16_to_f64(b as u16))) as u64,
+        32 => fbits(sf::fadd(f32::from_bits(a as u32), f32::from_bits(b as u32))),
+        _ => fbits(sf::fadd(f64::from_bits(a), f64::from_bits(b))),
+    }
+}
+/// a + n * m, rounded once, on elements of 16, 32 or 64 bits.
+fn fp_mla_elem(a: u64, n: u64, m: u64, esz: u32) -> u64 {
+    match esz {
+        16 => sf::f64_to_f16(sf::fmla(sf::f16_to_f64(a as u16), sf::f16_to_f64(n as u16), sf::f16_to_f64(m as u16))) as u64,
+        32 => fbits(sf::fmla(f32::from_bits(a as u32), f32::from_bits(n as u32), f32::from_bits(m as u32))),
+        _ => fbits(sf::fmla(f64::from_bits(a), f64::from_bits(n), f64::from_bits(m))),
+    }
+}
+/// FCMLA: each pair of elements is a complex number (real, imaginary). The second factor is the same pair of `b` in
+/// every step when `idx` names one.
+fn fcmla(d: u128, a: u128, b: u128, esz: u32, elems: u32, rot: u32, idx: Option<u32>) -> u128 {
+    let mut r = 0u128;
+    for e in (0..elems).step_by(2) {
+        let k = idx.map_or(e, |i| 2 * i);
+        let (re, im) = (get(b, esz, k), get(b, esz, k + 1));
+        // the part of the first factor both products take, and what it is multiplied with for the real and the imaginary half
+        let (n, m0, m1) = match rot {
+            0 => (get(a, esz, e), re, im),
+            1 => (get(a, esz, e + 1), neg_elem(im, esz), re),
+            2 => (get(a, esz, e), neg_elem(re, esz), neg_elem(im, esz)),
+            _ => (get(a, esz, e + 1), im, neg_elem(re, esz)),
+        };
+        put(&mut r, esz, e, fp_mla_elem(get(d, esz, e), n, m0, esz));
+        put(&mut r, esz, e + 1, fp_mla_elem(get(d, esz, e + 1), n, m1, esz));
+    }
+    r
+}
 #[inline(always)]
 fn mask_if(c: bool, esz: u32) -> u64 {
     if c { ones(esz) } else { 0 }
@@ -964,6 +1004,26 @@ fn three_same_extra(cpu: &mut Cpu, insn: u32) -> R {
                 }
                 put(&mut r, 32, i, acc as u64);
             }
+            set_vec(cpu, rd, r, q);
+            Ok(())
+        }
+        (0b1000..=0b1011, 1..=3) | (0b1100 | 0b1110, 1..=3) if u && (q || size != 3) => {
+            // FCMLA (two bits of rotation), FCADD (one)
+            let esz = 8u32 << size;
+            let elems = if q { 128 / esz } else { 64 / esz };
+            let r = if opcode & 0b0100 == 0 {
+                fcmla(d, a, b, esz, elems, opcode & 3, None)
+            } else {
+                let mut r = 0u128;
+                for e in (0..elems).step_by(2) {
+                    let (re, im) = (get(b, esz, e), get(b, esz, e + 1));
+                    // #90 adds i * b, #270 subtracts it
+                    let (x, y) = if opcode & 2 == 0 { (neg_elem(im, esz), re) } else { (im, neg_elem(re, esz)) };
+                    put(&mut r, esz, e, fp_add_elem(get(a, esz, e), x, esz));
+                    put(&mut r, esz, e + 1, fp_add_elem(get(a, esz, e + 1), y, esz));
+                }
+                r
+            };
             set_vec(cpu, rd, r, q);
             Ok(())
         }
@@ -1857,7 +1917,7 @@ fn indexed(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     let rd = bits(insn, 4, 0);
     let a = cpu.vq(rn);
     let d = cpu.vq(rd);
-    let is_fp = matches!(opcode, 0b0001 | 0b0101 | 0b1001) && size >= 2;
+    let is_fp = matches!(opcode, 0b0001 | 0b0101 | 0b1001) && size >= 2 && !(u && opcode != 0b1001);
     if is_fp {
         let sz = size & 1;
         let (esz, idx, rm) = if sz == 0 { (32, (h << 1) | l, (m << 4) | rm4) } else {
@@ -1898,6 +1958,17 @@ fn indexed(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
         } else {
             set_vec(cpu, rd, r, q);
         }
+        return Ok(());
+    }
+    if u && !scalar && opcode & 0b1001 == 0b0001 && (size == 1 || size == 2) {
+        // FCMLA by element: the index counts pairs
+        let (esz, idx) = if size == 1 { (16, (h << 1) | l) } else { (32, h) };
+        if (size == 1 && h != 0 && !q) || (size == 2 && (l != 0 || !q)) {
+            return Err(unimpl(insn));
+        }
+        let elems = if q { 128 / esz } else { 64 / esz };
+        let r = fcmla(d, a, cpu.vq((m << 4) | rm4), esz, elems, opcode >> 1 & 3, Some(idx));
+        set_vec(cpu, rd, r, q);
         return Ok(());
     }
     // integer
