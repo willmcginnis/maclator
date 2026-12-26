@@ -2430,6 +2430,30 @@ fn crypto_sha2(cpu: &mut Cpu, insn: u32) -> R {
 mod tests {
     use super::*;
     #[test]
+    fn half_precision_hands_on_the_right_nan() {
+        // lanes: quiet and signalling; number and signalling; signalling and quiet; number and quiet
+        let (n, m) = (0x3c00_7d02_3c00_7e01, 0x7e08_7e07_fd04_7c03);
+        for (w, want) in [
+            (0x0e42_1420u32, 0x7e08_7f02_ff04_7e03u64), // FADD V0.4H, V1.4H, V2.4H
+            (0x2e42_1c20, 0x7e08_7f02_ff04_7e03),       // FMUL
+            (0x0e42_0420, 0x3c00_7f02_ff04_7e03),       // FMAXNM: a number is taken before a quiet NaN only
+            (0x0e42_0c20, 0x7e08_7f02_ff04_7e03),       // FMLA, into zeros
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.v[1] = [n, 0];
+            cpu.v[2] = [m, 0];
+            simd_fp(&mut cpu, w).unwrap();
+            assert_eq!(cpu.v[0], [want, 0], "{w:08x}");
+        }
+        // FMADD H0, H1, H2, H3: the addend's signalling NaN first, then a factor's before a quiet addend
+        for (n, m, a, want) in [(0x7e01u64, 0x7c02u64, 0x7c03u64, 0x7e03u64), (0x3c00, 0x7c02, 0x7e03, 0x7e02)] {
+            let mut cpu = Cpu::new();
+            (cpu.v[1][0], cpu.v[2][0], cpu.v[3][0]) = (n, m, a);
+            simd_fp(&mut cpu, 0x1fc2_0c20).unwrap();
+            assert_eq!(cpu.v[0], [want, 0]);
+        }
+    }
+    #[test]
     fn fcvtl_makes_a_signalling_nan_quiet() {
         let mut cpu = Cpu::new();
         cpu.v[1] = [0x7e01_fd01_7c01_3c00, 0xfc01_7c00_7dff_8001];

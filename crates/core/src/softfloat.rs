@@ -663,7 +663,12 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Exact, and a signalling NaN stays one: the arithmetic done on the result picks which NaN is handed on by it, and
+/// makes that one quiet.
 pub fn f16_to_f64(h: u16) -> f64 {
+    if h & 0x7c00 == 0x7c00 && h & 0x3ff != 0 {
+        return f64::from_bits((h as u64 >> 15) << 63 | 0x7ff << 52 | (h as u64 & 0x3ff) << 42);
+    }
     f16_to_f32(h) as f64
 }
 
