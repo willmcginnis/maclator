@@ -1261,6 +1261,10 @@ fn two_misc_fp(cpu: &mut Cpu, insn: u32, scalar: bool, q: bool, u: bool, size: u
     let sz = size & 1;
     // FCVTN/FCVTL/FCVTXN (element size changes)
     if opcode == 0b10110 || opcode == 0b10111 {
+        if fa != 0 {
+            // BFCVTN (FEAT_BF16, which we report as absent) and encodings no processor has: not FCVTN's
+            return Err(unimpl(insn));
+        }
         if scalar && !(u && opcode == 0b10110) {
             return Err(unimpl(insn));
         }
@@ -2423,6 +2427,28 @@ fn crypto_sha2(cpu: &mut Cpu, insn: u32) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Instructions of extensions we report as absent are refused, as a processor without them does, and change nothing.
+    fn refused(words: &[u32]) {
+        for &w in words {
+            let mut cpu = Cpu::new();
+            for i in 0..32 {
+                cpu.v[i] = [0x3f80_0000_4000_0000 + i as u64; 2];
+                cpu.x[i] = 0x1234_5678_9abc_def0 + i as u64;
+            }
+            let (x, v) = (cpu.x, cpu.v);
+            assert_eq!(crate::interp::exec(&mut cpu, w), Err(Exit::Unimplemented(w)), "{w:08x}");
+            assert!(cpu.x == x && cpu.v == v && cpu.pc == 0, "{w:08x} changed something");
+        }
+    }
+
+    #[test]
+    fn bfcvtn_is_refused_and_fcvtn_is_not() {
+        refused(&[0x0ea1_6820, 0x4ea1_6820]); // BFCVTN V0.4H, V1.4S; BFCVTN2 V0.8H, V1.4S
+        let mut cpu = Cpu::new();
+        cpu.v[1] = [0x4000_0000_3f80_0000, 0xc000_0000_bf80_0000];
+        simd_fp(&mut cpu, 0x0e21_6820).unwrap(); // FCVTN V0.4H, V1.4S
+        assert_eq!(cpu.v[0], [0xc000_bc00_4000_3c00, 0]);
+    }
     #[test]
     fn frsqrts_halves_before_it_rounds() {
         let mut cpu = Cpu::new();
