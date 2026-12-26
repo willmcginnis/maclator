@@ -8,6 +8,8 @@ pub mod fp_mode_selftest;
 pub mod loop_selftest;
 pub mod budget_flags_selftest;
 pub mod csel_selftest;
+#[cfg(test)]
+mod one_word_tests;
 
 use emit::{StubKind, Unit, EXIT_CONTINUE, EXIT_PENDING, EXIT_SVC, HELPER_COMMPAGE, HELPER_INTERP};
 use iced_x86::BlockEncoderOptions;

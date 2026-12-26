@@ -30,7 +30,7 @@ const MAGIC: &[u8; 8] = b"MCLAOT04";
 /// Bump when the translator's output or the store's layout changes. 28: a translation's file name carries its format, so
 /// a store of an earlier engine is not read (its translations are built again, under their new names, and its build
 /// records, which name the format, are not found).
-const TRANSLATOR_VERSION: u32 = 28;
+const TRANSLATOR_VERSION: u32 = 29;
 
 #[derive(Clone)]
 pub(crate) struct Image {

@@ -59,7 +59,7 @@ process), and every file in a process whose code signing or library validation i
 is a violation), whose sandbox, asked first, does not say it may read the file's attributes or map it executable
 (`file-map-executable`), or whose mapping was refused. Because a mapped
 file is read for the life of the process, replace a store file only as the engine does (a new file renamed over it,
-or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **28**) whenever codegen
+or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **29**) whenever codegen
 changes. Every
 version bump invalidates the *whole* cache (files are shared between binaries: two builds with different versions on
 the same machine each build their own file, and a save by the newer one removes the older one's, so A/B-test translators
@@ -85,8 +85,8 @@ Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g
   Maclator records each knote's QoS at registration and restores it; only one manager thread at
   a time (libdispatch aborts otherwise).
 - FP: ARM default NaN vs x86 "real indefinite" fixed up in JIT scalar+vector arithmetic. FPCR
-  rounding/DN/FZ modes are ignored by JIT-native FP (assumes defaults). QC (saturation) flag
-  not maintained by native saturating ops. sNaN-vs-qNaN operand priority differs (x86 prefers
+  rounding/DN/FZ modes are ignored by JIT-native FP (assumes defaults). The QC (saturation) flag is
+  kept by native saturating ops too. sNaN-vs-qNaN operand priority differs (x86 prefers
   qNaN) — 1 in ~15000 random self-test cases, not seen in practice.
 - x86 baseline for JIT is SSE2 + selected SSE4.1/SSSE3 (pshufb, pmin/pmax, pmulld, pmovzx…);
   every x86-64 Mac macOS still runs on, and Rosetta 2, support these.

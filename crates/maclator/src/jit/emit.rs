@@ -3563,6 +3563,18 @@ impl<'a> E<'a> {
         a!(self, punpcklqdq(x, x));
     }
 
+    /// Set FPSR.QC when any lane of xmm0, the saturated result, is not that of xmm2, the result without saturation.
+    /// Clobbers xmm2 and the host flags. The label is not `new_label`'s: nothing behind it touches a cached register.
+    fn note_saturation(&mut self) {
+        let mut none = self.u.a.create_label();
+        a!(self, pxor(xmm2, xmm0));
+        a!(self, ptest(xmm2, xmm2));
+        a!(self, je(none));
+        a!(self, or(dword_ptr(r15 + off::FPSR as i32), 1 << 27));
+        self.u.a.set_label(&mut none).unwrap();
+        a!(self, nop());
+    }
+
     fn simd_more(&mut self, insn: u32) -> bool {
         let rd = bits(insn, 4, 0);
         let rn = bits(insn, 9, 5);
@@ -3578,6 +3590,14 @@ impl<'a> E<'a> {
                 0b00001 | 0b00101 if size < 2 => {
                     self.vld(xmm0, rn, q);
                     self.vld(xmm1, rm, q);
+                    // The wrapped result, to see where the saturated one is another.
+                    a!(self, movdqa(xmm2, xmm0));
+                    match (opcode, size) {
+                        (0b00001, 0) => a!(self, paddb(xmm2, xmm1)),
+                        (0b00001, _) => a!(self, paddw(xmm2, xmm1)),
+                        (_, 0) => a!(self, psubb(xmm2, xmm1)),
+                        (_, _) => a!(self, psubw(xmm2, xmm1)),
+                    }
                     match (opcode, u, size) {
                         (0b00001, true, 0) => a!(self, paddusb(xmm0, xmm1)),
                         (0b00001, true, _) => a!(self, paddusw(xmm0, xmm1)),
@@ -3588,6 +3608,7 @@ impl<'a> E<'a> {
                         (_, false, 0) => a!(self, psubsb(xmm0, xmm1)),
                         (_, false, _) => a!(self, psubsw(xmm0, xmm1)),
                     }
+                    self.note_saturation();
                     self.vfin(rd, q);
                     return true;
                 }
@@ -3924,7 +3945,9 @@ impl<'a> E<'a> {
                 0 => {
                     if saturating {
                         self.vconst(xmm1, 0x00ff_00ff_00ff_00ff);
+                        a!(self, movdqa(xmm2, xmm0));
                         a!(self, pminuw(xmm0, xmm1));
+                        self.note_saturation();
                     } else {
                         self.vconst(xmm1, 0x00ff_00ff_00ff_00ff);
                         a!(self, pand(xmm0, xmm1));
@@ -3934,7 +3957,9 @@ impl<'a> E<'a> {
                 1 => {
                     if saturating {
                         self.vconst(xmm1, 0x0000_ffff_0000_ffff);
+                        a!(self, movdqa(xmm2, xmm0));
                         a!(self, pminud(xmm0, xmm1));
+                        self.note_saturation();
                     } else {
                         self.vconst(xmm1, 0x0000_ffff_0000_ffff);
                         a!(self, pand(xmm0, xmm1));

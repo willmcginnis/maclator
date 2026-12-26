@@ -34,6 +34,7 @@ fn snapshot(c: &Cpu) -> Vec<u64> {
         v.push(c.v[i][1]);
     }
     v.push(c.tpidr_el0);
+    v.push(c.fpsr & 1 << 27); // QC; the flags of floating-point exceptions are not kept
     v
 }
 
