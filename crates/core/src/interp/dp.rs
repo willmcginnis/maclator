@@ -130,7 +130,11 @@ pub(crate) fn dp_imm(cpu: &mut Cpu, insn: u32) -> R {
             cpu.setx(rd, r);
         }
         _ => {
-            // extract (EXTR)
+            // extract (EXTR). The rest of this group is not ours: AUTIASPPC and AUTIBSPPC (FEAT_PAuth_LR, which we report
+            // as absent) are there.
+            if bits(insn, 30, 29) != 0 || bit(insn, 21) != 0 || bit(insn, 22) != sf as u32 || (!sf && bit(insn, 15) != 0) {
+                return Err(unimpl(insn));
+            }
             let rm = bits(insn, 20, 16);
             let imms = bits(insn, 15, 10);
             let r = if sf {
@@ -530,4 +534,25 @@ fn dp1(cpu: &mut Cpu, insn: u32, sf: bool, rd: u32, rn: u32) -> R {
     };
     cpu.setx(rd, r);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autiasppc_is_refused_and_extr_is_not() {
+        for w in [0xf380_003fu32, 0xf3a0_003f, 0x1382_8020] {
+            // AUTIASPPC, AUTIBSPPC; EXTR W with a shift of 32, which no processor has
+            let mut cpu = Cpu::new();
+            assert_eq!(exec(&mut cpu, w), Err(Exit::Unimplemented(w)), "{w:08x}");
+        }
+        let mut cpu = Cpu::new();
+        cpu.x[1] = 0x1111_2222_3333_4444;
+        cpu.x[2] = 0x5555_6666_7777_8888;
+        exec(&mut cpu, 0x93c2_4020).unwrap(); // EXTR X0, X1, X2, #16
+        assert_eq!(cpu.x[0], 0x4444_5555_6666_7777);
+        exec(&mut cpu, 0x1382_2020).unwrap(); // EXTR W0, W1, W2, #8
+        assert_eq!(cpu.x[0], 0x4477_7788);
+    }
 }
