@@ -455,15 +455,15 @@ pub(crate) fn xpac(v: u64) -> u64 {
     }
 }
 
-/// XPACD: data pointers use top-byte-ignore on Darwin/arm64e, so the PAC
+/// XPACD: a user data pointer has top-byte-ignore on Darwin/arm64e, so its PAC
 /// field is bits 54:47 only and the top byte (often used for flags) is kept.
+/// The kernel's half has none: the whole upper part is filled, as an M1 does.
 #[inline(always)]
 pub(crate) fn xpacd(v: u64) -> u64 {
-    const FIELD: u64 = 0x007F_8000_0000_0000;
     if (v >> 55) & 1 == 0 {
-        v & !FIELD
+        v & !0x007F_8000_0000_0000
     } else {
-        v | FIELD
+        v | 0xFFFF_8000_0000_0000
     }
 }
 
@@ -539,6 +539,22 @@ fn dp1(cpu: &mut Cpu, insn: u32, sf: bool, rd: u32, rn: u32) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an M1 answers (macOS 27.3.1).
+    #[test]
+    fn xpac_fills_a_kernel_address_and_clears_a_user_one() {
+        for (w, x, want) in [
+            (0xdac1_43e0u32, 0x5a2a_7abc_1234_5678u64, 0x0000_7abc_1234_5678u64), // XPACI X0
+            (0xdac1_43e0, 0xa5d5_fabc_1234_5678, 0xffff_fabc_1234_5678),
+            (0xdac1_47e0, 0x5a2a_7abc_1234_5678, 0x5a00_7abc_1234_5678), // XPACD X0: a user address keeps its top byte
+            (0xdac1_47e0, 0xa5d5_fabc_1234_5678, 0xffff_fabc_1234_5678), // and the kernel's does not
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.x[0] = x;
+            assert_eq!(exec(&mut cpu, w), Ok(()));
+            assert_eq!(cpu.x[0], want, "{w:08x} of {x:x}");
+        }
+    }
 
     #[test]
     fn autiasppc_is_refused_and_extr_is_not() {

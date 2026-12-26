@@ -134,14 +134,14 @@ const THE_RIGHT_NAN_IS_HANDED_ON: [Case; 56] = [
 ];
 
 /// XPACI and XPACD of X0: the signature's bits become copies of bit 55, so they are set in an address of the kernel's half.
-/// These answers are the reference interpreter's: whether a data address keeps its top byte is the system's choice.
+/// These answers are an M1's under macOS 27.3.1: XPACD keeps the top byte of a user address and fills the kernel's.
 pub fn a_kernel_address_loses_its_signature(run: &dyn Fn(u32, &mut Cpu)) {
     for (w, x, want) in [
         (0xdac1_43e0, 0x5a2a_7abc_1234_5678u64, 0x0000_7abc_1234_5678u64), // XPACI
         (0xdac1_43e0, 0xa5d5_fabc_1234_5678, 0xffff_fabc_1234_5678),
         (0xdac1_43e0, 0xffaa_f000_7abc_1234, 0xffff_f000_7abc_1234),
         (0xdac1_47e0, 0x5a2a_7abc_1234_5678, 0x5a00_7abc_1234_5678), // XPACD
-        (0xdac1_47e0, 0xa5d5_fabc_1234_5678, 0xa5ff_fabc_1234_5678),
+        (0xdac1_47e0, 0xa5d5_fabc_1234_5678, 0xffff_fabc_1234_5678),
         (0xdac1_47e0, 0xffaa_f000_7abc_1234, 0xffff_f000_7abc_1234),
     ] {
         let mut cpu = Cpu::new();

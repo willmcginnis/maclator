@@ -1809,19 +1809,19 @@ impl<'a> E<'a> {
             return match opcode {
                 0..=15 => true,
                 16 | 17 => {
-                    // XPACI, XPACD (which keeps the top byte): the signature's bits become copies of bit 55, clear for a
-                    // user address and set for the kernel's.
-                    let field = if opcode == 16 { 0xFFFF_8000_0000_0000 } else { 0x007F_8000_0000_0000u64 };
+                    // XPACI, XPACD (which keeps a user address's top byte): the signature's bits become copies of bit 55,
+                    // clear for a user address and set, with the top byte, for the kernel's.
+                    let user = if opcode == 16 { 0x0000_7FFF_FFFF_FFFF } else { !0x007F_8000_0000_0000u64 };
                     self.ldx(rax, rd, false);
                     let mut kernel = self.new_label();
                     let mut done = self.new_label();
-                    self.mov_imm(rcx, field);
                     a!(self, bt(rax, 55));
                     a!(self, jc(kernel));
-                    a!(self, not(rcx));
+                    self.mov_imm(rcx, user);
                     a!(self, and(rax, rcx));
                     a!(self, jmp(done));
                     self.u.a.set_label(&mut kernel).unwrap();
+                    self.mov_imm(rcx, 0xFFFF_8000_0000_0000);
                     a!(self, or(rax, rcx));
                     self.u.a.set_label(&mut done).unwrap();
                     a!(self, nop());
