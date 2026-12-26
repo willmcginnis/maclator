@@ -1460,8 +1460,18 @@ fn across(cpu: &mut Cpu, insn: u32) -> R {
     let rn = bits(insn, 9, 5);
     let rd = bits(insn, 4, 0);
     let a = cpu.vq(rn);
+    if !u && matches!(opcode, 0b01100 | 0b01111) && size & 1 == 0 {
+        // FMAXNMV / FMINNMV / FMAXV / FMINV of half precision: neighbours first, then the results' neighbours
+        let mut lanes: Vec<f64> = (0..if q { 8 } else { 4 }).map(|i| sf::f16_to_f64(get(a, 16, i) as u16)).collect();
+        while lanes.len() > 1 {
+            // a NaN that was handed on is quiet from the first step on, as one in half precision would be
+            lanes = lanes.chunks(2).map(|p| h_minmax(p[0], p[1], opcode, size & 2 != 0)).collect();
+        }
+        cpu.set_vq(rd, sf::f64_to_f16(lanes[0]) as u128);
+        return Ok(());
+    }
     if opcode == 0b01100 || opcode == 0b01111 {
-        // FMAXNMV / FMINNMV / FMAXV / FMINV (single only here)
+        // FMAXNMV / FMINNMV / FMAXV / FMINV of single precision
         if !u || size & 1 != 0 || !q {
             return Err(unimpl(insn));
         }
@@ -1521,6 +1531,16 @@ fn across(cpu: &mut Cpu, insn: u32) -> R {
     Ok(())
 }
 
+/// FMAXNM, FMINNM (opcode 0b01100), FMAX, FMIN (0b01111) of two half-precision numbers held as doubles.
+fn h_minmax(x: f64, y: f64, opcode: u32, min: bool) -> f64 {
+    match (opcode, min) {
+        (0b01100, false) => sf::fmaxnm(x, y),
+        (0b01100, true) => sf::fminnm(x, y),
+        (_, false) => sf::fmax(x, y),
+        _ => sf::fmin(x, y),
+    }
+}
+
 fn scalar_pairwise(cpu: &mut Cpu, insn: u32) -> R {
     let u = bit(insn, 29) != 0;
     let size = bits(insn, 23, 22);
@@ -1533,7 +1553,15 @@ fn scalar_pairwise(cpu: &mut Cpu, insn: u32) -> R {
             cpu.set_vq(rd, (get(a, 64, 0).wrapping_add(get(a, 64, 1))) as u128);
             return Ok(());
         }
-        return Err(unimpl(insn));
+        // FMAXNMP, FMINNMP, FADDP, FMAXP, FMINP of half precision
+        let (x, y) = (sf::f16_to_f64(get(a, 16, 0) as u16), sf::f16_to_f64(get(a, 16, 1) as u16));
+        let r = match (opcode, size) {
+            (0b01100 | 0b01111, 0 | 2) => h_minmax(x, y, opcode, size == 2),
+            (0b01101, 0) => sf::fadd(x, y),
+            _ => return Err(unimpl(insn)),
+        };
+        cpu.set_vq(rd, sf::f64_to_f16(r) as u128);
+        return Ok(());
     }
     let sz = size & 1;
     let min = size & 2 != 0;
