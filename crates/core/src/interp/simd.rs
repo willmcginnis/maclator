@@ -2424,6 +2424,27 @@ fn crypto_sha2(cpu: &mut Cpu, insn: u32) -> R {
 mod tests {
     use super::*;
     #[test]
+    fn frsqrts_halves_before_it_rounds() {
+        let mut cpu = Cpu::new();
+        // 3 - n*m is 2^128 here, and its half a number: lanes 2^64 * -2^64, 2^127 * -2, then 1 * 1 and 2^64 * 2^64
+        cpu.v[1] = [0x7f00_0000_5f80_0000, 0x5f80_0000_3f80_0000];
+        cpu.v[2] = [0xc000_0000_df80_0000, 0x5f80_0000_3f80_0000];
+        simd_fp(&mut cpu, 0x4ea2_fc20).unwrap(); // FRSQRTS V0.4S, V1.4S, V2.4S
+        assert_eq!(cpu.v[0], [0x7f00_0000_7f00_0000, 0xff00_0000_3f80_0000]);
+        simd_fp(&mut cpu, 0x5ea2_fc20).unwrap(); // FRSQRTS S0, S1, S2
+        assert_eq!(cpu.v[0], [0x7f00_0000, 0]);
+        // doubles: 2^1023 * -2, and 2^1023 * -4, whose half is past the largest number too
+        cpu.v[1] = [0x7fe0_0000_0000_0000; 2];
+        cpu.v[2] = [0xc000_0000_0000_0000, 0xc010_0000_0000_0000];
+        simd_fp(&mut cpu, 0x4ee2_fc20).unwrap(); // FRSQRTS V0.2D, V1.2D, V2.2D
+        assert_eq!(cpu.v[0], [0x7fe0_0000_0000_0000, 0x7ff0_0000_0000_0000]);
+        // an infinite operand still gives an infinity
+        cpu.v[1] = [0x7f80_0000, 0];
+        cpu.v[2] = [0x3f80_0000, 0];
+        simd_fp(&mut cpu, 0x5ea2_fc20).unwrap();
+        assert_eq!(cpu.v[0], [0xff80_0000, 0]);
+    }
+    #[test]
     fn rbit_reverses_each_byte_across_the_whole_vector() {
         let mut cpu = Cpu::new();
         cpu.v[0] = [0x0102_0408_1020_4080, 0x1122_3344_5566_7788];

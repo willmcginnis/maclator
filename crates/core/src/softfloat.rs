@@ -510,7 +510,8 @@ pub fn frecps<T: Fp>(a: T, b: T) -> T {
     }
     fix(a.mul_add(b, T::from_f64(2.0)))
 }
-/// FRSQRTS: (3 - a*b) / 2 (with inf*0 -> 1.5).
+/// FRSQRTS: (3 - a*b) / 2 (with inf*0 -> 1.5), rounded once: the halving is part of the operation, so a 3 - a*b past the
+/// largest number still has a finite half.
 #[inline(always)]
 pub fn frsqrts<T: Fp>(a: T, b: T) -> T {
     let a = -a;
@@ -520,7 +521,12 @@ pub fn frsqrts<T: Fp>(a: T, b: T) -> T {
     if (a.is_inf() && b.is_zero()) || (a.is_zero() && b.is_inf()) {
         return T::from_f64(1.5);
     }
-    fix(a.mul_add(b, T::from_f64(3.0)) / T::from_f64(2.0))
+    let r = a.mul_add(b, T::from_f64(3.0));
+    if r.is_inf() && !a.is_inf() && !b.is_inf() {
+        // Neither operand is subnormal here (their product is past the largest number), so half of one is exact.
+        return (a / T::from_f64(2.0)).mul_add(b, T::from_f64(1.5));
+    }
+    fix(r / T::from_f64(2.0))
 }
 
 /// ARM RecipEstimate on a 9-bit input a in [256, 511] -> [256, 511].
