@@ -244,7 +244,7 @@ pub(crate) fn simd_fp(cpu: &mut Cpu, insn: u32) -> R {
             return copy(cpu, insn, false);
         }
         if bit(insn, 15) == 1 && bit(insn, 10) == 1 {
-            return three_same_extra(cpu, insn);
+            return three_same_extra(cpu, insn, false);
         }
         if bit(insn, 29) == 0 && bit(insn, 15) == 0 {
             match bits(insn, 11, 10) {
@@ -287,6 +287,9 @@ pub(crate) fn simd_fp(cpu: &mut Cpu, insn: u32) -> R {
         }
         if bits(insn, 23, 21) == 0 && bit(insn, 15) == 0 && bit(insn, 10) == 1 {
             return copy(cpu, insn, true);
+        }
+        if bit(insn, 29) == 1 && bits(insn, 15, 12) == 0b1000 && bit(insn, 10) == 1 {
+            return three_same_extra(cpu, insn, true);
         }
         return Err(unimpl(insn));
     }
@@ -997,9 +1000,17 @@ fn fp_pairwise(a: u128, b: u128, esz: u32, elems: u32, f32op: impl Fn(f32, f32) 
     r
 }
 
+/// SQRDMLAH (and SQRDMLSH, `sub`): the accumulator is added to the doubled product before the one rounding and the one
+/// saturation, which is what sets them apart from SQRDMULH and an addition.
+fn sqrdmlah(acc: u64, x: u64, y: u64, esz: u32, sub: bool, fpsr: &mut u64) -> u64 {
+    let p = 2 * sx(x, esz) as i128 * sx(y, esz) as i128;
+    let v = ((sx(acc, esz) as i128) << esz) + if sub { -p } else { p } + (1i128 << (esz - 1));
+    sat_s(v >> esz, esz, fpsr)
+}
+
 // ---------------- three same extra (dot product etc.) ----------------
 
-fn three_same_extra(cpu: &mut Cpu, insn: u32) -> R {
+fn three_same_extra(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     let q = bit(insn, 30) != 0;
     let u = bit(insn, 29) != 0;
     let size = bits(insn, 23, 22);
@@ -1012,6 +1023,19 @@ fn three_same_extra(cpu: &mut Cpu, insn: u32) -> R {
     let d = cpu.vq(rd);
     let elems = if q { 4 } else { 2 };
     match (opcode, size) {
+        (0b0000 | 0b0001, 1 | 2) if u => {
+            // SQRDMLAH, SQRDMLSH
+            let esz = 8u32 << size;
+            let elems = if scalar { 1 } else if q { 128 / esz } else { 64 / esz };
+            let mut fpsr = cpu.fpsr;
+            let mut r = 0u128;
+            for i in 0..elems {
+                put(&mut r, esz, i, sqrdmlah(get(d, esz, i), get(a, esz, i), get(b, esz, i), esz, opcode != 0, &mut fpsr));
+            }
+            cpu.fpsr = fpsr;
+            set_vec(cpu, rd, r, q && !scalar);
+            Ok(())
+        }
         (0b0010, 2) => {
             // SDOT / UDOT
             let mut r = 0u128;
@@ -2055,7 +2079,7 @@ fn indexed(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
     let mut fpsr = cpu.fpsr;
     let mut r = 0u128;
     match (opcode, u) {
-        (0b1000, false) | (0b0000, true) | (0b0100, true) | (0b1100, false) | (0b1101, false) | (0b1110, _) => {
+        (0b1000, false) | (0b0000, true) | (0b0100, true) | (0b1100, false) | (0b1101, _) | (0b1110, _) | (0b1111, true) => {
             let elems = if scalar { 1 } else if q { 128 / esz } else { 64 / esz };
             if opcode == 0b1110 {
                 // SDOT/UDOT by element (size must be 2, bytes)
@@ -2084,6 +2108,7 @@ fn indexed(cpu: &mut Cpu, insn: u32, scalar: bool) -> R {
                     0b0000 => acc.wrapping_add(x.wrapping_mul(b)),
                     0b0100 => acc.wrapping_sub(x.wrapping_mul(b)),
                     0b1100 => sat_s((2 * sx(x, esz) as i128 * bs) >> esz, esz, &mut fpsr),
+                    0b1101 | 0b1111 if u => sqrdmlah(acc, x, b, esz, opcode == 0b1111, &mut fpsr),
                     _ => sat_s((2 * sx(x, esz) as i128 * bs + (1i128 << (esz - 1))) >> esz, esz, &mut fpsr),
                 };
                 put(&mut r, esz, i, v);
