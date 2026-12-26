@@ -21,7 +21,7 @@ Workspace: `crates/core` (CPU state, interpreter, softfloat, mem), `crates/macla
 - `maclator/spawn.rs` — `posix_spawn/execve`: arm64-only Mach-Os are re-launched through
   maclator with forwarded flags (`--dyld --sysroot --interp --trace --dump-on-fault`).
 - `maclator/iokit.rs` — `mach_msg2` shim: fake Apple-Silicon-only IOKit services
-  (`AppleDiagnosticDataAccessReadOnly`), and thread suspend/resume/get_state neutralisation.
+  (`AppleDiagnosticDataAccessReadOnly`), and thread suspend/resume/get_state (see the notes below).
 - `maclator/jit/{mod,emit,selftest}.rs` — x86-64 JIT (iced-x86), tiering (interpret cold
   blocks, translate after `MACLATOR_JIT_THRESHOLD`, default 24), block chaining via patchable
   slots, per-thread IBTC (32768 entries), per-unit precise invalidation (`INDEX`). An invalidation takes the dropped
@@ -39,13 +39,16 @@ a 64 GB arena (`syscalls.rs`, candidate bases tried in order). Every block that 
 (cold-interpreted or JIT-translated) is recorded; on exit `save_profile()` forks a builder for an image
 with no translation the run could load, which writes `<key>.<format>.aot` (position-independent x86 + index; one file
 per translation format, so two formats in one store keep a translation each). Each image
-(kind, UUID, path) is built once per translation format, by one builder at a time per store: its record
+(kind, UUID, path) is built once per translation format, and again once its profile has outgrown the translation, by one
+builder at a time per store: its record
 `<identity>.<format>.build` says built, failed (tried again by another engine), deferred (no space, descriptors
-or memory) or building (its builder died: built again, twice a boot at most), and a builder holds a lock on it while
+or memory), dropped (no turn came; asked for again by the next exit) or building (its builder died: built again,
+twice a boot at most), and a builder holds a lock on it while
 the image waits or builds (`aot-builder.lock`, `aot-queue-<n>.lock`; when every place is taken up to eight more builders
-wait for one, `aot-wait-<n>.lock`, so a program that runs once is not dropped for a busy queue); a later run's new blocks only go into the
-profile. A translation found missing or unloadable, a deferred build and another engine's failure are tried again
-after an hour or in a later boot, so to force a rebuild remove the image's `.build` record with its `.aot`. Loaded by
+wait for one, `aot-wait-<n>.lock`, so fewer requests are dropped when the queue is busy). A later run's new blocks go
+into the profile; when that holds at least twice the blocks the translation was built from, and at least 1,024 more, the image is
+built again, after an hour or in a later boot. A translation found missing or unloadable, a deferred build and another
+engine's failure are tried again after an hour or in a later boot, so to force a rebuild remove the image's `.build` record with its `.aot`. Loaded by
 **copying into the JIT code cache** by default. With `--aot-map` (or `MACLATOR_AOT_MAP=1`) the code is instead
 mapped from the file, read and execute, private and never written, so its pages are the file's: they are not the
 process's own memory, cost its footprint far less than a copy does, and are shared by every process mapping the file, as Rosetta 2 maps its translations. A
@@ -56,10 +59,11 @@ process), and every file in a process whose code signing or library validation i
 is a violation), whose sandbox, asked first, does not say it may read the file's attributes or map it executable
 (`file-map-executable`), or whose mapping was refused. Because a mapped
 file is read for the life of the process, replace a store file only as the engine does (a new file renamed over it,
-or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **27**) whenever codegen
+or unlink), never by writing into it in place. Bump `TRANSLATOR_VERSION` (currently **28**) whenever codegen
 changes. Every
 version bump invalidates the *whole* cache (files are shared between binaries: two builds with different versions on
-the same machine build each image once each, and the last one's file stays, so A/B-test translators with `--no-aot`).
+the same machine each build their own file, and a save by the newer one removes the older one's, so A/B-test translators
+with `--no-aot`).
 Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g. DevTools
 `Browser.close`, see `wsonly.py`) to build the cache. Rebuilds can take several minutes.
 
@@ -73,8 +77,10 @@ Processes that are killed (`kill -9`) do not save profiles; quit gracefully (e.g
   making the JIT's `mach_vm_read` of guest code fail → empty blocks → infinite loop).
 - `bsdthread_ctl(SET_SELF)` accepted (host EINVALs some QoS combos; libdispatch aborts).
 - `task_restartable_ranges_register` (mach_msg2 id 8000) reply patched to success.
-- Thread suspend/resume/get_state MIG messages (ids 3605/3606/3603) neutralised
-  (Chromium's stack-sampling profiler otherwise deadlocks the process).
+- Thread suspend/resume MIG messages (ids 3605/3606) for the process's own threads are answered without doing anything
+  (Chromium's stack-sampling profiler otherwise deadlocks the process); those for another process's thread go to the
+  kernel. get_state (id 3603) is answered for a thread of another translated process while it waits in a system call, and
+  fails otherwise (`tstate.rs`).
 - Dispatch event manager: host kqueue drops the `qos` (event-manager flag) on fired events →
   Maclator records each knote's QoS at registration and restores it; only one manager thread at
   a time (libdispatch aborts otherwise).

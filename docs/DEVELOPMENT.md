@@ -21,8 +21,8 @@ Open problems, the bug list (so you recognise symptoms), and a short history.
    `CAMetalLayer`/`MTKView` directly still need that bridged.
 6. Robustness: a thread already inside a dropped block (one that loops on itself, or an AOT image, whose blocks
    jump to each other directly) runs on in it until its next exit, indirect branch, ISB or budget expiry (65,536
-   instructions); AOT profile saving only on graceful exit; each image is built once per format, one
-   builder at a time per store (see ARCHITECTURE.md); `MACLATOR_SPIN_DEBUG` for infinite-dispatch bugs.
+   instructions); AOT profiles are saved on a graceful exit and before a fork or exec, not when killed; each image is built once per format and
+   again once outgrown, one builder at a time per store (see ARCHITECTURE.md); `MACLATOR_SPIN_DEBUG` for infinite-dispatch bugs.
 7. Overcast / iOS-on-Mac apps: would need the iOS-on-Mac runtime and unencrypted binaries;
    FairPlay-encrypted App Store binaries are not runnable off Apple Silicon and circumventing DRM
    is out of scope. Suggested alternative: build your own UIKit "Designed for iPad" or Mac
