@@ -154,6 +154,29 @@ pub fn a_kernel_address_loses_its_signature(run: &dyn Fn(u32, &mut Cpu)) {
     }
 }
 
+/// A loop with one of these instructions keeps its general registers cached: loop_plan takes the reference's calls in
+/// their code into account. The control is an instruction that always goes to the reference.
+pub fn arithmetic_loops_keep_their_registers() {
+    use crate::jit::emit::{emit_block, StubKind, Unit};
+    let cached = |w: u32| {
+        const PC: u64 = 0x1_0000;
+        let code = [w, 0xf100_0529, 0x54ff_ffc1]; // SUBS X9, X9, #1; B.NE to the start
+        let mut u = Unit::new(StubKind::Plain, false);
+        let l = u.a.create_label();
+        u.labels.insert(PC, l);
+        emit_block(&mut u, PC, &|a| code.get((a.wrapping_sub(PC) / 4) as usize).copied());
+        u.rc_fixed
+    };
+    for w in [
+        0x1e22_0820, 0x1e22_1820, 0x1e22_2820, 0x1e22_3820, 0x1e62_1820, 0x1e62_2820, // FMUL, FDIV, FADD, FSUB S0, S1, S2; FDIV, FADD D
+        0x0e22_d420, 0x4e22_d420, 0x4e62_d420, 0x4ea2_d420, 0x6e22_dc20, 0x6e62_fc20, // FADD .2S .4S .2D, FSUB .4S, FMUL .4S, FDIV .2D
+        0x6e22_0c20, 0x2e21_4820, 0xdac1_43e0, // UQADD .16B, UQXTN .8B, XPACI X0
+    ] {
+        assert!(cached(w), "a loop with {w:08x} keeps no register");
+    }
+    assert!(!cached(0x6e82_e420), "control: FCADD goes to the reference every time");
+}
+
 #[cfg(test)]
 mod on_a_mac {
     /// In a child: with the code cache mapped, every later fork of the test process is slow (see `committed_tests`).
@@ -179,6 +202,11 @@ mod on_a_mac {
         let mut st = 0;
         assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "child status {st:#x}");
+    }
+
+    #[test]
+    fn arithmetic_loops_keep_their_registers() {
+        super::arithmetic_loops_keep_their_registers();
     }
 
     #[test]

@@ -641,7 +641,7 @@ pub fn run_selftest(class: &str, count: usize) {
                 println!("MISMATCH {:08x} {}", insn, disasm(insn));
                 for i in 0..a.len() {
                     if a[i] != b[i] {
-                        let name = if i < 32 { format!("x{i}") } else if i == 32 { "nzcv".into() } else if i < 97 { format!("v{}.{}", (i - 33) / 2, (i - 33) % 2) } else if i == 97 { "tpidr".into() } else { "pc".into() };
+                        let name = if i < 32 { format!("x{i}") } else if i == 32 { "nzcv".into() } else if i < 97 { format!("v{}.{}", (i - 33) / 2, (i - 33) % 2) } else if i == 97 { "tpidr".into() } else if i == 98 { "qc".into() } else { "pc".into() };
                         println!("    {name}: interp={:#x} jit={:#x}", a[i], b[i]);
                     }
                 }
